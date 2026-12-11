@@ -1,0 +1,130 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Bell, CheckCheck } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { supabase } from '../../lib/supabase';
+import { useAuth } from '../../contexts/AuthContext';
+import { useToast } from '../../contexts/ToastContext';
+import { StatusBadge } from '../ui/StatusBadge';
+import { TableSkeleton } from '../ui/Skeleton';
+import { EmptyState } from '../ui/EmptyState';
+import type { NotificationItem } from '../../types/database';
+
+export function NotificationsView() {
+  const { user } = useAuth();
+  const { showToast } = useToast();
+  const [items, setItems] = useState<NotificationItem[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    if (!user) return;
+    setLoading(true);
+    const { data } = await supabase
+      .from('notifications')
+      .select('*')
+      .eq('user_id', user.id)
+      .order('created_at', { ascending: false })
+      .limit(50);
+    if (data) setItems(data as NotificationItem[]);
+    setLoading(false);
+  }, [user]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    if (!user) return;
+    const channel = supabase
+      .channel(`notifications-list-${user.id}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'notifications', filter: `user_id=eq.${user.id}` },
+        () => {
+          void load();
+        }
+      )
+      .subscribe();
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [user, load]);
+
+  const markAsRead = async (id: string) => {
+    await supabase.from('notifications').update({ is_read: true }).eq('id', id);
+    setItems((prev) => prev.map((n) => (n.id === id ? { ...n, is_read: true } : n)));
+  };
+
+  const markAllRead = async () => {
+    if (!user) return;
+    await supabase.from('notifications').update({ is_read: true }).eq('user_id', user.id).eq('is_read', false);
+    setItems((prev) => prev.map((n) => ({ ...n, is_read: true })));
+    showToast('All notifications marked as read', { variant: 'success' });
+  };
+
+  const unreadCount = items.filter((i) => !i.is_read).length;
+
+  return (
+    <div className="space-y-6 max-w-4xl">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold flex items-center gap-2">
+            <Bell className="w-6 h-6 text-[#4F46E5]" />
+            Notifications
+          </h1>
+          <p className="text-sm text-[#64748B]">Real-time attendance updates, shortage alerts, and timetable notices.</p>
+        </div>
+        {unreadCount > 0 && (
+          <button type="button" onClick={() => void markAllRead()} className="btn-secondary">
+            <CheckCheck className="w-4 h-4" />
+            Mark All Read ({unreadCount})
+          </button>
+        )}
+      </div>
+
+      {loading ? (
+        <TableSkeleton rows={5} />
+      ) : items.length === 0 ? (
+        <EmptyState title="You're all caught up" description="New attendance and schedule alerts will appear here in real time." />
+      ) : (
+        <div className="card-surface divide-y divide-[#E2E8F0] dark:divide-slate-800">
+          {items.map((n) => (
+            <div
+              key={n.id}
+              className={`p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                !n.is_read ? 'bg-indigo-50/40 dark:bg-indigo-950/20' : ''
+              }`}
+            >
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <StatusBadge status={n.category} />
+                  {!n.is_read && <span className="w-2 h-2 rounded-full bg-[#4F46E5]" />}
+                  <h3 className="text-sm font-semibold">{n.title}</h3>
+                </div>
+                <p className="text-xs text-[#64748B] dark:text-slate-300">{n.message}</p>
+                <p className="text-[11px] text-[#64748B]">
+                  {new Date(n.created_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}
+                </p>
+              </div>
+              <div className="flex items-center gap-3 shrink-0">
+                {n.link && (
+                  <Link to={n.link} className="text-xs font-semibold text-[#4F46E5] hover:underline">
+                    Open &rarr;
+                  </Link>
+                )}
+                {!n.is_read && (
+                  <button
+                    type="button"
+                    onClick={() => void markAsRead(n.id)}
+                    className="btn-secondary px-3 py-1.5 text-xs"
+                  >
+                    Mark as Read
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

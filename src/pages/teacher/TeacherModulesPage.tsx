@@ -1,0 +1,396 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { BookOpen, Edit3, Users } from 'lucide-react';
+import { supabase } from '../../lib/supabase';
+import { useAuth } from '../../contexts/AuthContext';
+import { useToast } from '../../contexts/ToastContext';
+import { Modal } from '../../components/ui/Modal';
+import { StatusBadge } from '../../components/ui/StatusBadge';
+import { TableSkeleton } from '../../components/ui/Skeleton';
+import { EmptyState } from '../../components/ui/EmptyState';
+import { formatDateDisplay, formatTime12h } from '../../utils/attendance';
+import type {
+  AttendanceCorrection,
+  AttendanceRecord,
+  AttendanceSession,
+  AttendanceStatus,
+  TeacherSubjectAssignment,
+} from '../../types/database';
+
+export function TeacherSubjectsPage() {
+  const { teacher } = useAuth();
+  const [assignments, setAssignments] = useState<TeacherSubjectAssignment[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    if (!teacher) return;
+    supabase
+      .from('teacher_subject_assignments')
+      .select('*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*))), academic_year:academic_years(*)')
+      .eq('teacher_id', teacher.id)
+      .then(({ data }) => {
+        if (data) setAssignments(data as TeacherSubjectAssignment[]);
+        setLoading(false);
+      });
+  }, [teacher]);
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold">My Assigned Subjects</h1>
+        <p className="text-sm text-[#64748B]">Subjects and class divisions assigned to your faculty profile.</p>
+      </div>
+      {loading ? (
+        <TableSkeleton rows={4} />
+      ) : assignments.length === 0 ? (
+        <EmptyState title="No subjects assigned" description="Contact an administrator to assign subjects to your account." />
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {assignments.map((a) => (
+            <div key={a.id} className="card-surface p-5 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="font-mono text-xs font-bold px-2.5 py-1 rounded bg-indigo-50 text-[#4F46E5] dark:bg-indigo-950/60 dark:text-indigo-300">
+                  {a.subject?.code}
+                </span>
+                <StatusBadge status={a.subject?.lecture_type ?? 'Theory'} />
+              </div>
+              <h3 className="text-base font-semibold flex items-center gap-2">
+                <BookOpen className="w-4 h-4 text-[#4F46E5]" />
+                {a.subject?.name}
+              </h3>
+              <p className="text-xs text-[#64748B]">
+                {a.division?.semester?.course?.name} &middot; {a.division?.semester?.name} &middot;{' '}
+                <strong>{a.division?.name}</strong>
+              </p>
+              <p className="text-xs text-[#64748B]">Academic Year: {a.academic_year?.label}</p>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function TeacherClassesPage() {
+  const { teacher } = useAuth();
+  const [divisions, setDivisions] = useState<Array<{ id: string; name: string; course: string; semester: string; studentCount: number }>>([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    if (!teacher) return;
+    const load = async () => {
+      setLoading(true);
+      const { data: assignData } = await supabase
+        .from('teacher_subject_assignments')
+        .select('division:divisions(id, name, semester:semesters(name, course:courses(name, code)))')
+        .eq('teacher_id', teacher.id);
+
+      const divMap = new Map<string, { id: string; name: string; course: string; semester: string }>();
+      (assignData ?? []).forEach((row) => {
+        const d = (row as unknown as { division: { id: string; name: string; semester?: { name: string; course?: { name: string } } } | null }).division;
+        if (d) {
+          divMap.set(d.id, {
+            id: d.id,
+            name: d.name,
+            semester: d.semester?.name ?? '',
+            course: d.semester?.course?.name ?? '',
+          });
+        }
+      });
+
+      const list = [...divMap.values()];
+      const enriched = await Promise.all(
+        list.map(async (d) => {
+          const { count } = await supabase
+            .from('students')
+            .select('id', { count: 'exact', head: true })
+            .eq('division_id', d.id)
+            .eq('is_active', true);
+          return { ...d, studentCount: count ?? 0 };
+        })
+      );
+      setDivisions(enriched);
+      setLoading(false);
+    };
+    void load();
+  }, [teacher]);
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold">My Classes</h1>
+        <p className="text-sm text-[#64748B]">Class divisions where you teach assigned subjects.</p>
+      </div>
+      {loading ? (
+        <TableSkeleton rows={3} />
+      ) : divisions.length === 0 ? (
+        <EmptyState title="No classes assigned" description="Your assigned classes will appear here." />
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {divisions.map((d) => (
+            <div key={d.id} className="card-surface p-5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-lg font-bold">{d.name}</span>
+                <Users className="w-5 h-5 text-[#4F46E5]" />
+              </div>
+              <p className="text-xs text-[#64748B]">{d.course}</p>
+              <p className="text-xs text-[#64748B]">{d.semester}</p>
+              <p className="pt-2 text-sm font-semibold text-[#4F46E5]">{d.studentCount} Active Students</p>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function TeacherHistoryPage() {
+  const { teacher } = useAuth();
+  const { showToast } = useToast();
+  const [sessions, setSessions] = useState<AttendanceSession[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [selectedSession, setSelectedSession] = useState<AttendanceSession | null>(null);
+  const [sessionRecords, setSessionRecords] = useState<AttendanceRecord[]>([]);
+  const [correctTarget, setCorrectTarget] = useState<AttendanceRecord | null>(null);
+  const [newStatus, setNewStatus] = useState<AttendanceStatus>('present');
+  const [reason, setReason] = useState('');
+  const [savingCorrection, setSavingCorrection] = useState(false);
+
+  const loadSessions = useCallback(async () => {
+    if (!teacher) return;
+    setLoading(true);
+    const { data } = await supabase
+      .from('attendance_sessions')
+      .select('*, subject:subjects(code, name), division:divisions(name), time_slot:time_slots(label, start_time, end_time)')
+      .eq('teacher_id', teacher.id)
+      .order('session_date', { ascending: false })
+      .order('submitted_at', { ascending: false });
+    if (data) setSessions(data as AttendanceSession[]);
+    setLoading(false);
+  }, [teacher]);
+
+  useEffect(() => {
+    void loadSessions();
+  }, [loadSessions]);
+
+  const openSessionDetail = async (sess: AttendanceSession) => {
+    setSelectedSession(sess);
+    const { data } = await supabase
+      .from('attendance_records')
+      .select('*, student:students(full_name, roll_number, prn_number)')
+      .eq('session_id', sess.id);
+    if (data) {
+      const sorted = (data as AttendanceRecord[]).sort((a, b) =>
+        (a.student?.roll_number ?? '').localeCompare(b.student?.roll_number ?? '', undefined, { numeric: true })
+      );
+      setSessionRecords(sorted);
+    }
+  };
+
+  const handleSubmitCorrection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!correctTarget || reason.trim().length < 5) {
+      showToast('Reason required', { message: 'Enter at least 5 characters explaining the change.', variant: 'warning' });
+      return;
+    }
+    setSavingCorrection(true);
+    const { error } = await supabase.rpc('submit_teacher_correction', {
+      p_record_id: correctTarget.id,
+      p_updated_status: newStatus,
+      p_reason: reason.trim(),
+    });
+    setSavingCorrection(false);
+    if (error) {
+      showToast('Correction failed', { message: error.message, variant: 'error' });
+      return;
+    }
+    showToast('Correction recorded', { variant: 'success' });
+    setCorrectTarget(null);
+    setReason('');
+    if (selectedSession) void openSessionDetail(selectedSession);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold">Attendance Submission History</h1>
+        <p className="text-sm text-[#64748B]">Inspect past lecture sessions and submit audited attendance corrections.</p>
+      </div>
+
+      {loading ? (
+        <TableSkeleton rows={5} />
+      ) : sessions.length === 0 ? (
+        <EmptyState title="No submitted sessions yet" description="Completed attendance sessions will appear here." />
+      ) : (
+        <div className="card-surface overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="bg-slate-50 dark:bg-slate-800/50 text-xs uppercase text-[#64748B]">
+                <tr>
+                  <th className="px-5 py-3">Date</th>
+                  <th className="px-5 py-3">Subject</th>
+                  <th className="px-5 py-3">Division</th>
+                  <th className="px-5 py-3">Time Slot</th>
+                  <th className="px-5 py-3">Type</th>
+                  <th className="px-5 py-3 text-right">Details</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0] dark:divide-slate-800">
+                {sessions.map((s) => (
+                  <tr key={s.id}>
+                    <td className="px-5 py-3 font-medium">{formatDateDisplay(s.session_date)}</td>
+                    <td className="px-5 py-3">
+                      <span className="font-mono text-xs font-semibold mr-1.5">{s.subject?.code}</span>
+                      {s.subject?.name}
+                    </td>
+                    <td className="px-5 py-3">{s.division?.name}</td>
+                    <td className="px-5 py-3 text-xs text-[#64748B]">
+                      {formatTime12h(s.time_slot?.start_time)} – {formatTime12h(s.time_slot?.end_time)}
+                    </td>
+                    <td className="px-5 py-3"><StatusBadge status={s.lecture_type} /></td>
+                    <td className="px-5 py-3 text-right">
+                      <button type="button" onClick={() => void openSessionDetail(s)} className="text-xs font-semibold text-[#4F46E5] hover:underline">
+                        View Roster
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      <Modal
+        isOpen={Boolean(selectedSession)}
+        onClose={() => setSelectedSession(null)}
+        title={`${selectedSession?.subject?.code ?? ''} — ${formatDateDisplay(selectedSession?.session_date ?? '')}`}
+        subtitle={`${selectedSession?.division?.name ?? ''} • Click edit to request/apply a correction`}
+        maxWidthClass="max-w-2xl"
+      >
+        <div className="divide-y divide-[#E2E8F0] dark:divide-slate-800">
+          {sessionRecords.map((rec) => (
+            <div key={rec.id} className="py-2.5 flex items-center justify-between gap-3 text-sm">
+              <div>
+                <p className="font-medium">{rec.student?.full_name}</p>
+                <p className="text-xs text-[#64748B] font-mono">{rec.student?.roll_number}</p>
+              </div>
+              <div className="flex items-center gap-2">
+                <StatusBadge status={rec.status} />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCorrectTarget(rec);
+                    setNewStatus(rec.status === 'present' ? 'absent' : 'present');
+                  }}
+                  className="p-1.5 rounded-lg text-[#64748B] hover:bg-slate-100 dark:hover:bg-slate-800"
+                  title="Correct attendance"
+                >
+                  <Edit3 className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </Modal>
+
+      <Modal isOpen={Boolean(correctTarget)} onClose={() => setCorrectTarget(null)} title="Attendance Correction">
+        <form onSubmit={handleSubmitCorrection} className="space-y-4">
+          <p className="text-xs text-[#64748B]">
+            Changing status for <strong>{correctTarget?.student?.full_name}</strong> (Current:{' '}
+            <strong className="uppercase">{correctTarget?.status}</strong>)
+          </p>
+          <div>
+            <label className="block text-xs font-semibold mb-1">Updated Status</label>
+            <select value={newStatus} onChange={(e) => setNewStatus(e.target.value as AttendanceStatus)} className="input-field">
+              <option value="present">Present</option>
+              <option value="absent">Absent</option>
+              <option value="late">Late</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">Mandatory Reason</label>
+            <textarea
+              required
+              minLength={5}
+              rows={3}
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              placeholder="Explain why this attendance record is being modified..."
+              className="input-field"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setCorrectTarget(null)} className="btn-secondary">Cancel</button>
+            <button type="submit" disabled={savingCorrection} className="btn-primary">
+              {savingCorrection ? 'Submitting...' : 'Submit Correction'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+    </div>
+  );
+}
+
+export function TeacherCorrectionsPage() {
+  const { teacher } = useAuth();
+  const [corrections, setCorrections] = useState<AttendanceCorrection[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    if (!teacher) return;
+    supabase
+      .from('attendance_corrections')
+      .select('*, student:students(full_name, roll_number), session:attendance_sessions(session_date, subject:subjects(code, name))')
+      .eq('teacher_id', teacher.id)
+      .order('created_at', { ascending: false })
+      .then(({ data }) => {
+        if (data) setCorrections(data as AttendanceCorrection[]);
+        setLoading(false);
+      });
+  }, [teacher]);
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold">Correction Requests</h1>
+        <p className="text-sm text-[#64748B]">Audit trail of student &amp; faculty correction requests for your lectures.</p>
+      </div>
+      {loading ? (
+        <TableSkeleton rows={4} />
+      ) : corrections.length === 0 ? (
+        <EmptyState title="No correction requests" description="Correction requests involving your sessions will appear here." />
+      ) : (
+        <div className="card-surface overflow-hidden">
+          <table className="w-full text-left text-sm">
+            <thead className="bg-slate-50 dark:bg-slate-800/50 text-xs uppercase text-[#64748B]">
+              <tr>
+                <th className="px-5 py-3">Student</th>
+                <th className="px-5 py-3">Subject / Date</th>
+                <th className="px-5 py-3">Change</th>
+                <th className="px-5 py-3">Reason</th>
+                <th className="px-5 py-3">Approval</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#E2E8F0] dark:divide-slate-800">
+              {corrections.map((c) => (
+                <tr key={c.id}>
+                  <td className="px-5 py-3 font-medium">{c.student?.full_name} ({c.student?.roll_number})</td>
+                  <td className="px-5 py-3 text-xs">{c.session?.subject?.code} &middot; {c.session?.session_date}</td>
+                  <td className="px-5 py-3">
+                    <div className="flex items-center gap-1.5">
+                      <StatusBadge status={c.original_status} />
+                      <span>&rarr;</span>
+                      <StatusBadge status={c.updated_status} />
+                    </div>
+                  </td>
+                  <td className="px-5 py-3 text-xs max-w-xs">{c.reason}</td>
+                  <td className="px-5 py-3"><StatusBadge status={c.approval_status} /></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}

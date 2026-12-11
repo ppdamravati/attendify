@@ -1,0 +1,325 @@
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import type { Session, User } from '@supabase/supabase-js';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import type { InstitutionSettings, Profile, Student, Teacher, UserRole } from '../types/database';
+
+export interface TeacherSignupPayload {
+  fullName: string;
+  facultyId: string;
+  email: string;
+  departmentId: string;
+  password: string;
+}
+
+export interface StudentSignupPayload {
+  fullName: string;
+  rollNumber: string;
+  prnNumber: string;
+  email: string;
+  courseId: string;
+  academicYearId: string;
+  semesterId: string;
+  divisionId: string;
+  password: string;
+}
+
+interface AuthContextValue {
+  session: Session | null;
+  user: User | null;
+  profile: Profile | null;
+  teacher: Teacher | null;
+  student: Student | null;
+  settings: InstitutionSettings | null;
+  loading: boolean;
+  signIn: (email: string, password: string) => Promise<{ error: string | null; role?: UserRole }>;
+  signUpTeacher: (payload: TeacherSignupPayload) => Promise<{ error: string | null; requiresEmailVerification?: boolean }>;
+  signUpStudent: (payload: StudentSignupPayload) => Promise<{ error: string | null; requiresEmailVerification?: boolean }>;
+  signOut: () => Promise<void>;
+  sendPasswordReset: (email: string) => Promise<{ error: string | null }>;
+  updatePassword: (newPassword: string) => Promise<{ error: string | null }>;
+  refreshAuthData: () => Promise<void>;
+}
+
+const AuthContext = createContext<AuthContextValue | undefined>(undefined);
+
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const [session, setSession] = useState<Session | null>(null);
+  const [user, setUser] = useState<User | null>(null);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [teacher, setTeacher] = useState<Teacher | null>(null);
+  const [student, setStudent] = useState<Student | null>(null);
+  const [settings, setSettings] = useState<InstitutionSettings | null>(null);
+  const [loading, setLoading] = useState<boolean>(isSupabaseConfigured);
+
+  const loadUserContext = useCallback(async (currentUser: User | null) => {
+    if (!isSupabaseConfigured) {
+      setLoading(false);
+      return;
+    }
+
+    try {
+      const { data: settingsData } = await supabase
+        .from('institution_settings')
+        .select('*')
+        .limit(1)
+        .maybeSingle();
+
+      if (settingsData) {
+        setSettings(settingsData as InstitutionSettings);
+      }
+
+      if (!currentUser) {
+        setProfile(null);
+        setTeacher(null);
+        setStudent(null);
+        return;
+      }
+
+      const { data: profileData } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('id', currentUser.id)
+        .maybeSingle();
+
+      const typedProfile = (profileData as Profile | null) ?? null;
+      setProfile(typedProfile);
+
+      if (typedProfile?.role === 'teacher') {
+        const { data: teacherData } = await supabase
+          .from('teachers')
+          .select('*, department:departments(*)')
+          .eq('profile_id', currentUser.id)
+          .maybeSingle();
+        setTeacher((teacherData as Teacher | null) ?? null);
+        setStudent(null);
+      } else if (typedProfile?.role === 'student') {
+        const { data: studentData } = await supabase
+          .from('students')
+          .select('*, course:courses(*), academic_year:academic_years(*), semester:semesters(*), division:divisions(*)')
+          .eq('profile_id', currentUser.id)
+          .maybeSingle();
+        setStudent((studentData as Student | null) ?? null);
+        setTeacher(null);
+      } else {
+        setTeacher(null);
+        setStudent(null);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured) {
+      setLoading(false);
+      return;
+    }
+
+    let isMounted = true;
+
+    supabase.auth.getSession().then(({ data }) => {
+      if (!isMounted) return;
+      setSession(data.session);
+      setUser(data.session?.user ?? null);
+      void loadUserContext(data.session?.user ?? null);
+    });
+
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      if (!isMounted) return;
+      setSession(nextSession);
+      setUser(nextSession?.user ?? null);
+      void loadUserContext(nextSession?.user ?? null);
+    });
+
+    return () => {
+      isMounted = false;
+      authListener.subscription.unsubscribe();
+    };
+  }, [loadUserContext]);
+
+  const refreshAuthData = useCallback(async () => {
+    setLoading(true);
+    const { data } = await supabase.auth.getUser();
+    setUser(data.user ?? null);
+    await loadUserContext(data.user ?? null);
+  }, [loadUserContext]);
+
+  const signIn = async (email: string, password: string): Promise<{ error: string | null; role?: UserRole }> => {
+    if (!isSupabaseConfigured) {
+      return { error: 'Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to .env.' };
+    }
+
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: email.trim().toLowerCase(),
+      password,
+    });
+
+    if (error) {
+      return { error: error.message };
+    }
+
+    if (data.user) {
+      const { data: profileData } = await supabase
+        .from('profiles')
+        .select('role, status')
+        .eq('id', data.user.id)
+        .maybeSingle();
+
+      if (profileData?.status === 'suspended' || profileData?.status === 'inactive') {
+        await supabase.auth.signOut();
+        return { error: 'Your account has been deactivated. Please contact your institution administrator.' };
+      }
+
+      await loadUserContext(data.user);
+      return { error: null, role: profileData?.role as UserRole | undefined };
+    }
+
+    return { error: null };
+  };
+
+  const signUpTeacher = async (payload: TeacherSignupPayload) => {
+    if (!isSupabaseConfigured) {
+      return { error: 'Supabase is not configured. Configure .env before registering.' };
+    }
+
+    const redirectTo = `${window.location.origin}/login/teacher`;
+    const { data, error } = await supabase.auth.signUp({
+      email: payload.email.trim().toLowerCase(),
+      password: payload.password,
+      options: {
+        emailRedirectTo: redirectTo,
+        data: {
+          full_name: payload.fullName.trim(),
+          requested_role: 'teacher',
+          faculty_id: payload.facultyId.trim(),
+          department_id: payload.departmentId,
+        },
+      },
+    });
+
+    if (error) {
+      return { error: error.message };
+    }
+
+    if (data.user && data.session) {
+      const { error: rpcError } = await supabase.rpc('register_teacher_profile', {
+        p_full_name: payload.fullName.trim(),
+        p_faculty_id: payload.facultyId.trim(),
+        p_department_id: payload.departmentId,
+      });
+      if (rpcError) {
+        return { error: rpcError.message };
+      }
+      await loadUserContext(data.user);
+      return { error: null, requiresEmailVerification: false };
+    }
+
+    return { error: null, requiresEmailVerification: true };
+  };
+
+  const signUpStudent = async (payload: StudentSignupPayload) => {
+    if (!isSupabaseConfigured) {
+      return { error: 'Supabase is not configured. Configure .env before registering.' };
+    }
+
+    const redirectTo = `${window.location.origin}/login/student`;
+    const { data, error } = await supabase.auth.signUp({
+      email: payload.email.trim().toLowerCase(),
+      password: payload.password,
+      options: {
+        emailRedirectTo: redirectTo,
+        data: {
+          full_name: payload.fullName.trim(),
+          requested_role: 'student',
+          roll_number: payload.rollNumber.trim(),
+          prn_number: payload.prnNumber.trim(),
+          course_id: payload.courseId,
+          academic_year_id: payload.academicYearId,
+          semester_id: payload.semesterId,
+          division_id: payload.divisionId,
+        },
+      },
+    });
+
+    if (error) {
+      return { error: error.message };
+    }
+
+    if (data.user && data.session) {
+      const { error: rpcError } = await supabase.rpc('register_student_profile', {
+        p_full_name: payload.fullName.trim(),
+        p_roll_number: payload.rollNumber.trim(),
+        p_prn_number: payload.prnNumber.trim(),
+        p_course_id: payload.courseId,
+        p_academic_year_id: payload.academicYearId,
+        p_semester_id: payload.semesterId,
+        p_division_id: payload.divisionId,
+      });
+      if (rpcError) {
+        return { error: rpcError.message };
+      }
+      await loadUserContext(data.user);
+      return { error: null, requiresEmailVerification: false };
+    }
+
+    return { error: null, requiresEmailVerification: true };
+  };
+
+  const signOut = async () => {
+    if (isSupabaseConfigured) {
+      await supabase.auth.signOut();
+    }
+    setSession(null);
+    setUser(null);
+    setProfile(null);
+    setTeacher(null);
+    setStudent(null);
+  };
+
+  const sendPasswordReset = async (email: string) => {
+    if (!isSupabaseConfigured) {
+      return { error: 'Supabase is not configured.' };
+    }
+    const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
+      redirectTo: `${window.location.origin}/reset-password`,
+    });
+    return { error: error ? error.message : null };
+  };
+
+  const updatePassword = async (newPassword: string) => {
+    if (!isSupabaseConfigured) {
+      return { error: 'Supabase is not configured.' };
+    }
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    return { error: error ? error.message : null };
+  };
+
+  return (
+    <AuthContext.Provider
+      value={{
+        session,
+        user,
+        profile,
+        teacher,
+        student,
+        settings,
+        loading,
+        signIn,
+        signUpTeacher,
+        signUpStudent,
+        signOut,
+        sendPasswordReset,
+        updatePassword,
+        refreshAuthData,
+      }}
+    >
+      {children}
+    </AuthContext.Provider>
+  );
+}
+
+export function useAuth() {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error('useAuth must be used inside AuthProvider');
+  return ctx;
+}
