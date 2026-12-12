@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Download, FileSpreadsheet, Printer, Search } from 'lucide-react';
+import { ArrowUpDown, Download, FileSpreadsheet, Printer, Search } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { StatusBadge } from '../ui/StatusBadge';
@@ -24,11 +24,14 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
   const [subjectFilter, setSubjectFilter] = useState('all');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
+  const [sortCol, setSortCol] = useState<number>(0);
+  const [sortAsc, setSortAsc] = useState<boolean>(true);
   const [page, setPage] = useState(1);
   const pageSize = 15;
 
   const minThreshold = settings?.min_attendance_percentage ?? 75;
   const latePolicy = settings?.late_policy ?? 'count_as_present';
+  const leavePolicy = settings?.approved_leave_policy ?? 'count_as_present';
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -79,11 +82,10 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
     });
   }, [records, departmentFilter, subjectFilter, dateFrom, dateTo, search]);
 
-  // Student-wise aggregated rows
   const studentRows = useMemo(() => {
     const map = new Map<
       string,
-      { roll: string; name: string; division: string; present: number; late: number; absent: number; total: number }
+      { roll: string; name: string; division: string; present: number; late: number; leave: number; absent: number; total: number }
     >();
     filteredRecords.forEach((r) => {
       if (!r.student) return;
@@ -93,41 +95,53 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
         division: r.student.division?.name ?? '--',
         present: 0,
         late: 0,
+        leave: 0,
         absent: 0,
         total: 0,
       };
-      cur.total += 1;
-      cur[r.status] += 1;
+      if (r.status === 'approved_leave' && leavePolicy === 'exclude_from_total') {
+        cur.leave += 1;
+      } else {
+        cur.total += 1;
+        if (r.status === 'present') cur.present += 1;
+        else if (r.status === 'late') cur.late += 1;
+        else if (r.status === 'approved_leave') cur.leave += 1;
+        else cur.absent += 1;
+      }
       map.set(r.student.id, cur);
     });
-    return [...map.values()]
-      .map((row) => {
-        const effective = calculateEffectiveAttended(row.present, row.late, latePolicy);
-        const pct = calculateAttendancePercentage(effective, row.total);
-        return { ...row, effective, pct };
-      })
-      .sort((a, b) => a.roll.localeCompare(b.roll, undefined, { numeric: true }));
-  }, [filteredRecords, latePolicy]);
+    return [...map.values()].map((row) => {
+      const effective = calculateEffectiveAttended(row.present, row.late, latePolicy, row.leave, leavePolicy);
+      const pct = calculateAttendancePercentage(effective, row.total);
+      return { ...row, effective, pct };
+    });
+  }, [filteredRecords, latePolicy, leavePolicy]);
 
-  // Subject-wise aggregated rows
   const subjectRows = useMemo(() => {
     const map = new Map<
       string,
-      { code: string; name: string; present: number; late: number; absent: number; total: number }
+      { code: string; name: string; present: number; late: number; leave: number; absent: number; total: number }
     >();
     filteredRecords.forEach((r) => {
       const sub = r.session?.subject;
       if (!sub) return;
-      const cur = map.get(sub.id) ?? { code: sub.code, name: sub.name, present: 0, late: 0, absent: 0, total: 0 };
-      cur.total += 1;
-      cur[r.status] += 1;
+      const cur = map.get(sub.id) ?? { code: sub.code, name: sub.name, present: 0, late: 0, leave: 0, absent: 0, total: 0 };
+      if (r.status === 'approved_leave' && leavePolicy === 'exclude_from_total') {
+        cur.leave += 1;
+      } else {
+        cur.total += 1;
+        if (r.status === 'present') cur.present += 1;
+        else if (r.status === 'late') cur.late += 1;
+        else if (r.status === 'approved_leave') cur.leave += 1;
+        else cur.absent += 1;
+      }
       map.set(sub.id, cur);
     });
     return [...map.values()].map((row) => {
-      const effective = calculateEffectiveAttended(row.present, row.late, latePolicy);
+      const effective = calculateEffectiveAttended(row.present, row.late, latePolicy, row.leave, leavePolicy);
       return { ...row, pct: calculateAttendancePercentage(effective, row.total) };
     });
-  }, [filteredRecords, latePolicy]);
+  }, [filteredRecords, latePolicy, leavePolicy]);
 
   const shortageRows = useMemo(
     () => studentRows.filter((r) => r.total > 0 && r.pct < minThreshold),
@@ -135,44 +149,46 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
   );
 
   const activeData = useMemo(() => {
+    let headers: string[] = [];
+    let rows: Array<Array<string | number>> = [];
     if (activeTab === 'student_summary') {
-      return {
-        headers: ['Roll No', 'Student Name', 'Division', 'Total', 'Present', 'Late', 'Absent', 'Percentage'],
-        rows: studentRows.map((r) => [r.roll, r.name, r.division, r.total, r.present, r.late, r.absent, `${r.pct}%`]),
-      };
-    }
-    if (activeTab === 'shortage') {
-      return {
-        headers: ['Roll No', 'Student Name', 'Division', 'Attended', 'Total', 'Percentage', 'Deficit'],
-        rows: shortageRows.map((r) => [
-          r.roll,
-          r.name,
-          r.division,
-          r.effective,
-          r.total,
-          `${r.pct}%`,
-          `${Math.max(0, Math.round((minThreshold - r.pct) * 100) / 100)}%`,
-        ]),
-      };
-    }
-    if (activeTab === 'subject_summary') {
-      return {
-        headers: ['Subject Code', 'Subject Name', 'Total Marks', 'Present', 'Late', 'Absent', 'Attendance %'],
-        rows: subjectRows.map((r) => [r.code, r.name, r.total, r.present, r.late, r.absent, `${r.pct}%`]),
-      };
-    }
-    return {
-      headers: ['Date', 'Subject', 'Teacher', 'Student', 'Roll', 'Status'],
-      rows: filteredRecords.map((r) => [
+      headers = ['Roll No', 'Student Name', 'Division', 'Total', 'Present', 'Late', 'Absent', 'Percentage'];
+      rows = studentRows.map((r) => [r.roll, r.name, r.division, r.total, r.present, r.late, r.absent, `${r.pct}%`]);
+    } else if (activeTab === 'shortage') {
+      headers = ['Roll No', 'Student Name', 'Division', 'Attended', 'Total', 'Percentage', 'Deficit'];
+      rows = shortageRows.map((r) => [
+        r.roll,
+        r.name,
+        r.division,
+        r.effective,
+        r.total,
+        `${r.pct}%`,
+        `${Math.max(0, Math.round((minThreshold - r.pct) * 100) / 100)}%`,
+      ]);
+    } else if (activeTab === 'subject_summary') {
+      headers = ['Subject Code', 'Subject Name', 'Total Marks', 'Present', 'Late', 'Absent', 'Attendance %'];
+      rows = subjectRows.map((r) => [r.code, r.name, r.total, r.present, r.late, r.absent, `${r.pct}%`]);
+    } else {
+      headers = ['Date', 'Subject', 'Teacher', 'Student', 'Roll', 'Status'];
+      rows = filteredRecords.map((r) => [
         r.session?.session_date ?? '',
         `${r.session?.subject?.code ?? ''} ${r.session?.subject?.name ?? ''}`,
         r.session?.teacher?.profile?.full_name ?? '',
         r.student?.full_name ?? '',
         r.student?.roll_number ?? '',
         r.status.toUpperCase(),
-      ]),
-    };
-  }, [activeTab, studentRows, shortageRows, subjectRows, filteredRecords, minThreshold]);
+      ]);
+    }
+
+    const sortedRows = [...rows].sort((a, b) => {
+      const av = String(a[sortCol] ?? '');
+      const bv = String(b[sortCol] ?? '');
+      const cmp = av.localeCompare(bv, undefined, { numeric: true });
+      return sortAsc ? cmp : -cmp;
+    });
+
+    return { headers, rows: sortedRows };
+  }, [activeTab, studentRows, shortageRows, subjectRows, filteredRecords, minThreshold, sortCol, sortAsc]);
 
   const totalPages = Math.max(1, Math.ceil(activeData.rows.length / pageSize));
   const pagedRows = activeData.rows.slice((page - 1) * pageSize, page * pageSize);
@@ -181,11 +197,11 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold">
+          <h1 className="font-display text-2xl font-bold">
             {role === 'admin' ? 'Institutional Attendance Reports' : 'Teacher Student Reports'}
           </h1>
-          <p className="text-sm text-[#64748B]">
-            Real-time analytics calculated from verified attendance records.
+          <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">
+            {settings?.institution_name ?? 'Attendify'} &middot; Threshold {minThreshold}%
           </p>
         </div>
         <div className="no-print flex flex-wrap gap-2">
@@ -194,14 +210,13 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
             onClick={() => exportToCsv(`attendify-${activeTab}`, activeData.headers, activeData.rows)}
             className="btn-secondary"
           >
-            <FileSpreadsheet className="w-4 h-4" />
-            Export CSV
+            <FileSpreadsheet className="w-4 h-4" /> Export CSV
           </button>
           <button
             type="button"
             onClick={() =>
               exportToPdf(
-                `Attendify Report — ${activeTab.replace('_', ' ').toUpperCase()}`,
+                `${settings?.institution_name ?? 'Attendify'} — ${activeTab.replace('_', ' ').toUpperCase()}`,
                 `Generated ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} | Threshold: ${minThreshold}%`,
                 `attendify-${activeTab}`,
                 activeData.headers,
@@ -210,12 +225,10 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
             }
             className="btn-secondary"
           >
-            <Download className="w-4 h-4" />
-            Export PDF
+            <Download className="w-4 h-4" /> Export PDF
           </button>
           <button type="button" onClick={() => window.print()} className="btn-primary">
-            <Printer className="w-4 h-4" />
-            Print
+            <Printer className="w-4 h-4" /> Print
           </button>
         </div>
       </div>
@@ -235,12 +248,13 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
             type="button"
             onClick={() => {
               setActiveTab(tab.id);
+              setSortCol(0);
               setPage(1);
             }}
             className={`px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors ${
               activeTab === tab.id
                 ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
-                : 'bg-white dark:bg-slate-900 border-[#E2E8F0] dark:border-slate-800 text-[#64748B]'
+                : 'bg-white dark:bg-[#18181B] border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
             }`}
           >
             {tab.label}
@@ -251,7 +265,7 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
       {/* Filters */}
       <div className="no-print card-surface p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
         <div className="relative">
-          <Search className="w-4 h-4 text-[#64748B] absolute left-3 top-3" />
+          <Search className="w-4 h-4 text-[#64748B] absolute left-3 top-3.5" />
           <input
             type="text"
             value={search}
@@ -266,16 +280,12 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
         {role === 'admin' && (
           <select value={departmentFilter} onChange={(e) => setDepartmentFilter(e.target.value)} className="input-field">
             <option value="all">All Departments</option>
-            {departments.map((d) => (
-              <option key={d.id} value={d.id}>{d.name}</option>
-            ))}
+            {departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
           </select>
         )}
         <select value={subjectFilter} onChange={(e) => setSubjectFilter(e.target.value)} className="input-field">
           <option value="all">All Subjects</option>
-          {subjects.map((s) => (
-            <option key={s.id} value={s.id}>{s.code} — {s.name}</option>
-          ))}
+          {subjects.map((s) => <option key={s.id} value={s.id}>{s.code} — {s.name}</option>)}
         </select>
         <input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} className="input-field" aria-label="From date" />
         <input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} className="input-field" aria-label="To date" />
@@ -289,19 +299,34 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
         <div className="card-surface overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
-              <thead className="bg-slate-50 dark:bg-slate-800/50 text-xs uppercase text-[#64748B]">
+              <thead className="bg-slate-50 dark:bg-[#27272A]/60 text-xs uppercase text-[#64748B]">
                 <tr>
-                  {activeData.headers.map((h) => (
-                    <th key={h} className="px-5 py-3">{h}</th>
+                  {activeData.headers.map((h, colIdx) => (
+                    <th key={h} className="px-5 py-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (sortCol === colIdx) setSortAsc((s) => !s);
+                          else {
+                            setSortCol(colIdx);
+                            setSortAsc(true);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 hover:text-[#0F172A] dark:hover:text-white"
+                      >
+                        {h}
+                        <ArrowUpDown className="w-3 h-3" />
+                      </button>
+                    </th>
                   ))}
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#E2E8F0] dark:divide-slate-800">
+              <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#3F3F46] tabular-metrics">
                 {pagedRows.map((row, idx) => (
                   <tr key={idx}>
                     {row.map((cell, cIdx) => {
                       const str = String(cell);
-                      const isStatus = ['PRESENT', 'ABSENT', 'LATE'].includes(str);
+                      const isStatus = ['PRESENT', 'ABSENT', 'LATE', 'APPROVED_LEAVE'].includes(str);
                       return (
                         <td key={cIdx} className="px-5 py-3 text-xs sm:text-sm">
                           {isStatus ? <StatusBadge status={str} /> : str}
@@ -314,28 +339,13 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
             </table>
           </div>
 
-          <div className="no-print px-5 py-3 border-t border-[#E2E8F0] dark:border-slate-800 flex items-center justify-between text-xs text-[#64748B]">
+          <div className="no-print px-5 py-3 border-t border-[#E2E8F0] dark:border-[#3F3F46] flex items-center justify-between text-xs text-[#64748B]">
             <span>
-              Showing {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, activeData.rows.length)} of{' '}
-              {activeData.rows.length}
+              Showing {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, activeData.rows.length)} of {activeData.rows.length}
             </span>
             <div className="flex gap-2">
-              <button
-                type="button"
-                disabled={page <= 1}
-                onClick={() => setPage((p) => p - 1)}
-                className="btn-secondary px-3 py-1 text-xs"
-              >
-                Previous
-              </button>
-              <button
-                type="button"
-                disabled={page >= totalPages}
-                onClick={() => setPage((p) => p + 1)}
-                className="btn-secondary px-3 py-1 text-xs"
-              >
-                Next
-              </button>
+              <button type="button" disabled={page <= 1} onClick={() => setPage((p) => p - 1)} className="btn-secondary px-3 py-1 min-h-[34px] text-xs">Previous</button>
+              <button type="button" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)} className="btn-secondary px-3 py-1 min-h-[34px] text-xs">Next</button>
             </div>
           </div>
         </div>

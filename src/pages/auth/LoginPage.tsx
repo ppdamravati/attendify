@@ -1,20 +1,20 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Eye, EyeOff, Lock, Mail, ShieldCheck, GraduationCap, UserCheck } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Eye, EyeOff, Lock, Mail, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { BrandLogo } from '../../components/ui/BrandLogo';
 import { ConnectivityBanner } from '../../components/ui/ConnectivityBanner';
 import { getDashboardPathForRole } from '../../components/routes/ProtectedRoute';
-import type { UserRole } from '../../types/database';
 
-export function LoginPage({ portalRole }: { portalRole: UserRole }) {
-  const { signIn, user, profile } = useAuth();
+export function LoginPage() {
+  const { signIn, user, profile, sessionExpired, clearSessionExpired } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [rememberMe, setRememberMe] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -25,42 +25,18 @@ export function LoginPage({ portalRole }: { portalRole: UserRole }) {
     }
   }, [user, profile, navigate]);
 
-  const meta = {
-    teacher: {
-      title: 'Teacher Sign In',
-      subtitle: 'Access your assigned subjects, timetable, and classroom attendance sheet.',
-      icon: UserCheck,
-      registerPath: '/register/teacher',
-      registerLabel: 'Register as a Teacher',
-    },
-    student: {
-      title: 'Student Sign In',
-      subtitle: 'View live attendance percentages, history calendar, and recovery predictions.',
-      icon: GraduationCap,
-      registerPath: '/register/student',
-      registerLabel: 'Register as a Student',
-    },
-    admin: {
-      title: 'Administrator Console',
-      subtitle: 'Manage academic structure, approve faculty, verify students, and audit logs.',
-      icon: ShieldCheck,
-      registerPath: null,
-      registerLabel: null,
-    },
-  }[portalRole];
-
-  const Icon = meta.icon;
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    clearSessionExpired();
+
     if (!email.trim() || !password) {
-      setErrorMsg('Please enter both your email and password.');
+      setErrorMsg('Please enter both your email address and password.');
       return;
     }
 
     setSubmitting(true);
-    const { error, role } = await signIn(email, password);
+    const { error, role } = await signIn(email, password, rememberMe);
     setSubmitting(false);
 
     if (error) {
@@ -68,122 +44,213 @@ export function LoginPage({ portalRole }: { portalRole: UserRole }) {
       return;
     }
 
-    showToast('Signed in successfully', { variant: 'success' });
-    navigate(getDashboardPathForRole(role ?? portalRole), { replace: true });
+    showToast('Welcome back', { variant: 'success' });
+    navigate(getDashboardPathForRole(role), { replace: true });
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-slate-950">
+    <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-[#09090B]">
       <ConnectivityBanner />
-      <div className="flex-1 flex items-center justify-center p-4 sm:p-6">
-        <div className="w-full max-w-md space-y-6">
+
+      <div className="flex-1 grid grid-cols-1 lg:grid-cols-2">
+        {/* Desktop Split-Screen Left Showcase (Hidden on mobile for instant reachability) */}
+        <div className="hidden lg:flex flex-col justify-between p-12 bg-[#0F172A] dark:bg-[#18181B] text-white border-r border-slate-800 dark:border-[#3F3F46]">
           <div className="flex items-center justify-between">
-            <Link to="/" className="inline-flex items-center gap-1.5 text-sm text-[#64748B] hover:text-[#0F172A] dark:hover:text-white">
-              <ArrowLeft className="w-4 h-4" />
-              Home
+            <Link to="/" className="inline-flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-[#4F46E5] flex items-center justify-center">
+                <span className="font-display font-bold text-white text-lg">A</span>
+              </div>
+              <div>
+                <p className="font-display font-bold text-lg leading-none">Attendify</p>
+                <p className="text-[11px] text-slate-400">Your classroom. Connected.</p>
+              </div>
             </Link>
-            <BrandLogo />
+            <Link to="/" className="text-xs font-medium text-slate-400 hover:text-white transition-colors">
+              &larr; Back to website
+            </Link>
           </div>
 
-          <div className="card-surface p-7 sm:p-8 shadow-card">
-            <div className="flex items-center gap-3 mb-5">
-              <div className="w-11 h-11 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-[#4F46E5] dark:text-indigo-400 flex items-center justify-center">
-                <Icon className="w-5 h-5" />
-              </div>
-              <div>
-                <h1 className="text-xl font-bold text-[#0F172A] dark:text-white">{meta.title}</h1>
-                <p className="text-xs text-[#64748B] dark:text-slate-400">{meta.subtitle}</p>
-              </div>
+          <div className="max-w-md space-y-6">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-500/15 border border-indigo-400/30 text-[#818CF8] text-xs font-medium">
+              <ShieldCheck className="w-3.5 h-3.5" />
+              Role-Verified Institutional Access
             </div>
+            <h2 className="font-display text-3xl font-bold leading-tight">
+              Attendance, intelligently simplified.
+            </h2>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              Sign in once with your institutional email and password. Attendify automatically routes you to your authorized academic workspace.
+            </p>
 
-            {/* Role switch links */}
-            <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 mb-6 text-xs font-semibold">
-              {(['student', 'teacher', 'admin'] as const).map((r) => (
-                <Link
-                  key={r}
-                  to={`/login/${r}`}
-                  className={`py-1.5 text-center rounded-md capitalize transition-colors ${
-                    portalRole === r
-                      ? 'bg-white dark:bg-slate-900 text-[#4F46E5] dark:text-indigo-300 shadow-sm'
-                      : 'text-[#64748B] hover:text-[#0F172A] dark:hover:text-slate-200'
-                  }`}
-                >
-                  {r}
-                </Link>
-              ))}
-            </div>
-
-            {errorMsg && (
-              <div role="alert" className="mb-4 p-3 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 text-xs text-red-700 dark:text-red-300">
-                {errorMsg}
+            {/* Subtle connected education preview card */}
+            <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-5 space-y-4">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-400 font-medium">Sample Academic Snapshot</span>
+                <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 font-semibold">
+                  Live Sync
+                </span>
               </div>
-            )}
-
-            <form onSubmit={handleSubmit} className="space-y-4">
-              <div>
-                <label htmlFor="login-email" className="block text-xs font-semibold text-[#0F172A] dark:text-slate-200 mb-1.5">
-                  Institutional Email
-                </label>
-                <div className="relative">
-                  <Mail className="w-4 h-4 text-[#64748B] absolute left-3.5 top-3" />
-                  <input
-                    id="login-email"
-                    type="email"
-                    required
-                    autoComplete="email"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="name@institution.edu"
-                    className="input-field pl-10"
-                  />
+              <div className="grid grid-cols-3 gap-3 text-center">
+                <div className="p-2.5 rounded-lg bg-slate-800/70">
+                  <p className="text-[11px] text-slate-400">Overall</p>
+                  <p className="text-lg font-bold tabular-metrics">88.4%</p>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-800/70">
+                  <p className="text-[11px] text-slate-400">Conducted</p>
+                  <p className="text-lg font-bold tabular-metrics">112</p>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-800/70">
+                  <p className="text-[11px] text-slate-400">Status</p>
+                  <p className="text-lg font-bold text-emerald-400">Good</p>
                 </div>
               </div>
+              <div className="flex items-center gap-2 text-xs text-slate-300">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>Encrypted session with PostgreSQL Row-Level Security</span>
+              </div>
+            </div>
+          </div>
 
+          <p className="text-xs text-slate-500">
+            &copy; {new Date().getFullYear()} Attendify. Protected academic environment.
+          </p>
+        </div>
+
+        {/* Right Section: Clean Universal Login Form */}
+        <div className="flex flex-col justify-center items-center p-5 sm:p-10">
+          <div className="w-full max-w-md space-y-6">
+            {/* Compact Mobile Header */}
+            <div className="flex lg:hidden items-center justify-between">
+              <Link
+                to="/"
+                className="inline-flex items-center gap-1.5 text-sm font-medium text-[#64748B] dark:text-[#A1A1AA] hover:text-[#0F172A]"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Home
+              </Link>
+              <BrandLogo showTagline />
+            </div>
+
+            <div className="card-surface p-6 sm:p-8 shadow-card space-y-6">
               <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label htmlFor="login-password" className="block text-xs font-semibold text-[#0F172A] dark:text-slate-200">
-                    Password
+                <h1 className="font-display text-2xl font-bold text-[#0F172A] dark:text-[#FAFAFA]">
+                  Welcome back
+                </h1>
+                <p className="mt-1 text-sm text-[#64748B] dark:text-[#A1A1AA]">
+                  Sign in with your institutional email to continue.
+                </p>
+              </div>
+
+              {sessionExpired && (
+                <div
+                  role="status"
+                  className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-[#D97706] dark:text-amber-300"
+                >
+                  Your previous session expired. Please sign in again to continue.
+                </div>
+              )}
+
+              {errorMsg && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 text-xs text-[#DC2626] dark:text-red-300"
+                >
+                  {errorMsg}
+                </div>
+              )}
+
+              <form onSubmit={handleSubmit} className="space-y-4">
+                <div>
+                  <label htmlFor="login-email" className="block text-xs font-semibold mb-1.5">
+                    Email Address
                   </label>
-                  <Link to="/forgot-password" className="text-xs font-medium text-[#4F46E5] dark:text-indigo-400 hover:underline">
-                    Forgot password?
+                  <div className="relative">
+                    <Mail className="w-4 h-4 text-[#64748B] dark:text-[#A1A1AA] absolute left-3.5 top-3.5" />
+                    <input
+                      id="login-email"
+                      type="email"
+                      inputMode="email"
+                      required
+                      autoComplete="email"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="you@institution.edu"
+                      className="input-field pl-10"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label htmlFor="login-password" className="block text-xs font-semibold">
+                      Password
+                    </label>
+                    <Link
+                      to="/forgot-password"
+                      className="text-xs font-medium text-[#4F46E5] dark:text-[#818CF8] hover:underline"
+                    >
+                      Forgot password?
+                    </Link>
+                  </div>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-[#64748B] dark:text-[#A1A1AA] absolute left-3.5 top-3.5" />
+                    <input
+                      id="login-password"
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Enter your password"
+                      className="input-field pl-10 pr-11"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((p) => !p)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1.5 p-2 rounded-lg text-[#64748B] dark:text-[#A1A1AA] hover:text-[#0F172A] dark:hover:text-white"
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2.5 text-xs text-[#64748B] dark:text-[#A1A1AA] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={rememberMe}
+                    onChange={(e) => setRememberMe(e.target.checked)}
+                    className="w-4 h-4 rounded accent-[#4F46E5]"
+                  />
+                  <span>Remember me on this device</span>
+                </label>
+
+                <button type="submit" disabled={submitting} className="btn-primary w-full">
+                  {submitting ? 'Signing in...' : 'Sign In'}
+                </button>
+              </form>
+
+              <div className="pt-4 border-t border-[#E2E8F0] dark:border-[#3F3F46] space-y-3 text-center">
+                <p className="text-xs text-[#64748B] dark:text-[#A1A1AA]">
+                  New student?{' '}
+                  <Link
+                    to="/register"
+                    className="font-semibold text-[#4F46E5] dark:text-[#818CF8] hover:underline"
+                  >
+                    Create Student Account
+                  </Link>
+                </p>
+                <div className="flex items-center justify-center gap-4 text-[11px] text-[#64748B] dark:text-[#A1A1AA]">
+                  <Link to="/privacy" className="hover:underline">
+                    Privacy Policy
+                  </Link>
+                  <span>&middot;</span>
+                  <Link to="/terms" className="hover:underline">
+                    Terms of Use
                   </Link>
                 </div>
-                <div className="relative">
-                  <Lock className="w-4 h-4 text-[#64748B] absolute left-3.5 top-3" />
-                  <input
-                    id="login-password"
-                    type={showPassword ? 'text' : 'password'}
-                    required
-                    autoComplete="current-password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Enter your password"
-                    className="input-field pl-10 pr-10"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword((p) => !p)}
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    className="absolute right-3 top-2.5 text-[#64748B] hover:text-[#0F172A]"
-                  >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
               </div>
-
-              <button type="submit" disabled={submitting} className="btn-primary w-full py-2.5">
-                {submitting ? 'Signing in...' : 'Sign In'}
-              </button>
-            </form>
-
-            {meta.registerPath && (
-              <p className="mt-5 text-center text-xs text-[#64748B] dark:text-slate-400">
-                Need an account?{' '}
-                <Link to={meta.registerPath} className="font-semibold text-[#4F46E5] dark:text-indigo-400 hover:underline">
-                  {meta.registerLabel}
-                </Link>
-              </p>
-            )}
+            </div>
           </div>
         </div>
       </div>

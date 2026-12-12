@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { WifiOff, Download, DatabaseZap } from 'lucide-react';
+import { WifiOff, Download, DatabaseZap, RefreshCw, Share } from 'lucide-react';
 import { useConnectivity } from '../../contexts/ConnectivityContext';
+import { Modal } from './Modal';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -10,8 +11,14 @@ interface BeforeInstallPromptEvent extends Event {
 export function usePwaInstall() {
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState(false);
+  const [isIosSafari, setIsIosSafari] = useState(false);
 
   useEffect(() => {
+    const ua = window.navigator.userAgent;
+    const isIos = /iPad|iPhone|iPod/.test(ua);
+    const isSafari = /Safari/.test(ua) && !/CriOS|FxiOS|EdgiOS/.test(ua);
+    setIsIosSafari(isIos && isSafari);
+
     const onBeforeInstall = (e: Event) => {
       e.preventDefault();
       setInstallPrompt(e as BeforeInstallPromptEvent);
@@ -45,54 +52,103 @@ export function usePwaInstall() {
     return false;
   };
 
-  return { canInstall: Boolean(installPrompt) && !isInstalled, isInstalled, triggerInstall };
+  return {
+    canInstall: (Boolean(installPrompt) || isIosSafari) && !isInstalled,
+    hasNativePrompt: Boolean(installPrompt),
+    isIosSafari,
+    isInstalled,
+    triggerInstall,
+  };
 }
 
 export function ConnectivityBanner() {
   const { isOnline, isConfigured, isDatabaseReachable } = useConnectivity();
-  const { canInstall, triggerInstall } = usePwaInstall();
+  const { canInstall, hasNativePrompt, isIosSafari, triggerInstall } = usePwaInstall();
+  const [iosGuideOpen, setIosGuideOpen] = useState(false);
+  const [updateReady, setUpdateReady] = useState(false);
 
-  if (isOnline && isConfigured && isDatabaseReachable && !canInstall) {
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+    navigator.serviceWorker.ready
+      .then((reg) => {
+        reg.addEventListener('updatefound', () => {
+          const worker = reg.installing;
+          if (!worker) return;
+          worker.addEventListener('statechange', () => {
+            if (worker.state === 'installed' && navigator.serviceWorker.controller) {
+              setUpdateReady(true);
+            }
+          });
+        });
+      })
+      .catch(() => {});
+  }, []);
+
+  if (isOnline && isConfigured && isDatabaseReachable && !canInstall && !updateReady) {
     return null;
   }
 
   return (
-    <div className="no-print space-y-2">
+    <div className="no-print space-y-1">
       {!isConfigured && (
-        <div className="bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-800 px-4 py-2.5 text-xs sm:text-sm text-amber-900 dark:text-amber-200 flex items-center justify-center gap-2">
+        <div className="bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-800 px-4 py-2 text-xs text-[#D97706] dark:text-amber-200 flex items-center justify-center gap-2 text-center">
           <DatabaseZap className="w-4 h-4 shrink-0" />
           <span>
-            Supabase environment variables (<code className="font-mono font-semibold">VITE_SUPABASE_URL</code> and{' '}
-            <code className="font-mono font-semibold">VITE_SUPABASE_ANON_KEY</code>) are not configured in{' '}
-            <code className="font-mono">.env</code>. Add them to connect to your live database.
+            Database configuration pending: add <code className="font-mono font-semibold">VITE_SUPABASE_URL</code> and{' '}
+            <code className="font-mono font-semibold">VITE_SUPABASE_ANON_KEY</code> to <code className="font-mono">.env</code>.
           </span>
         </div>
       )}
       {!isOnline && (
-        <div className="bg-red-600 text-white px-4 py-2 text-xs sm:text-sm flex items-center justify-center gap-2">
+        <div className="bg-[#DC2626] text-white px-4 py-2 text-xs flex items-center justify-center gap-2">
           <WifiOff className="w-4 h-4 shrink-0" />
-          <span>You are offline. Attendance submission requires a verified database connection.</span>
+          <span>Offline mode: Attendance submission requires a live database connection.</span>
         </div>
       )}
       {isOnline && isConfigured && !isDatabaseReachable && (
-        <div className="bg-amber-600 text-white px-4 py-2 text-xs sm:text-sm flex items-center justify-center gap-2">
+        <div className="bg-[#D97706] text-white px-4 py-2 text-xs flex items-center justify-center gap-2">
           <DatabaseZap className="w-4 h-4 shrink-0" />
-          <span>Unable to reach Supabase database. Verify your URL, anon key, and SQL migrations.</span>
+          <span>Unable to reach database. Verify Supabase URL, anon key, and SQL migrations.</span>
         </div>
       )}
-      {canInstall && (
-        <div className="bg-indigo-50 dark:bg-indigo-950/60 border-b border-indigo-200 dark:border-indigo-800 px-4 py-2 text-xs sm:text-sm text-indigo-900 dark:text-indigo-200 flex items-center justify-center gap-3">
-          <span>Install Attendify on your device for instant classroom access.</span>
+      {updateReady && (
+        <div className="bg-[#4F46E5] text-white px-4 py-2 text-xs flex items-center justify-center gap-3">
+          <span>A new version of Attendify is available.</span>
           <button
             type="button"
-            onClick={() => void triggerInstall()}
-            className="inline-flex items-center gap-1.5 rounded-md bg-[#4F46E5] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#4338CA]"
+            onClick={() => window.location.reload()}
+            className="inline-flex items-center gap-1 rounded bg-white text-[#4F46E5] px-2.5 py-1 font-semibold"
           >
-            <Download className="w-3.5 h-3.5" />
-            Install App
+            <RefreshCw className="w-3 h-3" /> Update
           </button>
         </div>
       )}
+      {canInstall && (
+        <div className="bg-indigo-50 dark:bg-indigo-950/60 border-b border-indigo-200 dark:border-indigo-800 px-4 py-2 text-xs text-indigo-900 dark:text-indigo-200 flex items-center justify-center gap-3">
+          <span>Install Attendify on your device for instant classroom access.</span>
+          <button
+            type="button"
+            onClick={() => {
+              if (hasNativePrompt) void triggerInstall();
+              else if (isIosSafari) setIosGuideOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-md bg-[#4F46E5] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#4338CA]"
+          >
+            <Download className="w-3.5 h-3.5" /> Install App
+          </button>
+        </div>
+      )}
+
+      <Modal isOpen={iosGuideOpen} onClose={() => setIosGuideOpen(false)} title="Install Attendify on iOS">
+        <div className="space-y-3 text-sm text-[#64748B] dark:text-[#A1A1AA]">
+          <p className="flex items-center gap-2">
+            <Share className="w-4 h-4 text-[#4F46E5]" />
+            1. Tap the <strong>Share</strong> icon in Safari&apos;s toolbar.
+          </p>
+          <p>2. Scroll down and tap <strong>Add to Home Screen</strong>.</p>
+          <p>3. Tap <strong>Add</strong> to launch Attendify in standalone app mode.</p>
+        </div>
+      </Modal>
     </div>
   );
 }

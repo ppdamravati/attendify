@@ -7,33 +7,38 @@ import {
   Calculator,
   Calendar,
   CalendarDays,
-  CheckSquare,
+  ChevronLeft,
+  ChevronRight,
   ClipboardCheck,
   Clock,
+  Download,
   FileBarChart2,
   GitPullRequest,
   GraduationCap,
   History,
+  Home,
   Layers,
   LayoutDashboard,
   LogOut,
   Menu,
   Moon,
   ScrollText,
+  Search,
   Settings,
   ShieldCheck,
   Sun,
+  TrendingUp,
   User,
   UserCheck,
   Users,
   X,
-  Download,
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import { BrandLogo } from '../ui/BrandLogo';
 import { ConnectivityBanner, usePwaInstall } from '../ui/ConnectivityBanner';
+import { CommandPalette } from '../shared/CommandPalette';
 import type { UserRole } from '../../types/database';
 
 interface NavItem {
@@ -41,70 +46,111 @@ interface NavItem {
   to: string;
   icon: React.ComponentType<{ className?: string }>;
   end?: boolean;
-  badge?: number;
 }
 
 const TEACHER_NAV: NavItem[] = [
-  { label: 'Overview', to: '/teacher', icon: LayoutDashboard, end: true },
+  { label: 'Overview', to: '/teacher/dashboard', icon: LayoutDashboard, end: true },
   { label: 'Take Attendance', to: '/teacher/take-attendance', icon: ClipboardCheck },
   { label: 'My Subjects', to: '/teacher/subjects', icon: BookOpen },
   { label: 'My Classes', to: '/teacher/classes', icon: Users },
-  { label: 'Timetable', to: '/teacher/timetable', icon: CalendarDays },
-  { label: 'Attendance History', to: '/teacher/history', icon: History },
-  { label: 'Student Reports', to: '/teacher/reports', icon: FileBarChart2 },
-  { label: 'Correction Requests', to: '/teacher/corrections', icon: GitPullRequest },
+  { label: 'Schedule', to: '/teacher/timetable', icon: CalendarDays },
+  { label: 'History', to: '/teacher/history', icon: History },
+  { label: 'Reports', to: '/teacher/reports', icon: FileBarChart2 },
+  { label: 'Corrections', to: '/teacher/corrections', icon: GitPullRequest },
   { label: 'Notifications', to: '/teacher/notifications', icon: Bell },
   { label: 'Profile', to: '/teacher/profile', icon: User },
   { label: 'Settings', to: '/teacher/settings', icon: Settings },
 ];
 
 const STUDENT_NAV: NavItem[] = [
-  { label: 'Overview', to: '/student', icon: LayoutDashboard, end: true },
-  { label: 'My Attendance', to: '/student/attendance', icon: CheckSquare },
-  { label: 'Subject-wise Attendance', to: '/student/subjects', icon: BookOpen },
-  { label: 'Attendance History', to: '/student/history', icon: History },
+  { label: 'Overview', to: '/student/dashboard', icon: LayoutDashboard, end: true },
+  { label: 'Subjects', to: '/student/subjects', icon: BookOpen },
+  { label: 'History', to: '/student/history', icon: History },
   { label: 'Timetable', to: '/student/timetable', icon: CalendarDays },
-  { label: 'Attendance Calculator', to: '/student/calculator', icon: Calculator },
-  { label: 'Correction Requests', to: '/student/corrections', icon: GitPullRequest },
+  { label: 'Calculator', to: '/student/calculator', icon: Calculator },
+  { label: 'Recovery Plan', to: '/student/recovery', icon: TrendingUp },
+  { label: 'Corrections', to: '/student/corrections', icon: GitPullRequest },
   { label: 'Notifications', to: '/student/notifications', icon: Bell },
   { label: 'Profile', to: '/student/profile', icon: User },
   { label: 'Settings', to: '/student/settings', icon: Settings },
 ];
 
 const ADMIN_NAV: NavItem[] = [
-  { label: 'Overview', to: '/admin', icon: LayoutDashboard, end: true },
+  { label: 'Overview', to: '/admin/dashboard', icon: LayoutDashboard, end: true },
   { label: 'Manage Students', to: '/admin/students', icon: GraduationCap },
   { label: 'Manage Teachers', to: '/admin/teachers', icon: UserCheck },
-  { label: 'Manage Departments', to: '/admin/departments', icon: Building2 },
-  { label: 'Manage Courses', to: '/admin/courses', icon: BookOpen },
+  { label: 'Departments', to: '/admin/departments', icon: Building2 },
+  { label: 'Courses', to: '/admin/courses', icon: BookOpen },
   { label: 'Academic Years', to: '/admin/academic-years', icon: Calendar },
-  { label: 'Manage Semesters', to: '/admin/semesters', icon: Layers },
-  { label: 'Manage Divisions', to: '/admin/divisions', icon: Users },
-  { label: 'Manage Subjects', to: '/admin/subjects', icon: ClipboardCheck },
-  { label: 'Subject Allocation', to: '/admin/allocations', icon: ShieldCheck },
+  { label: 'Semesters', to: '/admin/semesters', icon: Layers },
+  { label: 'Divisions', to: '/admin/divisions', icon: Users },
+  { label: 'Subjects', to: '/admin/subjects', icon: ClipboardCheck },
+  { label: 'Allocations', to: '/admin/allocations', icon: ShieldCheck },
   { label: 'Time Slots', to: '/admin/time-slots', icon: Clock },
   { label: 'Timetable', to: '/admin/timetable', icon: CalendarDays },
-  { label: 'Attendance Reports', to: '/admin/reports', icon: FileBarChart2 },
-  { label: 'Correction Requests', to: '/admin/corrections', icon: GitPullRequest },
+  { label: 'Academic Calendar', to: '/admin/calendar', icon: Calendar },
+  { label: 'Reports', to: '/admin/reports', icon: FileBarChart2 },
+  { label: 'Corrections', to: '/admin/corrections', icon: GitPullRequest },
   { label: 'Activity Logs', to: '/admin/logs', icon: ScrollText },
-  { label: 'Institution Settings', to: '/admin/settings', icon: Settings },
+  { label: 'Settings', to: '/admin/settings', icon: Settings },
+];
+
+// Dedicated 5-tab mobile bottom bars per Sections 9 & 10
+const STUDENT_BOTTOM_NAV: NavItem[] = [
+  { label: 'Home', to: '/student/dashboard', icon: Home, end: true },
+  { label: 'Attendance', to: '/student/history', icon: History },
+  { label: 'Timetable', to: '/student/timetable', icon: CalendarDays },
+  { label: 'Calculator', to: '/student/calculator', icon: Calculator },
+  { label: 'Profile', to: '/student/profile', icon: User },
+];
+
+const TEACHER_BOTTOM_NAV: Array<NavItem & { prominent?: boolean }> = [
+  { label: 'Home', to: '/teacher/dashboard', icon: Home, end: true },
+  { label: 'Attendance', to: '/teacher/take-attendance', icon: ClipboardCheck, prominent: true },
+  { label: 'Schedule', to: '/teacher/timetable', icon: CalendarDays },
+  { label: 'Reports', to: '/teacher/reports', icon: FileBarChart2 },
+  { label: 'Profile', to: '/teacher/profile', icon: User },
+];
+
+const ADMIN_BOTTOM_NAV: NavItem[] = [
+  { label: 'Home', to: '/admin/dashboard', icon: Home, end: true },
+  { label: 'Students', to: '/admin/students', icon: GraduationCap },
+  { label: 'Teachers', to: '/admin/teachers', icon: UserCheck },
+  { label: 'Reports', to: '/admin/reports', icon: FileBarChart2 },
+  { label: 'Settings', to: '/admin/settings', icon: Settings },
 ];
 
 export function DashboardLayout({ role, children }: { role: UserRole; children: React.ReactNode }) {
   const { profile, user, signOut } = useAuth();
-  const { theme, toggleTheme } = useTheme();
+  const { resolvedTheme, toggleTheme } = useTheme();
   const { canInstall, triggerInstall } = usePwaInstall();
   const navigate = useNavigate();
+
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
 
   const navItems = role === 'teacher' ? TEACHER_NAV : role === 'student' ? STUDENT_NAV : ADMIN_NAV;
+  const bottomNavItems =
+    role === 'teacher' ? TEACHER_BOTTOM_NAV : role === 'student' ? STUDENT_BOTTOM_NAV : ADMIN_BOTTOM_NAV;
+
   const notificationRoute =
     role === 'teacher' ? '/teacher/notifications' : role === 'student' ? '/student/notifications' : '/admin/corrections';
 
   useEffect(() => {
-    if (!isSupabaseConfigured || !user) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((p) => !p);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
+  useEffect(() => {
+    if (!isSupabaseConfigured || !user) return;
     const loadUnread = async () => {
       const { count } = await supabase
         .from('notifications')
@@ -113,7 +159,6 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
         .eq('is_read', false);
       setUnreadCount(count ?? 0);
     };
-
     void loadUnread();
 
     const channel = supabase
@@ -137,19 +182,32 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
     navigate('/');
   };
 
-  const mobileBottomLinks = navItems.slice(0, 4);
-
   return (
-    <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-slate-950">
+    <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-[#09090B]">
       <ConnectivityBanner />
+      <CommandPalette role={role} isOpen={paletteOpen} onClose={() => setPaletteOpen(false)} />
+
       <div className="flex-1 flex">
-        {/* Desktop Sidebar */}
-        <aside className="no-print hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 border-r border-[#E2E8F0] dark:border-slate-800 bg-white dark:bg-slate-900 z-30">
-          <div className="h-16 px-5 flex items-center justify-between border-b border-[#E2E8F0] dark:border-slate-800">
-            <Link to="/" aria-label="Attendify Home">
-              <BrandLogo />
+        {/* Desktop Collapsible Sidebar */}
+        <aside
+          className={`no-print hidden lg:flex lg:flex-col lg:fixed lg:inset-y-0 border-r border-[#E2E8F0] dark:border-[#3F3F46] bg-white dark:bg-[#18181B] z-30 transition-all duration-200 ${
+            collapsed ? 'lg:w-20' : 'lg:w-64'
+          }`}
+        >
+          <div className="h-16 px-4 flex items-center justify-between border-b border-[#E2E8F0] dark:border-[#3F3F46]">
+            <Link to={`/${role}/dashboard`} aria-label="Attendify Dashboard">
+              <BrandLogo compact={collapsed} />
             </Link>
+            <button
+              type="button"
+              onClick={() => setCollapsed((c) => !c)}
+              aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              className="p-1.5 rounded-lg text-[#64748B] hover:bg-slate-100 dark:hover:bg-[#27272A]"
+            >
+              {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+            </button>
           </div>
+
           <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1" aria-label="Sidebar navigation">
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -159,19 +217,20 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
                   key={item.to}
                   to={item.to}
                   end={item.end}
+                  title={collapsed ? item.label : undefined}
                   className={({ isActive }) =>
                     `flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
                       isActive
-                        ? 'bg-indigo-50 text-[#4F46E5] dark:bg-indigo-950/70 dark:text-indigo-300'
-                        : 'text-[#64748B] dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-[#0F172A] dark:hover:text-slate-100'
+                        ? 'bg-indigo-50 text-[#4F46E5] dark:bg-indigo-950/60 dark:text-[#818CF8]'
+                        : 'text-[#64748B] dark:text-[#A1A1AA] hover:bg-slate-100 dark:hover:bg-[#27272A] hover:text-[#0F172A] dark:hover:text-[#FAFAFA]'
                     }`
                   }
                 >
-                  <span className="flex items-center gap-3 min-w-0">
+                  <span className={`flex items-center gap-3 min-w-0 ${collapsed ? 'mx-auto' : ''}`}>
                     <Icon className="w-4 h-4 shrink-0" />
-                    <span className="truncate">{item.label}</span>
+                    {!collapsed && <span className="truncate">{item.label}</span>}
                   </span>
-                  {isNotif && unreadCount > 0 && (
+                  {!collapsed && isNotif && unreadCount > 0 && (
                     <span className="ml-2 px-2 py-0.5 text-[11px] font-semibold rounded-full bg-[#4F46E5] text-white">
                       {unreadCount}
                     </span>
@@ -180,48 +239,48 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
               );
             })}
           </nav>
-          <div className="p-3 border-t border-[#E2E8F0] dark:border-slate-800 space-y-2">
-            {canInstall && (
+
+          <div className="p-3 border-t border-[#E2E8F0] dark:border-[#3F3F46] space-y-2">
+            {canInstall && !collapsed && (
               <button
                 type="button"
                 onClick={() => void triggerInstall()}
-                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-semibold text-[#4F46E5] bg-indigo-50 dark:bg-indigo-950/60 dark:text-indigo-300 hover:bg-indigo-100 transition-colors"
+                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-semibold text-[#4F46E5] dark:text-[#818CF8] bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100"
               >
                 <Download className="w-4 h-4" />
-                Install Mobile App
+                Install App
               </button>
             )}
-            <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/60">
-              <p className="text-xs font-semibold text-[#0F172A] dark:text-slate-100 truncate">
-                {profile?.full_name ?? 'User'}
-              </p>
-              <p className="text-[11px] text-[#64748B] dark:text-slate-400 capitalize truncate">
-                {role} Portal
-              </p>
-            </div>
+            {!collapsed && (
+              <div className="px-3 py-2 rounded-lg elevated-surface">
+                <p className="text-xs font-semibold truncate">{profile?.full_name ?? 'Account'}</p>
+                <p className="text-[11px] text-[#64748B] dark:text-[#A1A1AA] capitalize truncate">{role} Workspace</p>
+              </div>
+            )}
             <button
               type="button"
               onClick={() => void handleLogout()}
-              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
+              title={collapsed ? 'Sign out' : undefined}
+              className="w-full flex items-center justify-center lg:justify-start gap-2.5 px-3 py-2 rounded-lg text-sm font-medium text-[#DC2626] dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
             >
-              <LogOut className="w-4 h-4" />
-              Sign out
+              <LogOut className="w-4 h-4 shrink-0" />
+              {!collapsed && <span>Sign out</span>}
             </button>
           </div>
         </aside>
 
-        {/* Mobile Drawer */}
+        {/* Mobile Slide-Out Drawer (More Menu) */}
         {sidebarOpen && (
           <div className="no-print fixed inset-0 z-50 lg:hidden flex">
             <div className="fixed inset-0 bg-slate-950/60" onClick={() => setSidebarOpen(false)} />
-            <aside className="relative w-72 max-w-[85vw] bg-white dark:bg-slate-900 h-full flex flex-col shadow-2xl">
-              <div className="h-16 px-5 flex items-center justify-between border-b border-[#E2E8F0] dark:border-slate-800">
+            <aside className="relative w-72 max-w-[85vw] bg-white dark:bg-[#18181B] h-full flex flex-col shadow-2xl">
+              <div className="h-16 px-5 flex items-center justify-between border-b border-[#E2E8F0] dark:border-[#3F3F46]">
                 <BrandLogo />
                 <button
                   type="button"
                   onClick={() => setSidebarOpen(false)}
-                  aria-label="Close navigation menu"
-                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  aria-label="Close menu"
+                  className="p-2 rounded-lg text-[#64748B]"
                 >
                   <X className="w-5 h-5" />
                 </button>
@@ -236,10 +295,10 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
                       end={item.end}
                       onClick={() => setSidebarOpen(false)}
                       className={({ isActive }) =>
-                        `flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium ${
+                        `flex items-center gap-3 px-3 py-3 rounded-lg text-sm font-medium ${
                           isActive
-                            ? 'bg-indigo-50 text-[#4F46E5] dark:bg-indigo-950/70 dark:text-indigo-300'
-                            : 'text-[#64748B] dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                            ? 'bg-indigo-50 text-[#4F46E5] dark:bg-indigo-950/60 dark:text-[#818CF8]'
+                            : 'text-[#64748B] dark:text-[#A1A1AA] hover:bg-slate-100 dark:hover:bg-[#27272A]'
                         }`
                       }
                     >
@@ -249,11 +308,11 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
                   );
                 })}
               </nav>
-              <div className="p-3 border-t border-[#E2E8F0] dark:border-slate-800">
+              <div className="p-3 border-t border-[#E2E8F0] dark:border-[#3F3F46]">
                 <button
                   type="button"
                   onClick={() => void handleLogout()}
-                  className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-sm font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+                  className="w-full flex items-center gap-2.5 px-3 py-3 rounded-lg text-sm font-medium text-[#DC2626] hover:bg-red-50 dark:hover:bg-red-950/40"
                 >
                   <LogOut className="w-4 h-4" />
                   Sign out
@@ -263,84 +322,101 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
           </div>
         )}
 
-        {/* Main Content Area */}
-        <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-          <header className="no-print sticky top-0 z-20 h-16 bg-white/90 dark:bg-slate-900/90 backdrop-blur border-b border-[#E2E8F0] dark:border-slate-800 px-4 sm:px-6 flex items-center justify-between gap-4">
-            <div className="flex items-center gap-3">
+        {/* Main Content */}
+        <div className={`flex-1 flex flex-col min-w-0 transition-all duration-200 ${collapsed ? 'lg:pl-20' : 'lg:pl-64'}`}>
+          <header className="no-print sticky top-0 z-20 h-16 bg-white/90 dark:bg-[#18181B]/90 backdrop-blur border-b border-[#E2E8F0] dark:border-[#3F3F46] px-4 sm:px-6 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
               <button
                 type="button"
                 onClick={() => setSidebarOpen(true)}
-                aria-label="Open navigation menu"
-                className="lg:hidden p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Open menu"
+                className="lg:hidden p-2 rounded-lg text-[#0F172A] dark:text-[#FAFAFA] hover:bg-slate-100 dark:hover:bg-[#27272A]"
               >
                 <Menu className="w-5 h-5" />
               </button>
-              <span className="text-sm font-semibold text-[#0F172A] dark:text-slate-100 capitalize">
-                {role} Dashboard
-              </span>
+              <button
+                type="button"
+                onClick={() => setPaletteOpen(true)}
+                className="flex items-center gap-2 px-3 py-2 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] bg-[#F8FAFC] dark:bg-[#09090B] text-xs text-[#64748B] dark:text-[#A1A1AA] hover:border-[#818CF8] transition-colors"
+              >
+                <Search className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Search subjects, pages...</span>
+                <span className="sm:hidden">Search</span>
+                <kbd className="hidden md:inline-block ml-4 px-1.5 py-0.5 text-[10px] rounded bg-white dark:bg-[#27272A] border border-[#E2E8F0] dark:border-[#3F3F46]">
+                  Ctrl K
+                </kbd>
+              </button>
             </div>
 
-            <div className="flex items-center gap-2 sm:gap-3">
+            <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={toggleTheme}
-                aria-label="Toggle dark mode"
-                className="p-2 rounded-lg border border-[#E2E8F0] dark:border-slate-700 text-[#64748B] dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                aria-label="Toggle theme"
+                className="p-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B] dark:text-[#A1A1AA] hover:bg-slate-100 dark:hover:bg-[#27272A]"
               >
-                {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+                {resolvedTheme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
 
               <Link
                 to={notificationRoute}
                 aria-label="Notifications"
-                className="relative p-2 rounded-lg border border-[#E2E8F0] dark:border-slate-700 text-[#64748B] dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                className="relative p-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B] dark:text-[#A1A1AA] hover:bg-slate-100 dark:hover:bg-[#27272A]"
               >
                 <Bell className="w-4 h-4" />
                 {unreadCount > 0 && (
-                  <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#EF4444] text-white text-[10px] font-bold flex items-center justify-center">
+                  <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#DC2626] text-white text-[10px] font-bold flex items-center justify-center">
                     {unreadCount > 9 ? '9+' : unreadCount}
                   </span>
                 )}
               </Link>
 
-              <div className="hidden sm:flex items-center gap-2.5 pl-2 border-l border-[#E2E8F0] dark:border-slate-800">
-                <div className="w-8 h-8 rounded-full bg-indigo-100 dark:bg-indigo-900/60 text-[#4F46E5] dark:text-indigo-300 font-semibold text-xs flex items-center justify-center">
+              <Link
+                to={`/${role}/profile`}
+                className="hidden sm:flex items-center gap-2.5 pl-2 border-l border-[#E2E8F0] dark:border-[#3F3F46]"
+              >
+                <div className="w-8 h-8 rounded-full bg-indigo-100 dark:bg-indigo-950/70 text-[#4F46E5] dark:text-[#818CF8] font-bold text-xs flex items-center justify-center">
                   {(profile?.full_name ?? 'U').slice(0, 2).toUpperCase()}
                 </div>
                 <div className="leading-tight">
-                  <p className="text-xs font-semibold text-[#0F172A] dark:text-slate-100">
-                    {profile?.full_name ?? 'Account'}
-                  </p>
-                  <p className="text-[11px] text-[#64748B] dark:text-slate-400">{profile?.email}</p>
+                  <p className="text-xs font-semibold">{profile?.full_name ?? 'Account'}</p>
+                  <p className="text-[11px] text-[#64748B] dark:text-[#A1A1AA] capitalize">{role}</p>
                 </div>
-              </div>
+              </Link>
             </div>
           </header>
 
-          <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-24 lg:pb-8 max-w-7xl w-full mx-auto">
+          <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-24 lg:pb-8 max-w-7xl w-full mx-auto min-w-0">
             {children}
           </main>
 
-          {/* Mobile Quick Bottom Navigation */}
+          {/* Native-Style Mobile Bottom Navigation (5 items + Safe Area) */}
           <nav
-            aria-label="Mobile quick navigation"
-            className="no-print lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-t border-[#E2E8F0] dark:border-slate-800 grid grid-cols-4 px-1 py-1.5"
+            aria-label="Mobile navigation"
+            className="no-print lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#18181B]/95 backdrop-blur border-t border-[#E2E8F0] dark:border-[#3F3F46] grid grid-cols-5 px-1 pt-1.5 pb-safe"
           >
-            {mobileBottomLinks.map((item) => {
+            {bottomNavItems.map((item) => {
               const Icon = item.icon;
+              const isProminent = 'prominent' in item && item.prominent;
               return (
                 <NavLink
                   key={item.to}
                   to={item.to}
                   end={item.end}
                   className={({ isActive }) =>
-                    `flex flex-col items-center justify-center py-1 rounded-lg text-[11px] font-medium ${
-                      isActive ? 'text-[#4F46E5] dark:text-indigo-400' : 'text-[#64748B] dark:text-slate-400'
+                    `flex flex-col items-center justify-center py-1 rounded-lg text-[11px] font-medium min-h-[44px] ${
+                      isProminent
+                        ? isActive
+                          ? 'text-white bg-[#4F46E5] mx-1 shadow-sm'
+                          : 'text-[#4F46E5] dark:text-[#818CF8] bg-indigo-50 dark:bg-indigo-950/60 mx-1'
+                        : isActive
+                        ? 'text-[#4F46E5] dark:text-[#818CF8]'
+                        : 'text-[#64748B] dark:text-[#A1A1AA]'
                     }`
                   }
                 >
                   <Icon className="w-5 h-5 mb-0.5" />
-                  <span className="truncate max-w-[72px]">{item.label.split(' ')[0]}</span>
+                  <span className="truncate max-w-[64px]">{item.label}</span>
                 </NavLink>
               );
             })}

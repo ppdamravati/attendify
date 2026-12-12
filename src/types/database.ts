@@ -2,11 +2,19 @@ export type UserRole = 'admin' | 'teacher' | 'student';
 export type AccountStatus = 'active' | 'inactive' | 'suspended';
 export type TeacherApprovalStatus = 'pending' | 'approved' | 'rejected';
 export type StudentVerificationStatus = 'pending' | 'verified' | 'rejected';
-export type AttendanceStatus = 'present' | 'absent' | 'late';
+export type AttendanceStatus = 'present' | 'absent' | 'late' | 'approved_leave';
 export type LectureType = 'Theory' | 'Practical' | 'Tutorial';
 export type TimetableStatus = 'scheduled' | 'cancelled' | 'rescheduled';
-export type CorrectionApprovalStatus = 'pending' | 'approved' | 'rejected';
+export type CorrectionApprovalStatus = 'pending' | 'under_review' | 'approved' | 'rejected';
 export type LatePolicy = 'count_as_present' | 'count_as_half' | 'count_as_absent';
+export type ApprovedLeavePolicy = 'count_as_present' | 'exclude_from_total';
+
+export interface NotificationPreferences {
+  email_shortage: boolean;
+  in_app_attendance: boolean;
+  timetable_changes: boolean;
+  browser_push: boolean;
+}
 
 export interface Profile {
   id: string;
@@ -16,6 +24,7 @@ export interface Profile {
   avatar_url: string | null;
   phone: string | null;
   status: AccountStatus;
+  notification_preferences?: NotificationPreferences;
   created_at: string;
   updated_at: string;
 }
@@ -88,6 +97,20 @@ export interface Teacher {
   created_at: string;
   updated_at: string;
   profile?: Profile;
+  department?: Department;
+}
+
+export interface TeacherInvitation {
+  id: string;
+  email: string;
+  full_name: string;
+  faculty_id: string;
+  department_id: string;
+  designation: string | null;
+  invite_token: string;
+  status: 'pending' | 'accepted' | 'revoked' | 'expired';
+  expires_at: string;
+  created_at: string;
   department?: Department;
 }
 
@@ -179,7 +202,7 @@ export interface TimetableEntry {
   subject_id: string;
   teacher_id: string;
   time_slot_id: string;
-  day_of_week: number; // 1 = Monday .. 6 = Saturday
+  day_of_week: number;
   room_number: string;
   lecture_type: LectureType;
   status: TimetableStatus;
@@ -228,6 +251,24 @@ export interface AttendanceRecord {
   student?: Student;
 }
 
+export interface AttendanceDraft {
+  id: string;
+  teacher_id: string;
+  subject_id: string;
+  division_id: string;
+  academic_year_id: string;
+  semester_id: string;
+  session_date: string;
+  time_slot_id: string;
+  lecture_type: LectureType;
+  topic_covered: string | null;
+  draft_records: Record<string, AttendanceStatus>;
+  updated_at: string;
+  subject?: Subject;
+  division?: Division;
+  time_slot?: TimeSlot;
+}
+
 export interface AttendanceCorrection {
   id: string;
   record_id: string;
@@ -238,6 +279,7 @@ export interface AttendanceCorrection {
   original_status: AttendanceStatus;
   updated_status: AttendanceStatus;
   reason: string;
+  evidence_url?: string | null;
   approval_status: CorrectionApprovalStatus;
   reviewed_by: string | null;
   reviewed_at: string | null;
@@ -277,9 +319,14 @@ export interface InstitutionSettings {
   id: string;
   institution_name: string;
   institution_code: string;
+  logo_url?: string | null;
   min_attendance_percentage: number;
   warning_threshold_percentage: number;
   late_policy: LatePolicy;
+  approved_leave_policy?: ApprovedLeavePolicy;
+  working_days?: number[];
+  default_lecture_duration_minutes?: number;
+  report_footer_text?: string | null;
   require_correction_approval: boolean;
   allow_student_self_registration: boolean;
   timezone: string;
@@ -305,7 +352,18 @@ export interface StudentSubjectStat {
   present_count: number;
   absent_count: number;
   late_count: number;
+  approved_leave_count?: number;
   effective_attended: number;
   percentage: number;
   total_planned_lectures: number | null;
+}
+
+export interface ProfileChangeRequest {
+  id: string;
+  user_id: string;
+  student_id: string | null;
+  requested_changes: Record<string, string>;
+  reason: string;
+  status: 'pending' | 'approved' | 'rejected';
+  created_at: string;
 }

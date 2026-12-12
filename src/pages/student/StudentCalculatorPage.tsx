@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { AlertCircle, Calculator, CheckCircle2, Info } from 'lucide-react';
+import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { calculateSmartRecovery } from '../../utils/attendance';
@@ -32,7 +33,6 @@ export function StudentCalculatorPage() {
     });
   }, [student]);
 
-  // Sync inputs when scope changes
   useEffect(() => {
     if (selectedScope === 'custom') return;
     if (selectedScope === 'overall') {
@@ -93,21 +93,78 @@ export function StudentCalculatorPage() {
     ]
   );
 
+  const chartData = useMemo(
+    () => [
+      { label: 'Current', value: result.currentPercentage, fill: '#64748B' },
+      { label: 'Projected', value: result.projectedPercentage, fill: '#4F46E5' },
+      { label: 'Target', value: result.targetPercentage, fill: '#059669' },
+    ],
+    [result.currentPercentage, result.projectedPercentage, result.targetPercentage]
+  );
+
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-bold flex items-center gap-2">
+        <h1 className="font-display text-2xl font-bold flex items-center gap-2">
           <Calculator className="w-6 h-6 text-[#4F46E5]" />
-          Smart Attendance Calculator
+          Advanced Attendance Predictor
         </h1>
-        <p className="text-sm text-[#64748B]">
-          Simulate future attendance, compute consecutive recovery targets, and inspect safe-miss limits.
+        <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">
+          Simulate future attendance, test quick scenarios, and verify exact recovery requirements.
         </p>
+      </div>
+
+      {/* Quick Scenario Pills */}
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            setFutureAttended(5);
+            setFutureMissed(0);
+          }}
+          className="btn-secondary text-xs px-3 py-1.5 min-h-[36px]"
+        >
+          Attend next 5 lectures
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setFutureAttended(10);
+            setFutureMissed(0);
+          }}
+          className="btn-secondary text-xs px-3 py-1.5 min-h-[36px]"
+        >
+          Attend next 10 lectures
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setFutureAttended(0);
+            setFutureMissed(1);
+          }}
+          className="btn-secondary text-xs px-3 py-1.5 min-h-[36px]"
+        >
+          Miss next lecture
+        </button>
+        {[75, 80, 85, 90].map((pct) => (
+          <button
+            key={pct}
+            type="button"
+            onClick={() => setTargetPercentage(pct)}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+              targetPercentage === pct
+                ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                : 'bg-white dark:bg-[#18181B] border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
+            }`}
+          >
+            Reach {pct}%
+          </button>
+        ))}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Controls */}
-        <div className="lg:col-span-2 card-surface p-6 space-y-5">
+        <div className="lg:col-span-2 card-surface p-5 sm:p-6 space-y-5">
           <div>
             <label className="block text-xs font-semibold mb-1.5">Data Source</label>
             <select value={selectedScope} onChange={(e) => setSelectedScope(e.target.value)} className="input-field">
@@ -132,7 +189,7 @@ export function StudentCalculatorPage() {
                   setSelectedScope('custom');
                   setTotalConducted(Number(e.target.value));
                 }}
-                className="input-field"
+                className="input-field tabular-metrics"
               />
             </div>
             <div>
@@ -145,7 +202,7 @@ export function StudentCalculatorPage() {
                   setSelectedScope('custom');
                   setAttended(Number(e.target.value));
                 }}
-                className="input-field"
+                className="input-field tabular-metrics"
               />
             </div>
             <div>
@@ -157,46 +214,46 @@ export function StudentCalculatorPage() {
                 step={0.5}
                 value={targetPercentage}
                 onChange={(e) => setTargetPercentage(Number(e.target.value))}
-                className="input-field"
+                className="input-field tabular-metrics"
               />
             </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
-              <label className="block text-xs font-semibold mb-1.5">Future Lectures Attended</label>
+              <label className="block text-xs font-semibold mb-1.5">Future Lectures to Attend</label>
               <input
                 type="number"
                 min={0}
                 value={futureAttended}
                 onChange={(e) => setFutureAttended(Number(e.target.value))}
-                className="input-field"
+                className="input-field tabular-metrics"
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold mb-1.5">Future Lectures Missed</label>
+              <label className="block text-xs font-semibold mb-1.5">Future Lectures to Miss</label>
               <input
                 type="number"
                 min={0}
                 value={futureMissed}
                 onChange={(e) => setFutureMissed(Number(e.target.value))}
-                className="input-field"
+                className="input-field tabular-metrics"
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold mb-1.5">Remaining Scheduled Lectures (Optional)</label>
+              <label className="block text-xs font-semibold mb-1.5">Remaining Scheduled (Optional)</label>
               <input
                 type="number"
                 min={0}
                 value={remainingLecturesInput}
                 onChange={(e) => setRemainingLecturesInput(e.target.value)}
                 placeholder="Unknown if not configured"
-                className="input-field"
+                className="input-field tabular-metrics"
               />
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-[#E2E8F0] dark:border-slate-800">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-[#E2E8F0] dark:border-[#3F3F46]">
             <div>
               <label className="block text-xs font-semibold mb-1.5">Late Count</label>
               <input
@@ -204,7 +261,7 @@ export function StudentCalculatorPage() {
                 min={0}
                 value={lateCount}
                 onChange={(e) => setLateCount(Number(e.target.value))}
-                className="input-field"
+                className="input-field tabular-metrics"
               />
             </div>
             <div>
@@ -230,26 +287,48 @@ export function StudentCalculatorPage() {
                   disabled={!includeApprovedLeave}
                   value={approvedLeaveCount}
                   onChange={(e) => setApprovedLeaveCount(Number(e.target.value))}
-                  className="input-field"
+                  className="input-field tabular-metrics"
                 />
               </div>
             </div>
           </div>
+
+          {/* Interactive Projection Chart */}
+          {result.isValid && (
+            <div className="pt-3 border-t border-[#E2E8F0] dark:border-[#3F3F46]">
+              <p className="text-xs font-semibold text-[#64748B] mb-3">Attendance Projection Comparison (%)</p>
+              <div className="h-44">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={chartData}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
+                    <XAxis dataKey="label" tick={{ fontSize: 12 }} />
+                    <YAxis domain={[0, 100]} tick={{ fontSize: 11 }} />
+                    <Tooltip />
+                    <Bar dataKey="value" radius={[6, 6, 0, 0]}>
+                      {chartData.map((entry) => (
+                        <Cell key={entry.label} fill={entry.fill} />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          )}
         </div>
 
-        {/* Live Prediction Output */}
+        {/* Prediction Summary */}
         <div className="card-surface p-6 space-y-5">
-          <h2 className="text-base font-semibold">Dynamic Prediction</h2>
+          <h2 className="text-base font-semibold">Prediction Summary</h2>
 
           {!result.isValid ? (
-            <div className="p-4 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-xs text-red-700 dark:text-red-300 flex items-start gap-2.5">
+            <div className="p-4 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-xs text-[#DC2626] dark:text-red-300 flex items-start gap-2.5">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{result.validationError}</span>
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-2 gap-3">
-                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+              <div className="grid grid-cols-2 gap-3 tabular-metrics">
+                <div className="p-3.5 rounded-xl elevated-surface">
                   <p className="text-xs text-[#64748B]">Current</p>
                   <p className="text-2xl font-bold">{result.currentPercentage}%</p>
                   <p className="text-[11px] text-[#64748B]">
@@ -257,27 +336,27 @@ export function StudentCalculatorPage() {
                   </p>
                 </div>
                 <div className="p-3.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/50">
-                  <p className="text-xs text-[#4F46E5] dark:text-indigo-300">Projected</p>
-                  <p className="text-2xl font-bold text-[#4F46E5] dark:text-indigo-300">{result.projectedPercentage}%</p>
+                  <p className="text-xs text-[#4F46E5] dark:text-[#818CF8]">Projected</p>
+                  <p className="text-2xl font-bold text-[#4F46E5] dark:text-[#818CF8]">{result.projectedPercentage}%</p>
                   <p className="text-[11px] text-[#64748B]">
                     {result.projectedAttended} / {result.projectedTotal}
                   </p>
                 </div>
               </div>
 
-              <div className="space-y-3 text-sm">
-                <div className="p-3.5 rounded-xl border border-[#E2E8F0] dark:border-slate-800">
-                  <p className="text-xs text-[#64748B]">Consecutive Lectures Needed for {result.targetPercentage}%</p>
+              <div className="space-y-3 text-sm tabular-metrics">
+                <div className="p-3.5 rounded-xl border border-[#E2E8F0] dark:border-[#3F3F46]">
+                  <p className="text-xs text-[#64748B]">Lectures Required for {result.targetPercentage}%</p>
                   <p className="mt-1 text-xl font-bold">
                     {result.minConsecutiveNeeded === null
-                      ? 'Impossible (100% unreachable after missing)'
+                      ? 'Impossible (100% unreachable)'
                       : `${result.minConsecutiveNeeded} lecture(s)`}
                   </p>
                 </div>
 
-                <div className="p-3.5 rounded-xl border border-[#E2E8F0] dark:border-slate-800">
-                  <p className="text-xs text-[#64748B]">Safe Miss Buffer (Maintaining {result.targetPercentage}%)</p>
-                  <p className="mt-1 text-xl font-bold text-[#10B981]">
+                <div className="p-3.5 rounded-xl border border-[#E2E8F0] dark:border-[#3F3F46]">
+                  <p className="text-xs text-[#64748B]">Max Safe Consecutive Absences</p>
+                  <p className="mt-1 text-xl font-bold text-[#059669]">
                     {result.maxConsecutiveCanMiss === null ? 'Unlimited' : `${result.maxConsecutiveCanMiss} lecture(s)`}
                   </p>
                 </div>
@@ -292,9 +371,9 @@ export function StudentCalculatorPage() {
                   >
                     <p className="font-semibold flex items-center gap-1.5">
                       {result.remainingAnalysis.isTargetAchievable ? (
-                        <CheckCircle2 className="w-4 h-4 text-[#10B981]" />
+                        <CheckCircle2 className="w-4 h-4 text-[#059669]" />
                       ) : (
-                        <AlertCircle className="w-4 h-4 text-[#EF4444]" />
+                        <AlertCircle className="w-4 h-4 text-[#DC2626]" />
                       )}
                       {result.remainingAnalysis.isTargetAchievable
                         ? 'Target Achievable Within Remaining Lectures'
@@ -308,12 +387,12 @@ export function StudentCalculatorPage() {
                 )}
               </div>
 
-              <div className="pt-3 border-t border-[#E2E8F0] dark:border-slate-800">
+              <div className="pt-3 border-t border-[#E2E8F0] dark:border-[#3F3F46]">
                 <p className="text-xs font-semibold flex items-center gap-1.5 mb-2">
                   <Info className="w-3.5 h-3.5 text-[#4F46E5]" />
                   Assumptions Used
                 </p>
-                <ul className="space-y-1 text-[11px] text-[#64748B] list-disc pl-4">
+                <ul className="space-y-1 text-[11px] text-[#64748B] dark:text-[#A1A1AA] list-disc pl-4">
                   {result.assumptions.map((a) => (
                     <li key={a}>{a}</li>
                   ))}

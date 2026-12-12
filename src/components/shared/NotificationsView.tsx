@@ -13,7 +13,12 @@ export function NotificationsView() {
   const { user } = useAuth();
   const { showToast } = useToast();
   const [items, setItems] = useState<NotificationItem[]>([]);
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [loading, setLoading] = useState(true);
+  const [pushSupported] = useState(() => typeof window !== 'undefined' && 'Notification' in window);
+  const [pushPerm, setPushPerm] = useState<string>(() =>
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'default'
+  );
 
   const load = useCallback(async () => {
     if (!user) return;
@@ -61,33 +66,69 @@ export function NotificationsView() {
     showToast('All notifications marked as read', { variant: 'success' });
   };
 
+  const requestPush = async () => {
+    if (!pushSupported) return;
+    const perm = await Notification.requestPermission();
+    setPushPerm(perm);
+    showToast(perm === 'granted' ? 'Browser notifications enabled' : 'Notification permission unchanged', {
+      variant: perm === 'granted' ? 'success' : 'info',
+    });
+  };
+
   const unreadCount = items.filter((i) => !i.is_read).length;
+  const filtered = categoryFilter === 'all' ? items : items.filter((i) => i.category === categoryFilter);
 
   return (
     <div className="space-y-6 max-w-4xl">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold flex items-center gap-2">
+          <h1 className="font-display text-2xl font-bold flex items-center gap-2">
             <Bell className="w-6 h-6 text-[#4F46E5]" />
-            Notifications
+            Notification Center
           </h1>
-          <p className="text-sm text-[#64748B]">Real-time attendance updates, shortage alerts, and timetable notices.</p>
+          <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">
+            Real-time attendance updates, shortage warnings, and timetable changes.
+          </p>
         </div>
-        {unreadCount > 0 && (
-          <button type="button" onClick={() => void markAllRead()} className="btn-secondary">
-            <CheckCheck className="w-4 h-4" />
-            Mark All Read ({unreadCount})
+        <div className="flex flex-wrap gap-2">
+          {pushSupported && pushPerm !== 'granted' && (
+            <button type="button" onClick={() => void requestPush()} className="btn-secondary text-xs px-3 py-2 min-h-[38px]">
+              Enable Browser Alerts
+            </button>
+          )}
+          {unreadCount > 0 && (
+            <button type="button" onClick={() => void markAllRead()} className="btn-secondary text-xs px-3 py-2 min-h-[38px]">
+              <CheckCheck className="w-4 h-4" /> Mark All Read ({unreadCount})
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Categories */}
+      <div className="flex flex-wrap gap-2">
+        {['all', 'attendance', 'shortage', 'correction', 'timetable', 'approval'].map((cat) => (
+          <button
+            key={cat}
+            type="button"
+            onClick={() => setCategoryFilter(cat)}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold capitalize border ${
+              categoryFilter === cat
+                ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
+            }`}
+          >
+            {cat}
           </button>
-        )}
+        ))}
       </div>
 
       {loading ? (
         <TableSkeleton rows={5} />
-      ) : items.length === 0 ? (
-        <EmptyState title="You're all caught up" description="New attendance and schedule alerts will appear here in real time." />
+      ) : filtered.length === 0 ? (
+        <EmptyState title="No notifications" description="Attendance alerts and schedule updates appear here in real time." />
       ) : (
-        <div className="card-surface divide-y divide-[#E2E8F0] dark:divide-slate-800">
-          {items.map((n) => (
+        <div className="card-surface divide-y divide-[#E2E8F0] dark:divide-[#3F3F46]">
+          {filtered.map((n) => (
             <div
               key={n.id}
               className={`p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
@@ -100,7 +141,7 @@ export function NotificationsView() {
                   {!n.is_read && <span className="w-2 h-2 rounded-full bg-[#4F46E5]" />}
                   <h3 className="text-sm font-semibold">{n.title}</h3>
                 </div>
-                <p className="text-xs text-[#64748B] dark:text-slate-300">{n.message}</p>
+                <p className="text-xs text-[#64748B] dark:text-[#A1A1AA]">{n.message}</p>
                 <p className="text-[11px] text-[#64748B]">
                   {new Date(n.created_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}
                 </p>
@@ -112,12 +153,8 @@ export function NotificationsView() {
                   </Link>
                 )}
                 {!n.is_read && (
-                  <button
-                    type="button"
-                    onClick={() => void markAsRead(n.id)}
-                    className="btn-secondary px-3 py-1.5 text-xs"
-                  >
-                    Mark as Read
+                  <button type="button" onClick={() => void markAsRead(n.id)} className="btn-secondary px-3 py-1.5 min-h-[36px] text-xs">
+                    Mark Read
                   </button>
                 )}
               </div>

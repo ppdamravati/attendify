@@ -29,7 +29,7 @@ export function ForgotPasswordPage() {
     <div className="min-h-screen flex items-center justify-center p-4 bg-[#F8FAFC] dark:bg-slate-950">
       <div className="w-full max-w-md space-y-6">
         <div className="flex items-center justify-between">
-          <Link to="/login/student" className="inline-flex items-center gap-1.5 text-sm text-[#64748B] hover:text-[#0F172A]">
+          <Link to="/login" className="inline-flex items-center gap-1.5 text-sm text-[#64748B] hover:text-[#0F172A]">
             <ArrowLeft className="w-4 h-4" />
             Back to Login
           </Link>
@@ -108,7 +108,7 @@ export function ResetPasswordPage() {
       return;
     }
     showToast('Password updated successfully', { variant: 'success' });
-    navigate('/login/student');
+    navigate('/login');
   };
 
   return (

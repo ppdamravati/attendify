@@ -1,29 +1,32 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  Building2,
+  Activity,
+  AlertTriangle,
+  ArrowRight,
+  BookOpen,
   ClipboardCheck,
   GitPullRequest,
   GraduationCap,
+  Layers,
   Settings,
   UserCheck,
-  AlertTriangle,
-  ArrowRight,
 } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { CardSkeleton, TableSkeleton } from '../../components/ui/Skeleton';
 import { StatusBadge } from '../../components/ui/StatusBadge';
-import { getTodayInKolkata } from '../../utils/attendance';
+import { calculateAttendancePercentage, getTodayInKolkata } from '../../utils/attendance';
 import type { ActivityLog } from '../../types/database';
 
 interface AdminStats {
   totalStudents: number;
   pendingStudents: number;
   totalTeachers: number;
-  pendingTeachers: number;
-  departments: number;
-  subjects: number;
+  pendingTeachersAndInvites: number;
+  activeCourses: number;
+  totalSubjects: number;
   todaySessions: number;
+  todayAttendancePct: number;
   pendingCorrections: number;
 }
 
@@ -41,9 +44,11 @@ export function AdminOverviewPage() {
         stPend,
         tAll,
         tPend,
-        deptRes,
+        invPend,
+        coursesRes,
         subRes,
         sessRes,
+        todayRecRes,
         corrRes,
         logsRes,
       ] = await Promise.all([
@@ -51,10 +56,18 @@ export function AdminOverviewPage() {
         supabase.from('students').select('id', { count: 'exact', head: true }).eq('verification_status', 'pending'),
         supabase.from('teachers').select('id', { count: 'exact', head: true }),
         supabase.from('teachers').select('id', { count: 'exact', head: true }).eq('approval_status', 'pending'),
-        supabase.from('departments').select('id', { count: 'exact', head: true }),
+        supabase.from('teacher_invitations').select('id', { count: 'exact', head: true }).eq('status', 'pending'),
+        supabase.from('courses').select('id', { count: 'exact', head: true }),
         supabase.from('subjects').select('id', { count: 'exact', head: true }),
-        supabase.from('attendance_sessions').select('id', { count: 'exact', head: true }).eq('session_date', today),
-        supabase.from('attendance_corrections').select('id', { count: 'exact', head: true }).eq('approval_status', 'pending'),
+        supabase.from('attendance_sessions').select('id').eq('session_date', today),
+        supabase
+          .from('attendance_records')
+          .select('status, session:attendance_sessions!inner(session_date)')
+          .eq('session.session_date', today),
+        supabase
+          .from('attendance_corrections')
+          .select('id', { count: 'exact', head: true })
+          .in('approval_status', ['pending', 'under_review']),
         supabase
           .from('activity_logs')
           .select('*, actor:profiles(full_name, email)')
@@ -62,14 +75,18 @@ export function AdminOverviewPage() {
           .limit(8),
       ]);
 
+      const todayMarks = (todayRecRes.data as Array<{ status: string }> | null) ?? [];
+      const attendedToday = todayMarks.filter((r) => r.status === 'present' || r.status === 'late' || r.status === 'approved_leave').length;
+
       setStats({
         totalStudents: stAll.count ?? 0,
         pendingStudents: stPend.count ?? 0,
         totalTeachers: tAll.count ?? 0,
-        pendingTeachers: tPend.count ?? 0,
-        departments: deptRes.count ?? 0,
-        subjects: subRes.count ?? 0,
-        todaySessions: sessRes.count ?? 0,
+        pendingTeachersAndInvites: (tPend.count ?? 0) + (invPend.count ?? 0),
+        activeCourses: coursesRes.count ?? 0,
+        totalSubjects: subRes.count ?? 0,
+        todaySessions: (sessRes.data ?? []).length,
+        todayAttendancePct: calculateAttendancePercentage(attendedToday, todayMarks.length),
         pendingCorrections: corrRes.count ?? 0,
       });
 
@@ -93,45 +110,36 @@ export function AdminOverviewPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-[#0F172A] dark:text-white">Institution Overview</h1>
-          <p className="text-sm text-[#64748B] dark:text-slate-400">
-            Centralized administration, approvals, academic setup, and attendance compliance.
+          <h1 className="font-display text-2xl sm:text-3xl font-bold">Institution Control Center</h1>
+          <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">
+            Governance, faculty invitations, enrollment verification, and compliance telemetry.
           </p>
         </div>
-        <div className="flex items-center gap-2.5">
-          <Link to="/admin/reports" className="btn-secondary">
-            View Reports
-          </Link>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Link to="/admin/reports" className="btn-secondary">Reports</Link>
           <Link to="/admin/settings" className="btn-primary">
-            <Settings className="w-4 h-4" />
-            Institution Settings
+            <Settings className="w-4 h-4" /> Institution Settings
           </Link>
         </div>
       </div>
 
       {/* Action Alerts */}
-      {(stats.pendingTeachers > 0 || stats.pendingStudents > 0 || stats.pendingCorrections > 0) && (
+      {(stats.pendingTeachersAndInvites > 0 || stats.pendingStudents > 0 || stats.pendingCorrections > 0) && (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {stats.pendingTeachers > 0 && (
-            <Link
-              to="/admin/teachers"
-              className="card-surface p-4 border-l-4 border-l-[#F59E0B] flex items-center justify-between hover:shadow-card transition-shadow"
-            >
+          {stats.pendingTeachersAndInvites > 0 && (
+            <Link to="/admin/teachers" className="card-surface p-4 border-l-4 border-l-[#D97706] flex items-center justify-between">
               <div className="flex items-center gap-3">
-                <AlertTriangle className="w-5 h-5 text-[#F59E0B]" />
+                <AlertTriangle className="w-5 h-5 text-[#D97706]" />
                 <div>
-                  <p className="text-sm font-semibold">{stats.pendingTeachers} Pending Teacher(s)</p>
-                  <p className="text-xs text-[#64748B]">Review and approve faculty accounts</p>
+                  <p className="text-sm font-semibold">{stats.pendingTeachersAndInvites} Teacher Approval/Invite(s)</p>
+                  <p className="text-xs text-[#64748B]">Review pending faculty onboarding</p>
                 </div>
               </div>
               <ArrowRight className="w-4 h-4 text-[#64748B]" />
             </Link>
           )}
           {stats.pendingStudents > 0 && (
-            <Link
-              to="/admin/students"
-              className="card-surface p-4 border-l-4 border-l-[#4F46E5] flex items-center justify-between hover:shadow-card transition-shadow"
-            >
+            <Link to="/admin/students" className="card-surface p-4 border-l-4 border-l-[#4F46E5] flex items-center justify-between">
               <div className="flex items-center gap-3">
                 <GraduationCap className="w-5 h-5 text-[#4F46E5]" />
                 <div>
@@ -143,15 +151,12 @@ export function AdminOverviewPage() {
             </Link>
           )}
           {stats.pendingCorrections > 0 && (
-            <Link
-              to="/admin/corrections"
-              className="card-surface p-4 border-l-4 border-l-[#EF4444] flex items-center justify-between hover:shadow-card transition-shadow"
-            >
+            <Link to="/admin/corrections" className="card-surface p-4 border-l-4 border-l-[#DC2626] flex items-center justify-between">
               <div className="flex items-center gap-3">
-                <GitPullRequest className="w-5 h-5 text-[#EF4444]" />
+                <GitPullRequest className="w-5 h-5 text-[#DC2626]" />
                 <div>
                   <p className="text-sm font-semibold">{stats.pendingCorrections} Correction Request(s)</p>
-                  <p className="text-xs text-[#64748B]">Approve or reject changes</p>
+                  <p className="text-xs text-[#64748B]">Review audited attendance requests</p>
                 </div>
               </div>
               <ArrowRight className="w-4 h-4 text-[#64748B]" />
@@ -160,59 +165,87 @@ export function AdminOverviewPage() {
         </div>
       )}
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* 8 Institutional KPI Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 tabular-metrics">
         <div className="card-surface p-5">
-          <div className="flex items-center justify-between text-[#64748B] text-xs font-semibold uppercase">
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
             <span>Total Students</span>
             <GraduationCap className="w-4 h-4 text-[#4F46E5]" />
           </div>
-          <p className="mt-2 text-3xl font-bold">{stats.totalStudents}</p>
-          <p className="mt-1 text-xs text-[#64748B]">{stats.pendingStudents} awaiting verification</p>
+          <p className="mt-2 text-2xl font-bold">{stats.totalStudents}</p>
         </div>
 
         <div className="card-surface p-5">
-          <div className="flex items-center justify-between text-[#64748B] text-xs font-semibold uppercase">
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
             <span>Total Teachers</span>
-            <UserCheck className="w-4 h-4 text-[#10B981]" />
+            <UserCheck className="w-4 h-4 text-[#059669]" />
           </div>
-          <p className="mt-2 text-3xl font-bold">{stats.totalTeachers}</p>
-          <p className="mt-1 text-xs text-[#64748B]">{stats.pendingTeachers} pending approval</p>
+          <p className="mt-2 text-2xl font-bold">{stats.totalTeachers}</p>
         </div>
 
         <div className="card-surface p-5">
-          <div className="flex items-center justify-between text-[#64748B] text-xs font-semibold uppercase">
-            <span>Departments &amp; Subjects</span>
-            <Building2 className="w-4 h-4 text-[#6366F1]" />
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
+            <span>Active Courses</span>
+            <Layers className="w-4 h-4 text-[#4F46E5]" />
           </div>
-          <p className="mt-2 text-3xl font-bold">{stats.subjects}</p>
-          <p className="mt-1 text-xs text-[#64748B]">Across {stats.departments} department(s)</p>
+          <p className="mt-2 text-2xl font-bold">{stats.activeCourses}</p>
         </div>
 
         <div className="card-surface p-5">
-          <div className="flex items-center justify-between text-[#64748B] text-xs font-semibold uppercase">
-            <span>Sessions Today</span>
-            <ClipboardCheck className="w-4 h-4 text-[#F59E0B]" />
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
+            <span>Total Subjects</span>
+            <BookOpen className="w-4 h-4 text-[#4F46E5]" />
           </div>
-          <p className="mt-2 text-3xl font-bold">{stats.todaySessions}</p>
-          <p className="mt-1 text-xs text-[#64748B]">Recorded on {getTodayInKolkata()}</p>
+          <p className="mt-2 text-2xl font-bold">{stats.totalSubjects}</p>
+        </div>
+
+        <div className="card-surface p-5">
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
+            <span>Conducted Today</span>
+            <ClipboardCheck className="w-4 h-4 text-[#059669]" />
+          </div>
+          <p className="mt-2 text-2xl font-bold">{stats.todaySessions}</p>
+        </div>
+
+        <div className="card-surface p-5">
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
+            <span>Today&apos;s Attendance</span>
+            <Activity className="w-4 h-4 text-[#059669]" />
+          </div>
+          <p className="mt-2 text-2xl font-bold text-[#059669]">
+            {stats.todaySessions > 0 ? `${stats.todayAttendancePct}%` : '--'}
+          </p>
+        </div>
+
+        <div className="card-surface p-5">
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
+            <span>Pending Invites/Approvals</span>
+            <AlertTriangle className="w-4 h-4 text-[#D97706]" />
+          </div>
+          <p className="mt-2 text-2xl font-bold text-[#D97706]">{stats.pendingTeachersAndInvites}</p>
+        </div>
+
+        <div className="card-surface p-5">
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
+            <span>Pending Corrections</span>
+            <GitPullRequest className="w-4 h-4 text-[#DC2626]" />
+          </div>
+          <p className="mt-2 text-2xl font-bold text-[#DC2626]">{stats.pendingCorrections}</p>
         </div>
       </div>
 
-      {/* Recent Activity Logs */}
+      {/* Recent Activity */}
       <div className="card-surface overflow-hidden">
-        <div className="px-6 py-4 border-b border-[#E2E8F0] dark:border-slate-800 flex items-center justify-between">
+        <div className="px-6 py-4 border-b border-[#E2E8F0] dark:border-[#3F3F46] flex items-center justify-between">
           <h2 className="text-base font-semibold">Recent Institutional Activity</h2>
-          <Link to="/admin/logs" className="text-xs font-semibold text-[#4F46E5] hover:underline">
-            View All Logs
-          </Link>
+          <Link to="/admin/logs" className="text-xs font-semibold text-[#4F46E5] hover:underline">View All Logs</Link>
         </div>
         {logs.length === 0 ? (
           <div className="p-8 text-center text-sm text-[#64748B]">No activity logs recorded yet.</div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
-              <thead className="bg-slate-50 dark:bg-slate-800/50 text-xs uppercase text-[#64748B]">
+              <thead className="bg-slate-50 dark:bg-[#27272A]/60 text-xs uppercase text-[#64748B]">
                 <tr>
                   <th className="px-6 py-3">Action</th>
                   <th className="px-6 py-3">Actor</th>
@@ -221,14 +254,12 @@ export function AdminOverviewPage() {
                   <th className="px-6 py-3">Timestamp</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#E2E8F0] dark:divide-slate-800">
+              <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#3F3F46]">
                 {logs.map((log) => (
                   <tr key={log.id}>
-                    <td className="px-6 py-3 font-medium">{log.action}</td>
+                    <td className="px-6 py-3 font-medium font-mono text-xs">{log.action}</td>
                     <td className="px-6 py-3 text-[#64748B]">{log.actor?.full_name ?? 'System'}</td>
-                    <td className="px-6 py-3">
-                      <StatusBadge status={log.actor_role} />
-                    </td>
+                    <td className="px-6 py-3"><StatusBadge status={log.actor_role} /></td>
                     <td className="px-6 py-3 text-[#64748B]">{log.entity_type}</td>
                     <td className="px-6 py-3 text-xs text-[#64748B]">
                       {new Date(log.created_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}

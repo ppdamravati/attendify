@@ -1,15 +1,19 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowUpDown,
   CheckCircle2,
   ClipboardCheck,
+  Clock,
   RotateCcw,
+  Save,
   Search,
+  ShieldCheck,
+  Trash2,
+  Undo2,
   Users,
   WifiOff,
   XCircle,
-  Clock,
 } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
@@ -19,6 +23,7 @@ import { Modal } from '../../components/ui/Modal';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { formatTime12h, getTodayInKolkata } from '../../utils/attendance';
 import type {
+  AttendanceDraft,
   AttendanceStatus,
   LectureType,
   Student,
@@ -33,8 +38,11 @@ interface PrefillState {
   divisionId?: string;
   subjectId?: string;
   timeSlotId?: string;
+  sessionDate?: string;
   lectureType?: LectureType;
 }
+
+type FilterMode = 'all' | 'unmarked' | 'present' | 'absent' | 'late';
 
 export function TakeAttendancePage() {
   const { teacher } = useAuth();
@@ -46,52 +54,80 @@ export function TakeAttendancePage() {
 
   const [assignments, setAssignments] = useState<TeacherSubjectAssignment[]>([]);
   const [timeSlots, setTimeSlots] = useState<TimeSlot[]>([]);
+  const [savedDrafts, setSavedDrafts] = useState<AttendanceDraft[]>([]);
   const [loadingInit, setLoadingInit] = useState(true);
 
-  // Step 1-3 selectors
   const [courseId, setCourseId] = useState(prefill?.courseId ?? '');
   const [academicYearId, setAcademicYearId] = useState(prefill?.academicYearId ?? '');
   const [semesterId, setSemesterId] = useState(prefill?.semesterId ?? '');
   const [divisionId, setDivisionId] = useState(prefill?.divisionId ?? '');
   const [subjectId, setSubjectId] = useState(prefill?.subjectId ?? '');
-  const [sessionDate, setSessionDate] = useState(getTodayInKolkata());
+  const [sessionDate, setSessionDate] = useState(prefill?.sessionDate ?? getTodayInKolkata());
   const [timeSlotId, setTimeSlotId] = useState(prefill?.timeSlotId ?? '');
   const [lectureType, setLectureType] = useState<LectureType>(prefill?.lectureType ?? 'Theory');
   const [topicCovered, setTopicCovered] = useState('');
 
-  // Step 4 student roster
   const [students, setStudents] = useState<Student[]>([]);
   const [loadingStudents, setLoadingStudents] = useState(false);
   const [marks, setMarks] = useState<Record<string, AttendanceStatus | null>>({});
+  const [undoStack, setUndoStack] = useState<Array<Record<string, AttendanceStatus | null>>>([]);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+
   const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<FilterMode>('all');
   const [sortAsc, setSortAsc] = useState(true);
 
-  // Step 5 confirmation & submission
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [confirmDiscardDraftOpen, setConfirmDiscardDraftOpen] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
-  useEffect(() => {
-    if (!teacher) return;
-    const loadInit = async () => {
-      setLoadingInit(true);
-      const [aRes, tsRes] = await Promise.all([
-        supabase
-          .from('teacher_subject_assignments')
-          .select(
-            '*, subject:subjects(*), academic_year:academic_years(*), semester:semesters(*, course:courses(*)), division:divisions(*)'
-          )
-          .eq('teacher_id', teacher.id),
-        supabase.from('time_slots').select('*').eq('is_active', true).order('sort_order'),
-      ]);
+  const localDraftKey =
+    teacher && subjectId && divisionId && timeSlotId && sessionDate
+      ? `attendify-draft:${teacher.id}:${subjectId}:${divisionId}:${sessionDate}:${timeSlotId}`
+      : null;
 
-      if (aRes.data) setAssignments(aRes.data as TeacherSubjectAssignment[]);
-      if (tsRes.data) setTimeSlots(tsRes.data as TimeSlot[]);
-      setLoadingInit(false);
-    };
-    void loadInit();
+  const loadInit = useCallback(async () => {
+    if (!teacher) return;
+    setLoadingInit(true);
+    const [aRes, tsRes, dRes] = await Promise.all([
+      supabase
+        .from('teacher_subject_assignments')
+        .select(
+          '*, subject:subjects(*), academic_year:academic_years(*), semester:semesters(*, course:courses(*)), division:divisions(*)'
+        )
+        .eq('teacher_id', teacher.id),
+      supabase.from('time_slots').select('*').eq('is_active', true).order('sort_order'),
+      supabase
+        .from('attendance_drafts')
+        .select('*, subject:subjects(code, name), division:divisions(name), time_slot:time_slots(label)')
+        .eq('teacher_id', teacher.id)
+        .order('updated_at', { ascending: false }),
+    ]);
+
+    if (aRes.data) setAssignments(aRes.data as TeacherSubjectAssignment[]);
+    if (tsRes.data) setTimeSlots(tsRes.data as TimeSlot[]);
+    if (dRes.data) setSavedDrafts(dRes.data as AttendanceDraft[]);
+    setLoadingInit(false);
   }, [teacher]);
 
-  // Dependent options derived exclusively from teacher's assignments
+  useEffect(() => {
+    void loadInit();
+  }, [loadInit]);
+
+  // Warn before closing tab with unmarked/unsaved session changes
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [hasUnsavedChanges]);
+
+  // Dependent options
   const courseOptions = useMemo(() => {
     const map = new Map<string, { id: string; name: string; code: string }>();
     assignments.forEach((a) => {
@@ -162,24 +198,42 @@ export function TakeAttendancePage() {
     return [...map.values()];
   }, [assignments, academicYearId, semesterId, divisionId]);
 
+  // Auto-resolve missing parent dropdowns when prefilled from draft/timetable
+  useEffect(() => {
+    if (assignments.length > 0 && divisionId && subjectId && (!courseId || !academicYearId || !semesterId)) {
+      const match = assignments.find((a) => a.division_id === divisionId && a.subject_id === subjectId);
+      if (match) {
+        setCourseId(match.semester?.course_id ?? '');
+        setAcademicYearId(match.academic_year_id);
+        setSemesterId(match.semester_id);
+      }
+    }
+  }, [assignments, divisionId, subjectId, courseId, academicYearId, semesterId]);
+
   const selectedSlot = timeSlots.find((ts) => ts.id === timeSlotId);
   const selectedSubject = subjectOptions.find((s) => s.id === subjectId);
   const selectedDivision = divisionOptions.find((d) => d.id === divisionId);
 
-  // Load enrolled students whenever division + subject are selected
-  const handleLoadStudents = async () => {
-    if (!divisionId || !subjectId) {
+  const activeDraft = savedDrafts.find(
+    (d) =>
+      d.subject_id === subjectId &&
+      d.division_id === divisionId &&
+      d.session_date === sessionDate &&
+      d.time_slot_id === timeSlotId
+  );
+
+  const handleLoadStudents = async (overrideDiv = divisionId, overrideSub = subjectId) => {
+    if (!overrideDiv || !overrideSub) {
       showToast('Select class and subject first', { variant: 'warning' });
       return;
     }
 
     setLoadingStudents(true);
-    // Prefer subject enrollments; fall back to verified active division students if no subject-level enrollment filter exists
     const { data: enrolledData } = await supabase
       .from('student_enrollments')
       .select('student:students(*)')
-      .eq('division_id', divisionId)
-      .eq('subject_id', subjectId)
+      .eq('division_id', overrideDiv)
+      .eq('subject_id', overrideSub)
       .eq('status', 'active');
 
     let list: Student[] = [];
@@ -191,7 +245,7 @@ export function TakeAttendancePage() {
       const { data: divStudents } = await supabase
         .from('students')
         .select('*')
-        .eq('division_id', divisionId)
+        .eq('division_id', overrideDiv)
         .eq('is_active', true);
       list = (divStudents as Student[] | null) ?? [];
     }
@@ -199,61 +253,169 @@ export function TakeAttendancePage() {
     list.sort((a, b) => a.roll_number.localeCompare(b.roll_number, undefined, { numeric: true }));
     setStudents(list);
 
-    // Initialize every student with unmarked status (null)
+    // Recover from DB draft or localStorage draft if available
     const initialMarks: Record<string, AttendanceStatus | null> = {};
     list.forEach((st) => {
       initialMarks[st.id] = null;
     });
+
+    const draftSource = activeDraft?.draft_records;
+    const localRaw = localDraftKey ? localStorage.getItem(localDraftKey) : null;
+    let recovered: Record<string, AttendanceStatus | null> | null = null;
+    if (draftSource && Object.keys(draftSource).length > 0) {
+      recovered = draftSource;
+      if (activeDraft?.topic_covered) setTopicCovered(activeDraft.topic_covered);
+      showToast('Recovered saved server draft', { variant: 'info' });
+    } else if (localRaw) {
+      try {
+        recovered = JSON.parse(localRaw) as Record<string, AttendanceStatus | null>;
+        showToast('Recovered unfinished local draft', { variant: 'info' });
+      } catch {
+        recovered = null;
+      }
+    }
+
+    if (recovered) {
+      list.forEach((st) => {
+        if (recovered && st.id in recovered) {
+          initialMarks[st.id] = recovered[st.id];
+        }
+      });
+    }
+
     setMarks(initialMarks);
+    setUndoStack([]);
+    setHasUnsavedChanges(Boolean(recovered));
     setLoadingStudents(false);
   };
 
   useEffect(() => {
     if (prefill?.divisionId && prefill?.subjectId && assignments.length > 0 && students.length === 0) {
-      void handleLoadStudents();
+      void handleLoadStudents(prefill.divisionId, prefill.subjectId);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [assignments]);
+
+  // Persist local draft automatically as teacher marks
+  useEffect(() => {
+    if (localDraftKey && students.length > 0 && hasUnsavedChanges) {
+      localStorage.setItem(localDraftKey, JSON.stringify(marks));
+    }
+  }, [localDraftKey, marks, students.length, hasUnsavedChanges]);
+
+  const updateMark = (studentId: string, status: AttendanceStatus) => {
+    setUndoStack((prev) => [...prev.slice(-19), marks]);
+    setMarks((prev) => ({ ...prev, [studentId]: status }));
+    setHasUnsavedChanges(true);
+  };
+
+  const markAll = (status: AttendanceStatus | null) => {
+    setUndoStack((prev) => [...prev.slice(-19), marks]);
+    const next: Record<string, AttendanceStatus | null> = {};
+    students.forEach((s) => {
+      next[s.id] = status;
+    });
+    setMarks(next);
+    setHasUnsavedChanges(status !== null);
+    if (status === null && localDraftKey) {
+      localStorage.removeItem(localDraftKey);
+    }
+  };
+
+  const handleUndo = () => {
+    if (undoStack.length === 0) return;
+    const prev = undoStack[undoStack.length - 1];
+    setUndoStack((s) => s.slice(0, -1));
+    setMarks(prev);
+  };
+
+  const handleSaveDraft = async () => {
+    if (!teacher || !courseId || !academicYearId || !semesterId || !divisionId || !subjectId || !timeSlotId) {
+      showToast('Select class, subject, date, and time slot to save draft', { variant: 'warning' });
+      return;
+    }
+    setSavingDraft(true);
+    const cleaned: Record<string, AttendanceStatus> = {};
+    Object.entries(marks).forEach(([k, v]) => {
+      if (v) cleaned[k] = v;
+    });
+
+    const { error } = await supabase.from('attendance_drafts').upsert(
+      {
+        teacher_id: teacher.id,
+        subject_id: subjectId,
+        division_id: divisionId,
+        academic_year_id: academicYearId,
+        semester_id: semesterId,
+        session_date: sessionDate,
+        time_slot_id: timeSlotId,
+        lecture_type: lectureType,
+        topic_covered: topicCovered.trim() || null,
+        draft_records: cleaned,
+      },
+      { onConflict: 'teacher_id,subject_id,division_id,session_date,time_slot_id' }
+    );
+    setSavingDraft(false);
+    if (error) {
+      showToast('Failed to save draft', { message: error.message, variant: 'error' });
+      return;
+    }
+    setHasUnsavedChanges(false);
+    showToast('Draft saved safely (does not affect student attendance)', { variant: 'success' });
+    void loadInit();
+  };
+
+  const handleDiscardDraft = async () => {
+    if (localDraftKey) localStorage.removeItem(localDraftKey);
+    if (activeDraft) {
+      await supabase.from('attendance_drafts').delete().eq('id', activeDraft.id);
+      void loadInit();
+    }
+    markAll(null);
+    setConfirmDiscardDraftOpen(false);
+    showToast('Draft discarded', { variant: 'info' });
+  };
 
   const counts = useMemo(() => {
     let present = 0;
     let absent = 0;
     let late = 0;
+    let leave = 0;
     let unmarked = 0;
     students.forEach((st) => {
       const m = marks[st.id];
       if (m === 'present') present += 1;
       else if (m === 'absent') absent += 1;
       else if (m === 'late') late += 1;
+      else if (m === 'approved_leave') leave += 1;
       else unmarked += 1;
     });
-    return { total: students.length, present, absent, late, unmarked };
+    return { total: students.length, present, absent, late, leave, unmarked };
   }, [students, marks]);
 
   const displayedStudents = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const filtered = students.filter(
-      (s) =>
+    const filtered = students.filter((s) => {
+      const matchesQ =
         !q ||
         s.full_name.toLowerCase().includes(q) ||
         s.roll_number.toLowerCase().includes(q) ||
-        s.prn_number.toLowerCase().includes(q)
-    );
+        s.prn_number.toLowerCase().includes(q);
+      if (!matchesQ) return false;
+      const m = marks[s.id];
+      if (statusFilter === 'unmarked') return m === null;
+      if (statusFilter === 'present') return m === 'present';
+      if (statusFilter === 'absent') return m === 'absent';
+      if (statusFilter === 'late') return m === 'late';
+      return true;
+    });
     return [...filtered].sort((a, b) => {
       const cmp = a.roll_number.localeCompare(b.roll_number, undefined, { numeric: true });
       return sortAsc ? cmp : -cmp;
     });
-  }, [students, searchQuery, sortAsc]);
+  }, [students, searchQuery, statusFilter, marks, sortAsc]);
 
-  const markAll = (status: AttendanceStatus | null) => {
-    const next: Record<string, AttendanceStatus | null> = {};
-    students.forEach((s) => {
-      next[s.id] = status;
-    });
-    setMarks(next);
-  };
-
-  const handleOpenConfirm = async () => {
+  const handleOpenConfirm = () => {
     if (!isOnline) {
       showToast('Offline', { message: 'Verified internet connection is required to submit attendance.', variant: 'error' });
       return;
@@ -267,8 +429,9 @@ export function TakeAttendancePage() {
       return;
     }
     if (counts.unmarked > 0) {
+      setStatusFilter('unmarked');
       showToast('Unmarked students remaining', {
-        message: `${counts.unmarked} student(s) still have unmarked status. Mark every student before submitting.`,
+        message: `${counts.unmarked} student(s) must be marked before submission. Filtered to Unmarked.`,
         variant: 'warning',
       });
       return;
@@ -311,61 +474,89 @@ export function TakeAttendancePage() {
 
     if (error) {
       const isDuplicate = error.message.toLowerCase().includes('unique') || error.code === '23505';
-      showToast(
-        isDuplicate ? 'Duplicate Attendance Session Blocked' : 'Submission Failed',
-        {
-          message: isDuplicate
-            ? 'Attendance for this subject, division, date, and time slot has already been submitted.'
-            : error.message,
-          variant: 'error',
-        }
-      );
+      showToast(isDuplicate ? 'Duplicate Session Blocked' : 'Submission Failed', {
+        message: isDuplicate
+          ? 'Attendance for this subject, division, date, and time slot has already been submitted.'
+          : error.message,
+        variant: 'error',
+      });
       return;
     }
 
+    if (localDraftKey) localStorage.removeItem(localDraftKey);
+    setHasUnsavedChanges(false);
     setConfirmOpen(false);
-    showToast('Attendance submitted successfully', {
-      message: `${counts.present} Present, ${counts.late} Late, ${counts.absent} Absent recorded.`,
+    showToast('Attendance submitted permanently', {
+      message: `${counts.present} Present, ${counts.late} Late, ${counts.absent} Absent.`,
       variant: 'success',
     });
     navigate('/teacher/history');
   };
 
   if (loadingInit) {
-    return <div className="p-8 text-sm text-[#64748B]">Loading assigned subjects and time slots...</div>;
+    return <div className="p-8 text-sm text-[#64748B]">Loading assigned classes and drafts...</div>;
   }
 
   if (assignments.length === 0) {
     return (
       <EmptyState
         title="No Subject Allocations Found"
-        description="You currently have no subjects assigned. Ask your institution administrator to allocate subjects and divisions to your faculty profile."
+        description="Ask your institution administrator to assign subjects and divisions to your faculty profile."
       />
     );
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 pb-20 lg:pb-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold">Take Classroom Attendance</h1>
-          <p className="text-sm text-[#64748B]">
-            Select your assigned class, subject, and lecture slot, then mark every student.
+          <h1 className="font-display text-2xl font-bold">Take Attendance</h1>
+          <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">
+            Select lecture details, mark every student, save drafts, or submit atomically.
           </p>
         </div>
         {!isOnline && (
-          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-red-50 text-red-700 text-xs font-semibold">
+          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-red-50 text-[#DC2626] text-xs font-semibold">
             <WifiOff className="w-4 h-4" />
             Offline — Connection required to submit
           </div>
         )}
       </div>
 
-      {/* Step 1, 2 & 3 Configuration Card */}
-      <div className="card-surface p-5 sm:p-6 space-y-5">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* Saved Drafts Quick Selector */}
+      {savedDrafts.length > 0 && students.length === 0 && (
+        <div className="card-surface p-4 space-y-2">
+          <p className="text-xs font-semibold uppercase text-[#D97706]">Resume Unfinished Draft</p>
+          <div className="flex flex-wrap gap-2">
+            {savedDrafts.map((d) => (
+              <button
+                key={d.id}
+                type="button"
+                onClick={() => {
+                  setCourseId(assignments.find((a) => a.division_id === d.division_id)?.semester?.course_id ?? '');
+                  setAcademicYearId(d.academic_year_id);
+                  setSemesterId(d.semester_id);
+                  setDivisionId(d.division_id);
+                  setSubjectId(d.subject_id);
+                  setSessionDate(d.session_date);
+                  setTimeSlotId(d.time_slot_id);
+                  setLectureType(d.lecture_type);
+                  void handleLoadStudents(d.division_id, d.subject_id);
+                }}
+                className="btn-secondary text-xs px-3 py-2 min-h-[38px]"
+              >
+                {d.subject?.code} &middot; {d.division?.name} &middot; {d.session_date}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Step 1-3 Form */}
+      <div className="card-surface p-5 sm:p-6 space-y-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
           <div>
-            <label className="block text-xs font-semibold mb-1.5">1. Course</label>
+            <label className="block text-xs font-semibold mb-1">Course</label>
             <select
               value={courseId}
               onChange={(e) => {
@@ -379,16 +570,11 @@ export function TakeAttendancePage() {
               className="input-field"
             >
               <option value="">Select Course</option>
-              {courseOptions.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
+              {courseOptions.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
           </div>
-
           <div>
-            <label className="block text-xs font-semibold mb-1.5">2. Academic Year</label>
+            <label className="block text-xs font-semibold mb-1">Academic Year</label>
             <select
               value={academicYearId}
               onChange={(e) => {
@@ -401,16 +587,11 @@ export function TakeAttendancePage() {
               className="input-field"
             >
               <option value="">Select Year</option>
-              {yearOptions.map((y) => (
-                <option key={y.id} value={y.id}>
-                  {y.label}
-                </option>
-              ))}
+              {yearOptions.map((y) => <option key={y.id} value={y.id}>{y.label}</option>)}
             </select>
           </div>
-
           <div>
-            <label className="block text-xs font-semibold mb-1.5">3. Semester</label>
+            <label className="block text-xs font-semibold mb-1">Semester</label>
             <select
               value={semesterId}
               onChange={(e) => {
@@ -422,16 +603,11 @@ export function TakeAttendancePage() {
               className="input-field"
             >
               <option value="">Select Semester</option>
-              {semesterOptions.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name}
-                </option>
-              ))}
+              {semesterOptions.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
             </select>
           </div>
-
           <div>
-            <label className="block text-xs font-semibold mb-1.5">4. Division</label>
+            <label className="block text-xs font-semibold mb-1">Division</label>
             <select
               value={divisionId}
               onChange={(e) => {
@@ -442,18 +618,14 @@ export function TakeAttendancePage() {
               className="input-field"
             >
               <option value="">Select Division</option>
-              {divisionOptions.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name}
-                </option>
-              ))}
+              {divisionOptions.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
             </select>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
           <div>
-            <label className="block text-xs font-semibold mb-1.5">5. Assigned Subject</label>
+            <label className="block text-xs font-semibold mb-1">Assigned Subject</label>
             <select
               value={subjectId}
               onChange={(e) => {
@@ -464,47 +636,23 @@ export function TakeAttendancePage() {
               className="input-field"
             >
               <option value="">Select Subject</option>
-              {subjectOptions.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.code} — {s.name}
-                </option>
-              ))}
+              {subjectOptions.map((s) => <option key={s.id} value={s.id}>{s.code} — {s.name}</option>)}
             </select>
           </div>
-
           <div>
-            <label className="block text-xs font-semibold mb-1.5">6. Date (Asia/Kolkata)</label>
-            <input
-              type="date"
-              value={sessionDate}
-              onChange={(e) => setSessionDate(e.target.value)}
-              className="input-field"
-            />
+            <label className="block text-xs font-semibold mb-1">Date (Asia/Kolkata)</label>
+            <input type="date" value={sessionDate} onChange={(e) => setSessionDate(e.target.value)} className="input-field" />
           </div>
-
           <div>
-            <label className="block text-xs font-semibold mb-1.5">7. Time Slot</label>
-            <select
-              value={timeSlotId}
-              onChange={(e) => setTimeSlotId(e.target.value)}
-              className="input-field"
-            >
+            <label className="block text-xs font-semibold mb-1">Time Slot</label>
+            <select value={timeSlotId} onChange={(e) => setTimeSlotId(e.target.value)} className="input-field">
               <option value="">Select Time Slot</option>
-              {timeSlots.map((ts) => (
-                <option key={ts.id} value={ts.id}>
-                  {ts.label}
-                </option>
-              ))}
+              {timeSlots.map((ts) => <option key={ts.id} value={ts.id}>{ts.label}</option>)}
             </select>
           </div>
-
           <div>
-            <label className="block text-xs font-semibold mb-1.5">8. Lecture Type</label>
-            <select
-              value={lectureType}
-              onChange={(e) => setLectureType(e.target.value as LectureType)}
-              className="input-field"
-            >
+            <label className="block text-xs font-semibold mb-1">Lecture Type</label>
+            <select value={lectureType} onChange={(e) => setLectureType(e.target.value as LectureType)} className="input-field">
               <option value="Theory">Theory</option>
               <option value="Practical">Practical</option>
               <option value="Tutorial">Tutorial</option>
@@ -512,138 +660,121 @@ export function TakeAttendancePage() {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
-          <div className="sm:col-span-2">
-            <label className="block text-xs font-semibold mb-1.5">
-              Start / End Time &amp; Topic Covered (Optional)
-            </label>
-            <div className="flex flex-wrap gap-3">
-              <input
-                type="text"
-                readOnly
-                value={
-                  selectedSlot
-                    ? `${formatTime12h(selectedSlot.start_time)} – ${formatTime12h(selectedSlot.end_time)}`
-                    : 'Select a time slot'
-                }
-                className="input-field w-auto min-w-[180px] bg-slate-50 dark:bg-slate-800"
-              />
-              <input
-                type="text"
-                value={topicCovered}
-                onChange={(e) => setTopicCovered(e.target.value)}
-                placeholder="e.g., B+ Trees & Indexing"
-                className="input-field flex-1"
-              />
-            </div>
+        <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-end">
+          <div className="flex-1">
+            <label className="block text-xs font-semibold mb-1">Topic Covered (Optional)</label>
+            <input
+              type="text"
+              value={topicCovered}
+              onChange={(e) => setTopicCovered(e.target.value)}
+              placeholder="e.g., Dynamic Programming Intro"
+              className="input-field"
+            />
           </div>
-
           <button
             type="button"
             onClick={() => void handleLoadStudents()}
             disabled={loadingStudents || !divisionId || !subjectId}
-            className="btn-primary py-2.5 w-full"
+            className="btn-primary sm:w-auto"
           >
             <Users className="w-4 h-4" />
-            {loadingStudents ? 'Loading Roster...' : 'Load Student List'}
+            {loadingStudents ? 'Loading...' : 'Load Students'}
           </button>
         </div>
       </div>
 
-      {/* Step 4: Student Attendance Roster */}
+      {/* Step 4 Marking Sheet */}
       {students.length > 0 && (
         <div className="space-y-4">
-          {/* Live Counters */}
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-            <div className="card-surface p-3.5 text-center">
-              <p className="text-[11px] uppercase font-semibold text-[#64748B]">Total</p>
-              <p className="text-xl font-bold">{counts.total}</p>
-            </div>
-            <div className="card-surface p-3.5 text-center border-b-2 border-b-[#10B981]">
-              <p className="text-[11px] uppercase font-semibold text-[#10B981]">Present</p>
-              <p className="text-xl font-bold text-[#10B981]">{counts.present}</p>
-            </div>
-            <div className="card-surface p-3.5 text-center border-b-2 border-b-[#EF4444]">
-              <p className="text-[11px] uppercase font-semibold text-[#EF4444]">Absent</p>
-              <p className="text-xl font-bold text-[#EF4444]">{counts.absent}</p>
-            </div>
-            <div className="card-surface p-3.5 text-center border-b-2 border-b-[#F59E0B]">
-              <p className="text-[11px] uppercase font-semibold text-[#F59E0B]">Late</p>
-              <p className="text-xl font-bold text-[#F59E0B]">{counts.late}</p>
-            </div>
-            <div className="card-surface p-3.5 text-center col-span-2 sm:col-span-1">
-              <p className="text-[11px] uppercase font-semibold text-[#64748B]">Unmarked</p>
-              <p className="text-xl font-bold">{counts.unmarked}</p>
+          {/* Sticky Summary Bar */}
+          <div className="sticky top-16 z-10 card-surface p-3 sm:p-4 shadow-card">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold tabular-metrics">
+                <span className="px-2.5 py-1 rounded-md elevated-surface">Total: {counts.total}</span>
+                <span className="px-2.5 py-1 rounded-md bg-emerald-50 text-[#059669] dark:bg-emerald-950/60">P: {counts.present}</span>
+                <span className="px-2.5 py-1 rounded-md bg-red-50 text-[#DC2626] dark:bg-red-950/60">A: {counts.absent}</span>
+                <span className="px-2.5 py-1 rounded-md bg-amber-50 text-[#D97706] dark:bg-amber-950/60">L: {counts.late}</span>
+                <span className={`px-2.5 py-1 rounded-md ${counts.unmarked > 0 ? 'bg-indigo-50 text-[#4F46E5]' : 'elevated-surface'}`}>
+                  Unmarked: {counts.unmarked}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" onClick={handleUndo} disabled={undoStack.length === 0} className="btn-secondary px-3 py-1.5 min-h-[36px] text-xs">
+                  <Undo2 className="w-3.5 h-3.5" /> Undo
+                </button>
+                <button type="button" onClick={() => void handleSaveDraft()} disabled={savingDraft} className="btn-secondary px-3 py-1.5 min-h-[36px] text-xs">
+                  <Save className="w-3.5 h-3.5" /> {savingDraft ? 'Saving...' : 'Save Draft'}
+                </button>
+                {activeDraft && (
+                  <button type="button" onClick={() => setConfirmDiscardDraftOpen(true)} className="btn-secondary px-3 py-1.5 min-h-[36px] text-xs text-[#DC2626]">
+                    <Trash2 className="w-3.5 h-3.5" /> Discard Draft
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 
-          {/* Bulk Controls & Search */}
-          <div className="card-surface p-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => markAll('present')}
-                className="px-3 py-2 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200"
-              >
+          {/* Bulk Controls & Filter Bar */}
+          <div className="card-surface p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="flex flex-wrap gap-2">
+              <button type="button" onClick={() => markAll('present')} className="px-3 py-2 min-h-[40px] rounded-lg text-xs font-semibold bg-emerald-50 text-[#059669] border border-emerald-200 hover:bg-emerald-100">
                 Mark All Present
               </button>
-              <button
-                type="button"
-                onClick={() => markAll('absent')}
-                className="px-3 py-2 rounded-lg text-xs font-semibold bg-red-50 text-red-700 hover:bg-red-100 border border-red-200"
-              >
+              <button type="button" onClick={() => markAll('absent')} className="px-3 py-2 min-h-[40px] rounded-lg text-xs font-semibold bg-red-50 text-[#DC2626] border border-red-200 hover:bg-red-100">
                 Mark All Absent
               </button>
-              <button
-                type="button"
-                onClick={() => markAll(null)}
-                className="btn-secondary px-3 py-2 text-xs"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                Reset All
+              <button type="button" onClick={() => setConfirmResetOpen(true)} className="btn-secondary px-3 py-2 min-h-[40px] text-xs">
+                <RotateCcw className="w-3.5 h-3.5" /> Reset
               </button>
             </div>
 
-            <div className="flex items-center gap-2 flex-1 sm:flex-initial">
-              <div className="relative flex-1 sm:w-56">
-                <Search className="w-4 h-4 text-[#64748B] absolute left-3 top-2.5" />
+            <div className="flex flex-wrap items-center gap-2">
+              {(['all', 'unmarked', 'present', 'absent', 'late'] as const).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => setStatusFilter(f)}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold capitalize border ${
+                    statusFilter === f
+                      ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                      : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
+                  }`}
+                >
+                  {f}
+                </button>
+              ))}
+              <div className="relative flex-1 sm:w-44">
+                <Search className="w-4 h-4 text-[#64748B] absolute left-3 top-3" />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search student..."
+                  placeholder="Search..."
                   className="input-field pl-9 py-2"
                 />
               </div>
-              <button
-                type="button"
-                onClick={() => setSortAsc((s) => !s)}
-                className="btn-secondary px-3 py-2 text-xs"
-                title="Sort by Roll Number"
-              >
-                <ArrowUpDown className="w-3.5 h-3.5" />
-                Roll {sortAsc ? '↑' : '↓'}
+              <button type="button" onClick={() => setSortAsc((s) => !s)} className="btn-secondary px-3 py-2 text-xs">
+                <ArrowUpDown className="w-3.5 h-3.5" /> {sortAsc ? '↑' : '↓'}
               </button>
             </div>
           </div>
 
-          {/* Student List (Mobile Touch-Friendly Controls) */}
-          <div className="card-surface divide-y divide-[#E2E8F0] dark:divide-slate-800">
+          {/* Student List (Desktop table & Mobile compact cards) */}
+          <div className="card-surface divide-y divide-[#E2E8F0] dark:divide-[#3F3F46]">
             {displayedStudents.map((st) => {
               const current = marks[st.id];
               return (
                 <div
                   key={st.id}
-                  className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  className={`p-3.5 sm:p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 ${
+                    current === null ? 'bg-indigo-50/20 dark:bg-indigo-950/10' : ''
+                  }`}
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    {st.avatar_url ? (
-                      <img src={st.avatar_url} alt={st.full_name} className="w-10 h-10 rounded-full object-cover" />
-                    ) : (
-                      <div className="w-10 h-10 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-[#4F46E5] font-bold text-xs flex items-center justify-center shrink-0">
-                        {st.roll_number.slice(-3)}
-                      </div>
-                    )}
+                    <div className="w-10 h-10 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-[#4F46E5] dark:text-[#818CF8] font-mono font-bold text-xs flex items-center justify-center shrink-0">
+                      {st.roll_number.slice(-3)}
+                    </div>
                     <div className="min-w-0">
                       <p className="font-semibold text-sm truncate">{st.full_name}</p>
                       <p className="text-xs text-[#64748B] font-mono">
@@ -652,43 +783,56 @@ export function TakeAttendancePage() {
                     </div>
                   </div>
 
-                  {/* Large accessible touch buttons */}
-                  <div className="grid grid-cols-3 gap-2 sm:w-72">
+                  {/* >= 44px touch targets */}
+                  <div className="grid grid-cols-4 gap-2 md:w-[360px]">
                     <button
                       type="button"
-                      onClick={() => setMarks((m) => ({ ...m, [st.id]: 'present' }))}
-                      className={`py-2.5 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 border transition-all ${
+                      onClick={() => updateMark(st.id, 'present')}
+                      className={`min-h-[44px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 border transition-colors ${
                         current === 'present'
-                          ? 'bg-[#10B981] text-white border-[#10B981] shadow-sm'
-                          : 'border-[#E2E8F0] dark:border-slate-700 text-[#64748B] hover:bg-emerald-50 dark:hover:bg-emerald-950/30'
+                          ? 'bg-[#059669] text-white border-[#059669]'
+                          : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
                       }`}
                     >
-                      <CheckCircle2 className="w-4 h-4" />
-                      Present
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <span>Present</span>
                     </button>
                     <button
                       type="button"
-                      onClick={() => setMarks((m) => ({ ...m, [st.id]: 'absent' }))}
-                      className={`py-2.5 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 border transition-all ${
+                      onClick={() => updateMark(st.id, 'absent')}
+                      className={`min-h-[44px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 border transition-colors ${
                         current === 'absent'
-                          ? 'bg-[#EF4444] text-white border-[#EF4444] shadow-sm'
-                          : 'border-[#E2E8F0] dark:border-slate-700 text-[#64748B] hover:bg-red-50 dark:hover:bg-red-950/30'
+                          ? 'bg-[#DC2626] text-white border-[#DC2626]'
+                          : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
                       }`}
                     >
-                      <XCircle className="w-4 h-4" />
-                      Absent
+                      <XCircle className="w-4 h-4 shrink-0" />
+                      <span>Absent</span>
                     </button>
                     <button
                       type="button"
-                      onClick={() => setMarks((m) => ({ ...m, [st.id]: 'late' }))}
-                      className={`py-2.5 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 border transition-all ${
+                      onClick={() => updateMark(st.id, 'late')}
+                      className={`min-h-[44px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 border transition-colors ${
                         current === 'late'
-                          ? 'bg-[#F59E0B] text-white border-[#F59E0B] shadow-sm'
-                          : 'border-[#E2E8F0] dark:border-slate-700 text-[#64748B] hover:bg-amber-50 dark:hover:bg-amber-950/30'
+                          ? 'bg-[#D97706] text-white border-[#D97706]'
+                          : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
                       }`}
                     >
-                      <Clock className="w-4 h-4" />
-                      Late
+                      <Clock className="w-4 h-4 shrink-0" />
+                      <span>Late</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => updateMark(st.id, 'approved_leave')}
+                      title="Approved Leave"
+                      className={`min-h-[44px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 border transition-colors ${
+                        current === 'approved_leave'
+                          ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+                          : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
+                      }`}
+                    >
+                      <ShieldCheck className="w-4 h-4 shrink-0" />
+                      <span>Leave</span>
                     </button>
                   </div>
                 </div>
@@ -696,26 +840,66 @@ export function TakeAttendancePage() {
             })}
           </div>
 
-          <div className="flex justify-end">
+          {/* Sticky Submit Bar */}
+          <div className="sticky bottom-16 lg:bottom-4 z-10 flex justify-end">
             <button
               type="button"
-              onClick={() => void handleOpenConfirm()}
+              onClick={handleOpenConfirm}
               disabled={submitting || !isOnline}
-              className="btn-primary px-6 py-3 text-base"
+              className="btn-primary w-full sm:w-auto px-6 py-3 text-base shadow-card"
             >
               <ClipboardCheck className="w-5 h-5" />
-              Review &amp; Submit Attendance
+              Submit Attendance ({counts.total - counts.unmarked}/{counts.total})
             </button>
           </div>
         </div>
       )}
 
-      {/* Step 5 Confirmation Dialog */}
+      {/* Confirmation Modals */}
+      <Modal
+        isOpen={confirmResetOpen}
+        onClose={() => setConfirmResetOpen(false)}
+        title="Reset Attendance Marks?"
+        footer={
+          <>
+            <button type="button" onClick={() => setConfirmResetOpen(false)} className="btn-secondary">Cancel</button>
+            <button
+              type="button"
+              onClick={() => {
+                markAll(null);
+                setConfirmResetOpen(false);
+              }}
+              className="btn-primary bg-[#DC2626] hover:bg-red-700"
+            >
+              Reset All
+            </button>
+          </>
+        }
+      >
+        <p className="text-sm text-[#64748B]">This will clear all marked statuses in this session sheet.</p>
+      </Modal>
+
+      <Modal
+        isOpen={confirmDiscardDraftOpen}
+        onClose={() => setConfirmDiscardDraftOpen(false)}
+        title="Discard Saved Draft?"
+        footer={
+          <>
+            <button type="button" onClick={() => setConfirmDiscardDraftOpen(false)} className="btn-secondary">Cancel</button>
+            <button type="button" onClick={() => void handleDiscardDraft()} className="btn-primary bg-[#DC2626] hover:bg-red-700">
+              Discard Draft
+            </button>
+          </>
+        }
+      >
+        <p className="text-sm text-[#64748B]">Permanently delete the saved draft for this lecture slot?</p>
+      </Modal>
+
       <Modal
         isOpen={confirmOpen}
         onClose={() => !submitting && setConfirmOpen(false)}
         title="Confirm Attendance Submission"
-        subtitle="Please review lecture details and attendance counts before saving permanently."
+        subtitle="Verify lecture metadata and counts before committing to the database."
         footer={
           <>
             <button type="button" disabled={submitting} onClick={() => setConfirmOpen(false)} className="btn-secondary">
@@ -728,44 +912,17 @@ export function TakeAttendancePage() {
         }
       >
         <div className="space-y-4 text-sm">
-          <div className="grid grid-cols-2 gap-3 p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60">
-            <div>
-              <p className="text-xs text-[#64748B]">Subject</p>
-              <p className="font-semibold">
-                {selectedSubject?.code} — {selectedSubject?.name}
-              </p>
-            </div>
-            <div>
-              <p className="text-xs text-[#64748B]">Class / Division</p>
-              <p className="font-semibold">{selectedDivision?.name}</p>
-            </div>
-            <div>
-              <p className="text-xs text-[#64748B]">Date</p>
-              <p className="font-semibold">{sessionDate}</p>
-            </div>
-            <div>
-              <p className="text-xs text-[#64748B]">Time Slot</p>
-              <p className="font-semibold">{selectedSlot?.label}</p>
-            </div>
+          <div className="grid grid-cols-2 gap-3 p-4 rounded-xl elevated-surface">
+            <div><p className="text-xs text-[#64748B]">Subject</p><p className="font-semibold">{selectedSubject?.code} — {selectedSubject?.name}</p></div>
+            <div><p className="text-xs text-[#64748B]">Division</p><p className="font-semibold">{selectedDivision?.name}</p></div>
+            <div><p className="text-xs text-[#64748B]">Date</p><p className="font-semibold">{sessionDate}</p></div>
+            <div><p className="text-xs text-[#64748B]">Time Slot</p><p className="font-semibold">{selectedSlot ? formatTime12h(selectedSlot.start_time) : '--'}</p></div>
           </div>
-
-          <div className="grid grid-cols-4 gap-2 text-center">
-            <div className="p-3 rounded-lg border border-[#E2E8F0] dark:border-slate-700">
-              <p className="text-xs text-[#64748B]">Total</p>
-              <p className="text-lg font-bold">{counts.total}</p>
-            </div>
-            <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-[#10B981]">
-              <p className="text-xs">Present</p>
-              <p className="text-lg font-bold">{counts.present}</p>
-            </div>
-            <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 text-[#EF4444]">
-              <p className="text-xs">Absent</p>
-              <p className="text-lg font-bold">{counts.absent}</p>
-            </div>
-            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 text-[#F59E0B]">
-              <p className="text-xs">Late</p>
-              <p className="text-lg font-bold">{counts.late}</p>
-            </div>
+          <div className="grid grid-cols-4 gap-2 text-center tabular-metrics">
+            <div className="p-2.5 rounded-lg elevated-surface"><p className="text-xs text-[#64748B]">Present</p><p className="font-bold text-[#059669]">{counts.present}</p></div>
+            <div className="p-2.5 rounded-lg elevated-surface"><p className="text-xs text-[#64748B]">Absent</p><p className="font-bold text-[#DC2626]">{counts.absent}</p></div>
+            <div className="p-2.5 rounded-lg elevated-surface"><p className="text-xs text-[#64748B]">Late</p><p className="font-bold text-[#D97706]">{counts.late}</p></div>
+            <div className="p-2.5 rounded-lg elevated-surface"><p className="text-xs text-[#64748B]">Leave</p><p className="font-bold text-[#4F46E5]">{counts.leave}</p></div>
           </div>
         </div>
       </Modal>

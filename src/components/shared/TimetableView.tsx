@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { CalendarDays, Plus, Edit3 } from 'lucide-react';
+import { CalendarDays, Clock, Download, Edit3, Plus } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
@@ -9,6 +9,7 @@ import { StatusBadge } from '../ui/StatusBadge';
 import { TableSkeleton } from '../ui/Skeleton';
 import { EmptyState } from '../ui/EmptyState';
 import {
+  exportTimetableToIcs,
   formatTime12h,
   getCurrentDayOfWeekInKolkata,
   getCurrentTimeHHMMInKolkata,
@@ -36,7 +37,7 @@ const DAYS = [
 ];
 
 export function TimetableView({ role }: { role: UserRole }) {
-  const { teacher, student } = useAuth();
+  const { teacher, student, settings } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
 
@@ -47,9 +48,9 @@ export function TimetableView({ role }: { role: UserRole }) {
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [teachers, setTeachers] = useState<Teacher[]>([]);
   const [selectedDivisionId, setSelectedDivisionId] = useState<string>('');
+  const [viewTab, setViewTab] = useState<'today' | 'weekly' | 'upcoming'>('weekly');
   const [loading, setLoading] = useState(true);
 
-  // Admin modal
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<TimetableEntry | null>(null);
   const [form, setForm] = useState({
@@ -119,6 +120,29 @@ export function TimetableView({ role }: { role: UserRole }) {
     return entries;
   }, [entries, role, selectedDivisionId]);
 
+  const todayLectures = useMemo(
+    () =>
+      displayedEntries
+        .filter((e) => e.day_of_week === todayDow)
+        .sort((a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)),
+    [displayedEntries, todayDow]
+  );
+
+  const nextLecture = useMemo(() => {
+    const active = todayLectures.filter(
+      (l) => l.status !== 'cancelled' && (l.time_slot?.end_time ?? '').slice(0, 5) >= currentHHMM
+    );
+    return active[0] ?? null;
+  }, [todayLectures, currentHHMM]);
+
+  const upcomingLectures = useMemo(
+    () =>
+      [...displayedEntries]
+        .filter((e) => e.status !== 'cancelled' && (e.day_of_week > todayDow || (e.day_of_week === todayDow && (e.time_slot?.end_time ?? '').slice(0, 5) >= currentHHMM)))
+        .sort((a, b) => a.day_of_week - b.day_of_week || (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)),
+    [displayedEntries, todayDow, currentHHMM]
+  );
+
   const submittedKeys = useMemo(
     () => new Set(todaySessions.map((s) => `${s.subject_id}:${s.division_id}:${s.time_slot_id}`)),
     [todaySessions]
@@ -141,26 +165,6 @@ export function TimetableView({ role }: { role: UserRole }) {
       return;
     }
 
-    // Notify division students if cancelled or rescheduled
-    if (payload.status === 'cancelled' || payload.status === 'rescheduled') {
-      const { data: divStudents } = await supabase
-        .from('students')
-        .select('profile_id')
-        .eq('division_id', payload.division_id)
-        .not('profile_id', 'is', null);
-
-      const notifRows = (divStudents ?? []).map((st) => ({
-        user_id: (st as { profile_id: string }).profile_id,
-        title: `Lecture ${payload.status === 'cancelled' ? 'Cancelled' : 'Rescheduled'}`,
-        message: `Timetable update in Room ${payload.room_number}${payload.notes ? `: ${payload.notes}` : '.'}`,
-        category: 'timetable',
-        link: '/student/timetable',
-      }));
-      if (notifRows.length > 0) {
-        await supabase.from('notifications').insert(notifRows);
-      }
-    }
-
     showToast(editing ? 'Timetable updated' : 'Timetable slot added', { variant: 'success' });
     setModalOpen(false);
     void load();
@@ -170,30 +174,25 @@ export function TimetableView({ role }: { role: UserRole }) {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold flex items-center gap-2">
+          <h1 className="font-display text-2xl font-bold flex items-center gap-2">
             <CalendarDays className="w-6 h-6 text-[#4F46E5]" />
-            Weekly Timetable (Mon – Sat)
+            Smart Timetable
           </h1>
-          <p className="text-sm text-[#64748B]">
-            Today&apos;s column is highlighted. Cancelled lectures do not count toward attendance totals.
+          <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">
+            Live Asia/Kolkata schedule highlighting active and upcoming lectures.
           </p>
         </div>
 
-        {role === 'admin' && (
-          <div className="flex flex-wrap items-center gap-2.5">
-            <select
-              value={selectedDivisionId}
-              onChange={(e) => setSelectedDivisionId(e.target.value)}
-              className="input-field w-auto"
-              aria-label="Filter timetable by division"
-            >
-              <option value="">All Divisions</option>
-              {divisions.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.semester?.course?.code} &middot; {d.semester?.name} &middot; {d.name}
-                </option>
-              ))}
-            </select>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => exportTimetableToIcs(displayedEntries, settings?.institution_name)}
+            className="btn-secondary text-xs px-3 py-2 min-h-[38px]"
+          >
+            <Download className="w-3.5 h-3.5" /> Export .ICS
+          </button>
+
+          {role === 'admin' && (
             <button
               type="button"
               onClick={() => {
@@ -212,32 +211,150 @@ export function TimetableView({ role }: { role: UserRole }) {
                 });
                 setModalOpen(true);
               }}
-              className="btn-primary"
+              className="btn-primary text-xs px-3.5 py-2 min-h-[38px]"
             >
-              <Plus className="w-4 h-4" />
-              Add Timetable Slot
+              <Plus className="w-4 h-4" /> Add Slot
             </button>
+          )}
+        </div>
+      </div>
+
+      {/* Next Lecture Card */}
+      {nextLecture && (
+        <div className="card-surface p-4 sm:p-5 border-l-4 border-l-[#4F46E5] flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <span className="text-xs font-bold uppercase text-[#4F46E5] dark:text-[#818CF8] flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5" /> Next / Active Lecture Today
+            </span>
+            <h2 className="text-base sm:text-lg font-bold">
+              {nextLecture.subject?.code} — {nextLecture.subject?.name}
+            </h2>
+            <p className="text-xs text-[#64748B]">
+              {formatTime12h(nextLecture.time_slot?.start_time)} – {formatTime12h(nextLecture.time_slot?.end_time)} &middot;
+              Room {nextLecture.room_number} &middot; {nextLecture.teacher?.profile?.full_name}
+            </p>
           </div>
+          {role === 'teacher' && !submittedKeys.has(`${nextLecture.subject_id}:${nextLecture.division_id}:${nextLecture.time_slot_id}`) && (
+            <button
+              type="button"
+              onClick={() =>
+                navigate('/teacher/take-attendance', {
+                  state: {
+                    courseId: nextLecture.division?.semester?.course_id,
+                    academicYearId: nextLecture.division?.semester?.academic_year_id,
+                    semesterId: nextLecture.division?.semester_id,
+                    divisionId: nextLecture.division_id,
+                    subjectId: nextLecture.subject_id,
+                    timeSlotId: nextLecture.time_slot_id,
+                    lectureType: nextLecture.lecture_type,
+                  },
+                })
+              }
+              className="btn-primary text-xs"
+            >
+              Take Attendance
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* View Switcher + Admin Division Filter */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex rounded-lg p-1 bg-slate-200/70 dark:bg-[#27272A]">
+          {(
+            [
+              { id: 'today', label: 'Today' },
+              { id: 'weekly', label: 'Weekly Grid' },
+              { id: 'upcoming', label: 'Upcoming' },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setViewTab(t.id)}
+              className={`px-3.5 py-1.5 rounded-md text-xs font-semibold ${
+                viewTab === t.id ? 'bg-white dark:bg-[#18181B] text-[#4F46E5] shadow-sm' : 'text-[#64748B]'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        {role === 'admin' && (
+          <select
+            value={selectedDivisionId}
+            onChange={(e) => setSelectedDivisionId(e.target.value)}
+            className="input-field w-auto"
+          >
+            <option value="">All Divisions</option>
+            {divisions.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.semester?.course?.code} &middot; {d.semester?.name} &middot; {d.name}
+              </option>
+            ))}
+          </select>
         )}
       </div>
 
       {loading ? (
-        <TableSkeleton rows={6} />
+        <TableSkeleton rows={5} />
+      ) : viewTab === 'today' ? (
+        todayLectures.length === 0 ? (
+          <EmptyState title="No lectures today" description="No timetable slots are scheduled for today." />
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {todayLectures.map((l) => {
+              const isSubmitted = submittedKeys.has(`${l.subject_id}:${l.division_id}:${l.time_slot_id}`);
+              return (
+                <div key={l.id} className="card-surface p-5 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono text-xs font-bold text-[#4F46E5]">{l.subject?.code}</span>
+                    <StatusBadge status={l.status === 'cancelled' ? 'cancelled' : isSubmitted ? 'submitted' : 'pending'} />
+                  </div>
+                  <h3 className="font-bold">{l.subject?.name}</h3>
+                  <p className="text-xs text-[#64748B]">
+                    {formatTime12h(l.time_slot?.start_time)} – {formatTime12h(l.time_slot?.end_time)} &middot; Room {l.room_number} &middot; {l.lecture_type}
+                  </p>
+                  <p className="text-xs text-[#64748B]">{l.teacher?.profile?.full_name} &middot; {l.division?.name}</p>
+                </div>
+              );
+            })}
+          </div>
+        )
+      ) : viewTab === 'upcoming' ? (
+        upcomingLectures.length === 0 ? (
+          <EmptyState title="No upcoming lectures remaining this week" description="Weekly schedule restarts on Monday." />
+        ) : (
+          <div className="card-surface divide-y divide-[#E2E8F0] dark:divide-[#3F3F46]">
+            {upcomingLectures.map((l) => (
+              <div key={l.id} className="p-4 flex flex-wrap items-center justify-between gap-2 text-sm">
+                <div>
+                  <p className="font-semibold">
+                    {DAYS.find((d) => d.num === l.day_of_week)?.name} &middot; {l.subject?.code} {l.subject?.name}
+                  </p>
+                  <p className="text-xs text-[#64748B]">
+                    {formatTime12h(l.time_slot?.start_time)} – {formatTime12h(l.time_slot?.end_time)} &middot; Rm {l.room_number}
+                  </p>
+                </div>
+                <StatusBadge status={l.lecture_type} />
+              </div>
+            ))}
+          </div>
+        )
       ) : timeSlots.length === 0 ? (
         <EmptyState title="No Time Slots Configured" description="Administrators must configure lecture time slots first." />
       ) : (
         <div className="card-surface overflow-x-auto">
-          <table className="w-full text-left text-xs sm:text-sm border-collapse min-w-[900px]">
+          <table className="w-full text-left text-xs sm:text-sm border-collapse min-w-[860px]">
             <thead>
-              <tr className="bg-slate-50 dark:bg-slate-800/60 border-b border-[#E2E8F0] dark:border-slate-800">
-                <th className="p-3 font-semibold text-[#64748B] w-40">Time Slot</th>
+              <tr className="bg-slate-50 dark:bg-[#27272A]/60 border-b border-[#E2E8F0] dark:border-[#3F3F46]">
+                <th className="p-3 font-semibold text-[#64748B] w-36">Time Slot</th>
                 {DAYS.map((day) => (
                   <th
                     key={day.num}
                     className={`p-3 font-semibold ${
-                      day.num === todayDow
-                        ? 'bg-indigo-50/80 dark:bg-indigo-950/50 text-[#4F46E5] dark:text-indigo-300'
-                        : 'text-[#64748B]'
+                      day.num === todayDow ? 'bg-indigo-50/80 dark:bg-indigo-950/50 text-[#4F46E5]' : 'text-[#64748B]'
                     }`}
                   >
                     {day.name} {day.num === todayDow && '(Today)'}
@@ -245,7 +362,7 @@ export function TimetableView({ role }: { role: UserRole }) {
                 ))}
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#E2E8F0] dark:divide-slate-800">
+            <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#3F3F46]">
               {timeSlots.map((slot) => {
                 const startHHMM = slot.start_time.slice(0, 5);
                 const endHHMM = slot.end_time.slice(0, 5);
@@ -253,25 +370,23 @@ export function TimetableView({ role }: { role: UserRole }) {
 
                 return (
                   <tr key={slot.id}>
-                    <td className="p-3 align-top font-medium text-xs whitespace-nowrap border-r border-[#E2E8F0] dark:border-slate-800">
+                    <td className="p-3 align-top text-xs whitespace-nowrap border-r border-[#E2E8F0] dark:border-[#3F3F46]">
                       <p className="font-semibold">{formatTime12h(slot.start_time)}</p>
                       <p className="text-[#64748B]">to {formatTime12h(slot.end_time)}</p>
                       {isCurrentSlot && (
-                        <span className="mt-1 inline-block px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 text-[10px] font-bold">
-                          Current Slot
+                        <span className="mt-1 inline-block px-1.5 py-0.5 rounded bg-emerald-100 text-[#059669] text-[10px] font-bold">
+                          Live
                         </span>
                       )}
                     </td>
 
                     {DAYS.map((day) => {
-                      const cellEntries = displayedEntries.filter(
-                        (e) => e.day_of_week === day.num && e.time_slot_id === slot.id
-                      );
+                      const cellEntries = displayedEntries.filter((e) => e.day_of_week === day.num && e.time_slot_id === slot.id);
                       const isTodayCol = day.num === todayDow;
                       return (
                         <td
                           key={day.num}
-                          className={`p-2 align-top border-r border-[#E2E8F0] dark:border-slate-800 last:border-r-0 ${
+                          className={`p-2 align-top border-r border-[#E2E8F0] dark:border-[#3F3F46] last:border-r-0 ${
                             isTodayCol ? 'bg-indigo-50/30 dark:bg-indigo-950/20' : ''
                           }`}
                         >
@@ -281,17 +396,16 @@ export function TimetableView({ role }: { role: UserRole }) {
                             <div className="space-y-2">
                               {cellEntries.map((entry) => {
                                 const isSubmitted =
-                                  isTodayCol &&
-                                  submittedKeys.has(`${entry.subject_id}:${entry.division_id}:${entry.time_slot_id}`);
+                                  isTodayCol && submittedKeys.has(`${entry.subject_id}:${entry.division_id}:${entry.time_slot_id}`);
                                 return (
                                   <div
                                     key={entry.id}
                                     className={`p-2.5 rounded-lg border text-xs space-y-1 ${
                                       entry.status === 'cancelled'
-                                        ? 'bg-red-50/70 dark:bg-red-950/30 border-red-200 dark:border-red-800 line-through opacity-80'
+                                        ? 'bg-red-50/70 dark:bg-red-950/30 border-red-200 line-through opacity-75'
                                         : isTodayCol && isCurrentSlot
                                         ? 'bg-indigo-50 dark:bg-indigo-950/50 border-[#4F46E5]'
-                                        : 'bg-white dark:bg-slate-900 border-[#E2E8F0] dark:border-slate-700'
+                                        : 'bg-white dark:bg-[#18181B] border-[#E2E8F0] dark:border-[#3F3F46]'
                                     }`}
                                   >
                                     <div className="flex items-center justify-between gap-1">
@@ -301,9 +415,6 @@ export function TimetableView({ role }: { role: UserRole }) {
                                     <p className="font-semibold truncate">{entry.subject?.name}</p>
                                     <p className="text-[11px] text-[#64748B]">
                                       {entry.division?.name} &middot; Rm {entry.room_number}
-                                    </p>
-                                    <p className="text-[11px] text-[#64748B] truncate">
-                                      {entry.teacher?.profile?.full_name}
                                     </p>
                                     {isTodayCol && entry.status !== 'cancelled' && (
                                       <div className="pt-1 flex items-center justify-between gap-1">
@@ -371,7 +482,6 @@ export function TimetableView({ role }: { role: UserRole }) {
         </div>
       )}
 
-      {/* Admin Timetable Modal */}
       <Modal isOpen={modalOpen} onClose={() => setModalOpen(false)} title={editing ? 'Edit Timetable Slot' : 'Add Timetable Slot'}>
         <form onSubmit={handleSaveEntry} className="space-y-4">
           <div className="grid grid-cols-2 gap-3">
@@ -411,7 +521,7 @@ export function TimetableView({ role }: { role: UserRole }) {
           {form.status === 'rescheduled' && (
             <input type="date" value={form.rescheduled_date} onChange={(e) => setForm((f) => ({ ...f, rescheduled_date: e.target.value }))} className="input-field" />
           )}
-          <input type="text" value={form.notes} onChange={(e) => setForm((f) => ({ ...f, notes: e.target.value }))} className="input-field" placeholder="Optional note (e.g., Holiday or room change)" />
+          <input type="text" value={form.notes} onChange={(e) => setForm((f) => ({ ...f, notes: e.target.value }))} className="input-field" placeholder="Optional note" />
           <div className="flex justify-end gap-2">
             <button type="button" onClick={() => setModalOpen(false)} className="btn-secondary">Cancel</button>
             <button type="submit" className="btn-primary">Save Slot</button>

@@ -3,14 +3,6 @@ import type { Session, User } from '@supabase/supabase-js';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { InstitutionSettings, Profile, Student, Teacher, UserRole } from '../types/database';
 
-export interface TeacherSignupPayload {
-  fullName: string;
-  facultyId: string;
-  email: string;
-  departmentId: string;
-  password: string;
-}
-
 export interface StudentSignupPayload {
   fullName: string;
   rollNumber: string;
@@ -23,6 +15,13 @@ export interface StudentSignupPayload {
   password: string;
 }
 
+export interface TeacherInviteSignupPayload {
+  token: string;
+  email: string;
+  fullName: string;
+  password: string;
+}
+
 interface AuthContextValue {
   session: Session | null;
   user: User | null;
@@ -31,16 +30,32 @@ interface AuthContextValue {
   student: Student | null;
   settings: InstitutionSettings | null;
   loading: boolean;
-  signIn: (email: string, password: string) => Promise<{ error: string | null; role?: UserRole }>;
-  signUpTeacher: (payload: TeacherSignupPayload) => Promise<{ error: string | null; requiresEmailVerification?: boolean }>;
+  sessionExpired: boolean;
+  signIn: (email: string, password: string, rememberMe?: boolean) => Promise<{ error: string | null; role?: UserRole }>;
   signUpStudent: (payload: StudentSignupPayload) => Promise<{ error: string | null; requiresEmailVerification?: boolean }>;
+  acceptTeacherInvite: (payload: TeacherInviteSignupPayload) => Promise<{ error: string | null; requiresEmailVerification?: boolean }>;
   signOut: () => Promise<void>;
   sendPasswordReset: (email: string) => Promise<{ error: string | null }>;
   updatePassword: (newPassword: string) => Promise<{ error: string | null }>;
   refreshAuthData: () => Promise<void>;
+  clearSessionExpired: () => void;
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
+
+function mapFriendlyAuthError(message: string): string {
+  const lower = message.toLowerCase();
+  if (lower.includes('invalid login credentials')) {
+    return 'Incorrect email or password. Please check your credentials and try again.';
+  }
+  if (lower.includes('email not confirmed')) {
+    return 'Please verify your email address using the link sent to your institutional inbox before signing in.';
+  }
+  if (lower.includes('rate limit') || lower.includes('too many requests')) {
+    return 'Too many sign-in attempts. Please wait a moment before trying again.';
+  }
+  return message;
+}
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
@@ -50,6 +65,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [student, setStudent] = useState<Student | null>(null);
   const [settings, setSettings] = useState<InstitutionSettings | null>(null);
   const [loading, setLoading] = useState<boolean>(isSupabaseConfigured);
+  const [sessionExpired, setSessionExpired] = useState<boolean>(false);
 
   const loadUserContext = useCallback(async (currentUser: User | null) => {
     if (!isSupabaseConfigured) {
@@ -116,16 +132,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     let isMounted = true;
+    let hadSession = false;
 
     supabase.auth.getSession().then(({ data }) => {
       if (!isMounted) return;
+      hadSession = Boolean(data.session);
       setSession(data.session);
       setUser(data.session?.user ?? null);
       void loadUserContext(data.session?.user ?? null);
     });
 
-    const { data: authListener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, nextSession) => {
       if (!isMounted) return;
+      if (event === 'SIGNED_OUT' && hadSession && !localStorage.getItem('attendify-manual-signout')) {
+        setSessionExpired(true);
+      }
+      localStorage.removeItem('attendify-manual-signout');
+      hadSession = Boolean(nextSession);
       setSession(nextSession);
       setUser(nextSession?.user ?? null);
       void loadUserContext(nextSession?.user ?? null);
@@ -144,10 +167,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await loadUserContext(data.user ?? null);
   }, [loadUserContext]);
 
-  const signIn = async (email: string, password: string): Promise<{ error: string | null; role?: UserRole }> => {
+  const signIn = async (
+    email: string,
+    password: string,
+    rememberMe = true
+  ): Promise<{ error: string | null; role?: UserRole }> => {
     if (!isSupabaseConfigured) {
       return { error: 'Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to .env.' };
     }
+
+    setSessionExpired(false);
+    localStorage.setItem('attendify-remember-me', rememberMe ? '1' : '0');
 
     const { data, error } = await supabase.auth.signInWithPassword({
       email: email.trim().toLowerCase(),
@@ -155,66 +185,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
 
     if (error) {
-      return { error: error.message };
+      return { error: mapFriendlyAuthError(error.message) };
     }
 
     if (data.user) {
-      const { data: profileData } = await supabase
+      const { data: profileData, error: profErr } = await supabase
         .from('profiles')
         .select('role, status')
         .eq('id', data.user.id)
         .maybeSingle();
 
-      if (profileData?.status === 'suspended' || profileData?.status === 'inactive') {
+      if (profErr || !profileData) {
         await supabase.auth.signOut();
-        return { error: 'Your account has been deactivated. Please contact your institution administrator.' };
+        return { error: 'Unable to verify your institutional profile. Please contact your administrator.' };
+      }
+
+      if (profileData.status === 'suspended' || profileData.status === 'inactive') {
+        localStorage.setItem('attendify-manual-signout', '1');
+        await supabase.auth.signOut();
+        return { error: 'Your account has been disabled by your administrator.' };
       }
 
       await loadUserContext(data.user);
-      return { error: null, role: profileData?.role as UserRole | undefined };
+      return { error: null, role: profileData.role as UserRole };
     }
 
     return { error: null };
-  };
-
-  const signUpTeacher = async (payload: TeacherSignupPayload) => {
-    if (!isSupabaseConfigured) {
-      return { error: 'Supabase is not configured. Configure .env before registering.' };
-    }
-
-    const redirectTo = `${window.location.origin}/login/teacher`;
-    const { data, error } = await supabase.auth.signUp({
-      email: payload.email.trim().toLowerCase(),
-      password: payload.password,
-      options: {
-        emailRedirectTo: redirectTo,
-        data: {
-          full_name: payload.fullName.trim(),
-          requested_role: 'teacher',
-          faculty_id: payload.facultyId.trim(),
-          department_id: payload.departmentId,
-        },
-      },
-    });
-
-    if (error) {
-      return { error: error.message };
-    }
-
-    if (data.user && data.session) {
-      const { error: rpcError } = await supabase.rpc('register_teacher_profile', {
-        p_full_name: payload.fullName.trim(),
-        p_faculty_id: payload.facultyId.trim(),
-        p_department_id: payload.departmentId,
-      });
-      if (rpcError) {
-        return { error: rpcError.message };
-      }
-      await loadUserContext(data.user);
-      return { error: null, requiresEmailVerification: false };
-    }
-
-    return { error: null, requiresEmailVerification: true };
   };
 
   const signUpStudent = async (payload: StudentSignupPayload) => {
@@ -222,7 +218,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return { error: 'Supabase is not configured. Configure .env before registering.' };
     }
 
-    const redirectTo = `${window.location.origin}/login/student`;
+    const redirectTo = `${window.location.origin}/login`;
     const { data, error } = await supabase.auth.signUp({
       email: payload.email.trim().toLowerCase(),
       password: payload.password,
@@ -242,7 +238,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
 
     if (error) {
-      return { error: error.message };
+      return { error: mapFriendlyAuthError(error.message) };
     }
 
     if (data.user && data.session) {
@@ -265,7 +261,39 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return { error: null, requiresEmailVerification: true };
   };
 
+  const acceptTeacherInvite = async (payload: TeacherInviteSignupPayload) => {
+    if (!isSupabaseConfigured) {
+      return { error: 'Supabase is not configured.' };
+    }
+
+    const { data, error } = await supabase.auth.signUp({
+      email: payload.email.trim().toLowerCase(),
+      password: payload.password,
+      options: {
+        emailRedirectTo: `${window.location.origin}/invite/teacher?token=${encodeURIComponent(payload.token)}`,
+        data: {
+          full_name: payload.fullName.trim(),
+          requested_role: 'teacher',
+        },
+      },
+    });
+
+    if (error) {
+      return { error: mapFriendlyAuthError(error.message) };
+    }
+
+    if (data.user && data.session) {
+      const { error: rpcErr } = await supabase.rpc('accept_teacher_invitation', { p_token: payload.token });
+      if (rpcErr) return { error: rpcErr.message };
+      await loadUserContext(data.user);
+      return { error: null, requiresEmailVerification: false };
+    }
+
+    return { error: null, requiresEmailVerification: true };
+  };
+
   const signOut = async () => {
+    localStorage.setItem('attendify-manual-signout', '1');
     if (isSupabaseConfigured) {
       await supabase.auth.signOut();
     }
@@ -283,7 +311,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
       redirectTo: `${window.location.origin}/reset-password`,
     });
-    return { error: error ? error.message : null };
+    return { error: error ? mapFriendlyAuthError(error.message) : null };
   };
 
   const updatePassword = async (newPassword: string) => {
@@ -291,7 +319,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return { error: 'Supabase is not configured.' };
     }
     const { error } = await supabase.auth.updateUser({ password: newPassword });
-    return { error: error ? error.message : null };
+    return { error: error ? mapFriendlyAuthError(error.message) : null };
   };
 
   return (
@@ -304,13 +332,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         student,
         settings,
         loading,
+        sessionExpired,
         signIn,
-        signUpTeacher,
         signUpStudent,
+        acceptTeacherInvite,
         signOut,
         sendPasswordReset,
         updatePassword,
         refreshAuthData,
+        clearSessionExpired: () => setSessionExpired(false),
       }}
     >
       {children}

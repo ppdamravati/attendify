@@ -112,8 +112,8 @@ export function StudentRegisterPage() {
                     ? 'Check your institutional email to confirm your address. Your PRN and roll number will link to your verified enrollment record.'
                     : 'Your account is linked to your academic enrollment record. If verification is pending, your administrator will confirm it shortly.'}
                 </p>
-                <Link to="/login/student" className="btn-primary inline-flex">
-                  Go to Student Login
+                <Link to="/login" className="btn-primary inline-flex">
+                  Go to Sign In
                 </Link>
               </div>
             ) : (
@@ -330,14 +330,10 @@ export function StudentRegisterPage() {
                   </button>
                 </form>
 
-                <p className="mt-5 text-center text-xs text-[#64748B] dark:text-slate-400">
-                  Already registered?{' '}
-                  <Link to="/login/student" className="font-semibold text-[#4F46E5] hover:underline">
-                    Student Sign In
-                  </Link>{' '}
-                  &middot;{' '}
-                  <Link to="/register/teacher" className="font-semibold text-[#4F46E5] hover:underline">
-                    Teacher Signup
+                <p className="mt-5 text-center text-xs text-[#64748B] dark:text-[#A1A1AA]">
+                  Already have an account?{' '}
+                  <Link to="/login" className="font-semibold text-[#4F46E5] dark:text-[#818CF8] hover:underline">
+                    Sign In
                   </Link>
                 </p>
               </>

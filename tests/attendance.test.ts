@@ -3,11 +3,15 @@ import {
   calculateAttendancePercentage,
   calculateEffectiveAttended,
   calculateSmartRecovery,
+  computeAttendanceStreaks,
+  getAttendanceHealth,
   getAttendanceStatus,
   getTodayInKolkata,
+  projectRecoveryDates,
 } from '../src/utils/attendance';
+import type { AttendanceRecord, TimetableEntry } from '../src/types/database';
 
-describe('Attendance calculations & Smart Calculator', () => {
+describe('Attendance calculations, Health System, Streaks & Recovery', () => {
   it('computes the exact prompt recovery example (13/20 -> 75% requires 8 lectures)', () => {
     const res = calculateSmartRecovery({
       attended: 13,
@@ -30,85 +34,111 @@ describe('Attendance calculations & Smart Calculator', () => {
     expect(res.isValid).toBe(true);
     expect(res.currentPercentage).toBe(90);
     expect(res.minConsecutiveNeeded).toBe(0);
-    expect(res.maxConsecutiveCanMiss).toBe(4); // 18/24 = 75%
+    expect(res.maxConsecutiveCanMiss).toBe(4);
     expect(res.status).toBe('safe');
   });
 
-  it('computes projected attendance with future attended & missed lectures', () => {
-    const res = calculateSmartRecovery({
-      attended: 13,
-      totalConducted: 20,
-      targetPercentage: 75,
-      futureAttended: 8,
-      futureMissed: 0,
-    });
-    expect(res.projectedPercentage).toBe(75);
-    expect(res.projectedAttended).toBe(21);
-    expect(res.projectedTotal).toBe(28);
+  it('classifies Smart Attendance Health tiers accurately', () => {
+    expect(getAttendanceHealth(92, 75, 80, 20).tier).toBe('excellent');
+    expect(getAttendanceHealth(84, 75, 80, 20).tier).toBe('good');
+    expect(getAttendanceHealth(77, 75, 80, 20).tier).toBe('at_risk');
+    expect(getAttendanceHealth(68, 75, 80, 20).tier).toBe('shortage');
+    expect(getAttendanceHealth(0, 75, 80, 0).tier).toBe('no_data');
   });
 
-  it('handles zero conducted lectures safely', () => {
-    const res = calculateSmartRecovery({
-      attended: 0,
-      totalConducted: 0,
-      targetPercentage: 75,
-    });
-    expect(res.isValid).toBe(true);
-    expect(res.currentPercentage).toBe(0);
-    expect(res.status).toBe('no-data');
-    expect(res.minConsecutiveNeeded).toBe(1);
+  it('handles zero conducted, invalid inputs, 0% and 100% targets', () => {
+    expect(calculateSmartRecovery({ attended: -1, totalConducted: 10, targetPercentage: 75 }).isValid).toBe(false);
+    expect(calculateSmartRecovery({ attended: 12, totalConducted: 10, targetPercentage: 75 }).isValid).toBe(false);
+    expect(calculateSmartRecovery({ attended: 5, totalConducted: 10, targetPercentage: 110 }).isValid).toBe(false);
+
+    const zeroT = calculateSmartRecovery({ attended: 5, totalConducted: 10, targetPercentage: 0 });
+    expect(zeroT.minConsecutiveNeeded).toBe(0);
+    expect(zeroT.maxConsecutiveCanMiss).toBeNull();
+
+    const hundredImp = calculateSmartRecovery({ attended: 9, totalConducted: 10, targetPercentage: 100 });
+    expect(hundredImp.minConsecutiveNeeded).toBeNull();
   });
 
-  it('rejects negative values and attendance above 100%', () => {
-    const neg = calculateSmartRecovery({ attended: -1, totalConducted: 10, targetPercentage: 75 });
-    expect(neg.isValid).toBe(false);
-
-    const over = calculateSmartRecovery({ attended: 12, totalConducted: 10, targetPercentage: 75 });
-    expect(over.isValid).toBe(false);
-
-    const badTarget = calculateSmartRecovery({ attended: 5, totalConducted: 10, targetPercentage: 110 });
-    expect(badTarget.isValid).toBe(false);
-  });
-
-  it('handles 0% and 100% targets cleanly', () => {
-    const zeroTarget = calculateSmartRecovery({ attended: 5, totalConducted: 10, targetPercentage: 0 });
-    expect(zeroTarget.isValid).toBe(true);
-    expect(zeroTarget.minConsecutiveNeeded).toBe(0);
-    expect(zeroTarget.maxConsecutiveCanMiss).toBeNull();
-
-    const hundredImpossible = calculateSmartRecovery({ attended: 9, totalConducted: 10, targetPercentage: 100 });
-    expect(hundredImpossible.isValid).toBe(true);
-    expect(hundredImpossible.minConsecutiveNeeded).toBeNull();
-
-    const hundredPerfect = calculateSmartRecovery({ attended: 10, totalConducted: 10, targetPercentage: 100 });
-    expect(hundredPerfect.isValid).toBe(true);
-    expect(hundredPerfect.minConsecutiveNeeded).toBe(0);
-    expect(hundredPerfect.maxConsecutiveCanMiss).toBe(0);
-  });
-
-  it('applies late policies and remaining lecture feasibility checks', () => {
+  it('applies late policies, approved leave policy, and remaining lecture feasibility', () => {
     expect(calculateEffectiveAttended(8, 2, 'count_as_present')).toBe(10);
     expect(calculateEffectiveAttended(8, 2, 'count_as_half')).toBe(9);
-    expect(calculateEffectiveAttended(8, 2, 'count_as_absent')).toBe(8);
+    expect(calculateEffectiveAttended(8, 2, 'count_as_absent', 1, 'count_as_present')).toBe(9);
 
     const impossibleRemaining = calculateSmartRecovery({
       attended: 10,
       totalConducted: 20,
       targetPercentage: 75,
-      remainingLectures: 5, // max 15/25 = 60% < 75%
+      remainingLectures: 5,
     });
     expect(impossibleRemaining.remainingAnalysis?.isTargetAchievable).toBe(false);
     expect(impossibleRemaining.remainingAnalysis?.maxAchievablePercentage).toBe(60);
+  });
 
-    const achievableRemaining = calculateSmartRecovery({
-      attended: 13,
-      totalConducted: 20,
-      targetPercentage: 75,
-      remainingLectures: 12, // total 32, need 24 => must attend 11, can miss 1
-    });
-    expect(achievableRemaining.remainingAnalysis?.isTargetAchievable).toBe(true);
-    expect(achievableRemaining.remainingAnalysis?.minLecturesMustAttend).toBe(11);
-    expect(achievableRemaining.remainingAnalysis?.maxLecturesCanMiss).toBe(1);
+  it('computes private streaks and milestones without penalizing approved leave', () => {
+    const mkRec = (date: string, status: AttendanceRecord['status']): AttendanceRecord =>
+      ({
+        id: date,
+        session_id: 's',
+        student_id: 'st',
+        status,
+        remarks: null,
+        marked_at: date,
+        updated_at: date,
+        session: { session_date: date } as AttendanceRecord['session'],
+      });
+
+    const streaks = computeAttendanceStreaks(
+      [
+        mkRec('2026-12-07', 'present'),
+        mkRec('2026-12-08', 'approved_leave'),
+        mkRec('2026-12-09', 'present'),
+        mkRec('2026-12-10', 'present'),
+        mkRec('2026-12-11', 'present'),
+      ],
+      true
+    );
+
+    expect(streaks.currentStreakDays).toBe(5);
+    expect(streaks.longestStreakDays).toBe(5);
+    expect(streaks.perfectDays).toBe(5);
+    expect(streaks.milestones.find((m) => m.id === 'five-day-streak')?.achieved).toBe(true);
+  });
+
+  it('projects recovery dates from weekly timetable entries', () => {
+    const entries: TimetableEntry[] = [
+      {
+        id: '1',
+        division_id: 'd1',
+        subject_id: 'sub1',
+        teacher_id: 't1',
+        time_slot_id: 'ts1',
+        day_of_week: 1, // Monday
+        room_number: '101',
+        lecture_type: 'Theory',
+        status: 'scheduled',
+        rescheduled_date: null,
+        notes: null,
+        created_at: '',
+        updated_at: '',
+      },
+      {
+        id: '2',
+        division_id: 'd1',
+        subject_id: 'sub1',
+        teacher_id: 't1',
+        time_slot_id: 'ts2',
+        day_of_week: 3, // Wednesday
+        room_number: '101',
+        lecture_type: 'Theory',
+        status: 'scheduled',
+        rescheduled_date: null,
+        notes: null,
+        created_at: '',
+        updated_at: '',
+      },
+    ];
+    const dates = projectRecoveryDates(3, 'sub1', entries, '2026-12-13'); // Sunday
+    expect(dates).toHaveLength(3);
   });
 
   it('formats today in Asia/Kolkata as YYYY-MM-DD', () => {

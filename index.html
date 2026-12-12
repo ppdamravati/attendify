@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#4F46E5" />
     <meta
       name="description"
-      content="Attendify — Smarter Attendance. Better Academic Success. Centralized online attendance management for institutions, teachers, and students."
+      content="Attendify — Your classroom. Connected. Attendance made smarter and education made simpler through one intelligent platform."
     />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
@@ -16,12 +16,23 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
       rel="stylesheet"
     />
-    <title>Attendify — Smarter Attendance Management</title>
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem('attendify-theme') || 'system';
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var isDark = mode === 'dark' || (mode === 'system' && prefersDark);
+          if (isDark) document.documentElement.classList.add('dark');
+          else document.documentElement.classList.remove('dark');
+        } catch (e) {}
+      })();
+    </script>
+    <title>Attendify — Your Classroom. Connected.</title>
   </head>
-  <body class="bg-surface-bg text-ink antialiased dark:bg-slate-950 dark:text-slate-100">
+  <body class="bg-[#F8FAFC] text-[#0F172A] antialiased dark:bg-[#09090B] dark:text-[#FAFAFA]">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
