@@ -36,7 +36,8 @@ Run the SQL migrations in **Supabase Dashboard → SQL Editor** in numerical ord
 1. [`supabase/migrations/001_initial_schema.sql`](supabase/migrations/001_initial_schema.sql) — 20 normalized core tables, unique constraints, and indexes.
 2. [`supabase/migrations/002_rls_and_functions.sql`](supabase/migrations/002_rls_and_functions.sql) — Row Level Security policies, auth triggers, atomic attendance RPCs, and Realtime publications.
 3. [`supabase/migrations/003_attendify_2_0_upgrades.sql`](supabase/migrations/003_attendify_2_0_upgrades.sql) — Non-destructive Attendify 2.0 upgrade adding `attendance_drafts`, `teacher_invitations`, `profile_change_requests`, `approved_leave` support, `under_review` correction workflow, and institutional customization columns.
-4. *(Development / Testing only)* [`supabase/seed.sql`](supabase/seed.sql) — Sample institutional catalog and fictional `@example.edu` records.
+4. [`supabase/migrations/004_fix_rls_cycles_and_defaults.sql`](supabase/migrations/004_fix_rls_cycles_and_defaults.sql) — Security-definer RLS cycle fixes (`42P17`) and default `institution_settings` row.
+5. *(Development / Testing only)* [`supabase/seed.sql`](supabase/seed.sql) — Sample institutional catalog and fictional `@example.edu` records.
 
 ---
 

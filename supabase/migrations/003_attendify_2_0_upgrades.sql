@@ -69,6 +69,7 @@ create trigger trg_attendance_drafts_updated_at
 
 alter table public.attendance_drafts enable row level security;
 
+drop policy if exists "Teacher manage own drafts" on public.attendance_drafts;
 create policy "Teacher manage own drafts" on public.attendance_drafts
   for all using (
     public.is_admin()
@@ -97,6 +98,7 @@ create table if not exists public.teacher_invitations (
 
 alter table public.teacher_invitations enable row level security;
 
+drop policy if exists "Admin manage teacher invitations" on public.teacher_invitations;
 create policy "Admin manage teacher invitations" on public.teacher_invitations
   for all using (public.is_admin()) with check (public.is_admin());
 
@@ -207,10 +209,13 @@ create table if not exists public.profile_change_requests (
 
 alter table public.profile_change_requests enable row level security;
 
+drop policy if exists "Read own or admin profile change requests" on public.profile_change_requests;
 create policy "Read own or admin profile change requests" on public.profile_change_requests
   for select using (user_id = auth.uid() or public.is_admin());
+drop policy if exists "Create own profile change request" on public.profile_change_requests;
 create policy "Create own profile change request" on public.profile_change_requests
   for insert with check (user_id = auth.uid());
+drop policy if exists "Admin update profile change requests" on public.profile_change_requests;
 create policy "Admin update profile change requests" on public.profile_change_requests
   for update using (public.is_admin()) with check (public.is_admin());
 
@@ -405,6 +410,7 @@ end;
 $$;
 
 -- 10. Update get_student_subject_stats to handle approved_leave_policy & late_policy accurately
+drop function if exists public.get_student_subject_stats(uuid);
 create or replace function public.get_student_subject_stats(p_student_id uuid)
 returns table (
   subject_id uuid,
@@ -507,3 +513,21 @@ begin
   order by sub.code;
 end;
 $$;
+
+-- 11. Explicit schema, table, and function grants for PostgREST roles (protected by RLS)
+grant usage on schema public to anon, authenticated;
+
+grant select on
+  public.departments,
+  public.courses,
+  public.academic_years,
+  public.semesters,
+  public.divisions,
+  public.institution_settings
+to anon, authenticated;
+
+grant select, insert, update, delete on all tables in schema public to authenticated;
+grant usage, select on all sequences in schema public to authenticated;
+grant execute on all functions in schema public to authenticated;
+grant execute on function public.lookup_teacher_invitation(text) to anon, authenticated;
+
