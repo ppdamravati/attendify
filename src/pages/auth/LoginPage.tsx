@@ -18,6 +18,19 @@ export function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const searchParams = new URLSearchParams(window.location.search);
+    const errDesc = hashParams.get('error_description') || searchParams.get('error_description');
+    const authType = hashParams.get('type') || searchParams.get('type');
+    if (errDesc) {
+      setErrorMsg(decodeURIComponent(errDesc.replace(/\+/g, ' ')));
+    } else if (authType === 'signup' || authType === 'email') {
+      setInfoMsg('Your email address is verified. Sign in below to access your account.');
+    }
+  }, []);
 
   useEffect(() => {
     if (user && profile) {
@@ -147,6 +160,15 @@ export function LoginPage() {
                   className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-[#D97706] dark:text-amber-300"
                 >
                   Your previous session expired. Please sign in again to continue.
+                </div>
+              )}
+
+              {infoMsg && (
+                <div
+                  role="status"
+                  className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs text-[#059669] dark:text-emerald-300"
+                >
+                  {infoMsg}
                 </div>
               )}
 

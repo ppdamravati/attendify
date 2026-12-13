@@ -1,6 +1,6 @@
 import React from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
-import { ShieldAlert, Clock, RefreshCw, LogOut } from 'lucide-react';
+import { ShieldAlert, Clock, RefreshCw, LogOut, CheckCircle2 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import type { UserRole } from '../../types/database';
 import { BrandedLoader } from '../ui/BrandLogo';
@@ -103,10 +103,16 @@ export function ProtectedRoute({ allowedRoles, children }: ProtectedRouteProps) 
           <h1 className="text-xl font-bold">
             {isRejected ? 'Enrollment Verification Declined' : 'Enrollment Verification Pending'}
           </h1>
+          {!isRejected && user.email_confirmed_at && (
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs font-semibold text-[#059669] dark:text-emerald-300">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              Email Address Verified
+            </div>
+          )}
           <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">
             {isRejected
               ? 'Your student registration could not be verified against institutional enrollment records.'
-              : 'Your student account is awaiting enrollment verification from your institution administrator.'}
+              : 'Your email is confirmed. An institution administrator must now verify your Roll Number & PRN in Manage Students before your dashboard unlocks.'}
           </p>
           <div className="flex items-center justify-center gap-3 pt-2">
             <button type="button" onClick={() => void refreshAuthData()} className="btn-secondary">
