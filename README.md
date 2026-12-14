@@ -10,6 +10,7 @@ Developed & engineered by **Parth Deshmukh**.
 
 ## Enterprise Capabilities & Portals
 
+Attendify implements unified authentication (`/login`) with automatic server-controlled routing across **5 institutional roles**:
 
 1. **Student Portal (`/student/dashboard`)**
    - Real-time overall attendance %, separate **Theory** and **Practical** attendance percentages, conducted/attended/missed/remaining lecture counts, and last-updated timestamp.
