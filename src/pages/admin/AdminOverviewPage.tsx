@@ -5,17 +5,26 @@ import {
   AlertTriangle,
   ArrowRight,
   BookOpen,
+  Building2,
+  CalendarClock,
   ClipboardCheck,
+  FileCheck2,
   GitPullRequest,
   GraduationCap,
+  IndianRupee,
   Layers,
   Settings,
   UserCheck,
 } from 'lucide-react';
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { supabase } from '../../lib/supabase';
 import { CardSkeleton, TableSkeleton } from '../../components/ui/Skeleton';
 import { StatusBadge } from '../../components/ui/StatusBadge';
-import { calculateAttendancePercentage, getTodayInKolkata } from '../../utils/attendance';
+import {
+  calculateAttendancePercentage,
+  getCurrentDayOfWeekInKolkata,
+  getTodayInKolkata,
+} from '../../utils/attendance';
 import type { ActivityLog } from '../../types/database';
 
 interface AdminStats {
@@ -23,15 +32,21 @@ interface AdminStats {
   pendingStudents: number;
   totalTeachers: number;
   pendingTeachersAndInvites: number;
+  activeDepartments: number;
   activeCourses: number;
+  activeClasses: number;
   totalSubjects: number;
   todaySessions: number;
+  pendingTodaySubmissions: number;
   todayAttendancePct: number;
   pendingCorrections: number;
+  pendingLeaves: number;
+  totalAssessedFines: number;
 }
 
 export function AdminOverviewPage() {
   const [stats, setStats] = useState<AdminStats | null>(null);
+  const [trendData, setTrendData] = useState<Array<{ day: string; rate: number }>>([]);
   const [logs, setLogs] = useState<ActivityLog[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -39,17 +54,24 @@ export function AdminOverviewPage() {
     const load = async () => {
       setLoading(true);
       const today = getTodayInKolkata();
+      const dow = getCurrentDayOfWeekInKolkata();
       const [
         stAll,
         stPend,
         tAll,
         tPend,
         invPend,
+        deptRes,
         coursesRes,
+        divRes,
         subRes,
+        ttTodayRes,
         sessRes,
         todayRecRes,
         corrRes,
+        leavesRes,
+        finesRes,
+        recentRecRes,
         logsRes,
       ] = await Promise.all([
         supabase.from('students').select('id', { count: 'exact', head: true }),
@@ -57,8 +79,11 @@ export function AdminOverviewPage() {
         supabase.from('teachers').select('id', { count: 'exact', head: true }),
         supabase.from('teachers').select('id', { count: 'exact', head: true }).eq('approval_status', 'pending'),
         supabase.from('teacher_invitations').select('id', { count: 'exact', head: true }).eq('status', 'pending'),
+        supabase.from('departments').select('id', { count: 'exact', head: true }),
         supabase.from('courses').select('id', { count: 'exact', head: true }),
+        supabase.from('divisions').select('id', { count: 'exact', head: true }),
         supabase.from('subjects').select('id', { count: 'exact', head: true }),
+        supabase.from('timetable_entries').select('id', { count: 'exact', head: true }).eq('day_of_week', dow).neq('status', 'cancelled'),
         supabase.from('attendance_sessions').select('id').eq('session_date', today),
         supabase
           .from('attendance_records')
@@ -69,6 +94,16 @@ export function AdminOverviewPage() {
           .select('id', { count: 'exact', head: true })
           .in('approval_status', ['pending', 'under_review']),
         supabase
+          .from('leave_applications')
+          .select('id', { count: 'exact', head: true })
+          .in('status', ['pending', 'under_review']),
+        supabase.from('fine_assessments').select('assessed_amount, waived_amount, status'),
+        supabase
+          .from('attendance_records')
+          .select('status, session:attendance_sessions!inner(session_date)')
+          .order('marked_at', { ascending: false })
+          .limit(300),
+        supabase
           .from('activity_logs')
           .select('*, actor:profiles(full_name, email)')
           .order('created_at', { ascending: false })
@@ -77,17 +112,46 @@ export function AdminOverviewPage() {
 
       const todayMarks = (todayRecRes.data as Array<{ status: string }> | null) ?? [];
       const attendedToday = todayMarks.filter((r) => r.status === 'present' || r.status === 'late' || r.status === 'approved_leave').length;
+      const conductedToday = (sessRes.data ?? []).length;
+      const scheduledToday = ttTodayRes.count ?? 0;
+
+      const fineRows = (finesRes.data as Array<{ assessed_amount: number; waived_amount: number; status: string }> | null) ?? [];
+      const totalAssessedFines = fineRows
+        .filter((f) => f.status !== 'disputed' && f.status !== 'estimated' && f.status !== 'rejected')
+        .reduce((sum, f) => sum + Math.max(0, Number(f.assessed_amount) - Number(f.waived_amount)), 0);
+
+      // Compute recent 10-day institutional trend
+      const byDay = new Map<string, { attended: number; total: number }>();
+      ((recentRecRes.data as Array<{ status: string; session: { session_date: string } | null }> | null) ?? []).forEach((r) => {
+        const dt = r.session?.session_date;
+        if (!dt) return;
+        const cur = byDay.get(dt) ?? { attended: 0, total: 0 };
+        cur.total += 1;
+        if (r.status === 'present' || r.status === 'late' || r.status === 'approved_leave') cur.attended += 1;
+        byDay.set(dt, cur);
+      });
+      setTrendData(
+        [...byDay.entries()]
+          .sort((a, b) => a[0].localeCompare(b[0]))
+          .slice(-10)
+          .map(([dt, v]) => ({ day: dt.slice(5), rate: calculateAttendancePercentage(v.attended, v.total) }))
+      );
 
       setStats({
         totalStudents: stAll.count ?? 0,
         pendingStudents: stPend.count ?? 0,
         totalTeachers: tAll.count ?? 0,
         pendingTeachersAndInvites: (tPend.count ?? 0) + (invPend.count ?? 0),
+        activeDepartments: deptRes.count ?? 0,
         activeCourses: coursesRes.count ?? 0,
+        activeClasses: divRes.count ?? 0,
         totalSubjects: subRes.count ?? 0,
-        todaySessions: (sessRes.data ?? []).length,
+        todaySessions: conductedToday,
+        pendingTodaySubmissions: Math.max(0, scheduledToday - conductedToday),
         todayAttendancePct: calculateAttendancePercentage(attendedToday, todayMarks.length),
         pendingCorrections: corrRes.count ?? 0,
+        pendingLeaves: leavesRes.count ?? 0,
+        totalAssessedFines,
       });
 
       if (logsRes.data) setLogs(logsRes.data as ActivityLog[]);
@@ -232,7 +296,64 @@ export function AdminOverviewPage() {
           </div>
           <p className="mt-2 text-2xl font-bold text-[#DC2626]">{stats.pendingCorrections}</p>
         </div>
+
+        <div className="card-surface p-5">
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
+            <span>Active Departments</span>
+            <Building2 className="w-4 h-4 text-[#4F46E5]" />
+          </div>
+          <p className="mt-2 text-2xl font-bold">{stats.activeDepartments}</p>
+        </div>
+
+        <div className="card-surface p-5">
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
+            <span>Active Classes</span>
+            <Layers className="w-4 h-4 text-[#4F46E5]" />
+          </div>
+          <p className="mt-2 text-2xl font-bold">{stats.activeClasses}</p>
+        </div>
+
+        <div className="card-surface p-5">
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
+            <span>Pending Submissions</span>
+            <CalendarClock className="w-4 h-4 text-[#D97706]" />
+          </div>
+          <p className="mt-2 text-2xl font-bold text-[#D97706]">{stats.pendingTodaySubmissions}</p>
+        </div>
+
+        <Link to="/admin/leaves" className="card-surface p-5 hover:border-[#4F46E5] transition-colors">
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
+            <span>Pending Leaves</span>
+            <FileCheck2 className="w-4 h-4 text-[#D97706]" />
+          </div>
+          <p className="mt-2 text-2xl font-bold text-[#D97706]">{stats.pendingLeaves}</p>
+        </Link>
+
+        <Link to="/admin/fines" className="card-surface p-5 hover:border-[#4F46E5] transition-colors sm:col-span-2 lg:col-span-4">
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
+            <span>Officially Assessed Net Fines</span>
+            <IndianRupee className="w-4 h-4 text-[#059669]" />
+          </div>
+          <p className="mt-1 text-2xl font-bold">&#8377;{stats.totalAssessedFines.toFixed(0)}</p>
+        </Link>
       </div>
+
+      {trendData.length > 0 && (
+        <div className="card-surface p-5">
+          <h2 className="font-semibold text-sm mb-3">Institutional Attendance Performance Trend (%)</h2>
+          <div className="h-56">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={trendData}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
+                <XAxis dataKey="day" tick={{ fontSize: 12 }} />
+                <YAxis domain={[0, 100]} tick={{ fontSize: 12 }} />
+                <Tooltip />
+                <Bar dataKey="rate" fill="#4F46E5" radius={[6, 6, 0, 0]} name="Daily Rate %" />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+      )}
 
       {/* Recent Activity */}
       <div className="card-surface overflow-hidden">

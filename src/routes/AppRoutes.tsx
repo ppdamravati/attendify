@@ -23,6 +23,9 @@ const TeacherSubjectsPage = lazy(() => import('../pages/teacher/TeacherModulesPa
 const TeacherClassesPage = lazy(() => import('../pages/teacher/TeacherModulesPage').then((m) => ({ default: m.TeacherClassesPage })));
 const TeacherHistoryPage = lazy(() => import('../pages/teacher/TeacherModulesPage').then((m) => ({ default: m.TeacherHistoryPage })));
 const TeacherCorrectionsPage = lazy(() => import('../pages/teacher/TeacherModulesPage').then((m) => ({ default: m.TeacherCorrectionsPage })));
+const TeacherAnalyticsPage = lazy(() => import('../pages/teacher/TeacherEnterprisePages').then((m) => ({ default: m.TeacherAnalyticsPage })));
+const TeacherLeavesPage = lazy(() => import('../pages/teacher/TeacherEnterprisePages').then((m) => ({ default: m.TeacherLeavesPage })));
+const TeacherQrAttendancePage = lazy(() => import('../pages/teacher/TeacherEnterprisePages').then((m) => ({ default: m.TeacherQrAttendancePage })));
 
 const StudentOverviewPage = lazy(() => import('../pages/student/StudentOverviewPage').then((m) => ({ default: m.StudentOverviewPage })));
 const StudentSubjectsPage = lazy(() => import('../pages/student/StudentSubjectsPage').then((m) => ({ default: m.StudentSubjectsPage })));
@@ -31,6 +34,10 @@ const StudentHistoryPage = lazy(() => import('../pages/student/StudentHistoryPag
 const StudentCorrectionsPage = lazy(() => import('../pages/student/StudentHistoryPage').then((m) => ({ default: m.StudentCorrectionsPage })));
 const StudentCalculatorPage = lazy(() => import('../pages/student/StudentCalculatorPage').then((m) => ({ default: m.StudentCalculatorPage })));
 const StudentRecoveryPlannerPage = lazy(() => import('../pages/student/StudentRecoveryPlannerPage').then((m) => ({ default: m.StudentRecoveryPlannerPage })));
+const StudentFinesPage = lazy(() => import('../pages/student/StudentFinesPage').then((m) => ({ default: m.StudentFinesPage })));
+const StudentLeavesPage = lazy(() => import('../pages/student/StudentLeavesPage').then((m) => ({ default: m.StudentLeavesPage })));
+const StudentEligibilityPage = lazy(() => import('../pages/student/StudentEligibilityAndQrPage').then((m) => ({ default: m.StudentEligibilityPage })));
+const StudentQrCheckinPage = lazy(() => import('../pages/student/StudentEligibilityAndQrPage').then((m) => ({ default: m.StudentQrCheckinPage })));
 
 const AdminOverviewPage = lazy(() => import('../pages/admin/AdminOverviewPage').then((m) => ({ default: m.AdminOverviewPage })));
 const AdminStudentsPage = lazy(() => import('../pages/admin/AdminStudentsPage').then((m) => ({ default: m.AdminStudentsPage })));
@@ -47,6 +54,18 @@ const AdminCalendarPage = lazy(() => import('../pages/admin/AdminCalendarPage').
 const AdminCorrectionsPage = lazy(() => import('../pages/admin/AdminSettingsAndLogsPage').then((m) => ({ default: m.AdminCorrectionsPage })));
 const AdminLogsPage = lazy(() => import('../pages/admin/AdminSettingsAndLogsPage').then((m) => ({ default: m.AdminLogsPage })));
 const AdminSettingsPage = lazy(() => import('../pages/admin/AdminSettingsAndLogsPage').then((m) => ({ default: m.AdminSettingsPage })));
+const AdminFinesPage = lazy(() => import('../pages/admin/AdminEnterprisePages').then((m) => ({ default: m.AdminFinesPage })));
+const AdminAnnouncementsPage = lazy(() => import('../pages/admin/AdminEnterprisePages').then((m) => ({ default: m.AdminAnnouncementsPage })));
+const AdminBackupsPage = lazy(() => import('../pages/admin/AdminEnterprisePages').then((m) => ({ default: m.AdminBackupsPage })));
+const AdminLeavesPage = lazy(() => import('../pages/admin/AdminEnterprisePages').then((m) => ({ default: m.AdminLeavesPage })));
+const AdminPortalsPage = lazy(() => import('../pages/admin/AdminEnterprisePages').then((m) => ({ default: m.AdminPortalsPage })));
+
+const HodDashboardPage = lazy(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.HodDashboardPage })));
+const HodReviewsPage = lazy(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.HodReviewsPage })));
+const HodReportsPage = lazy(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.HodReportsPage })));
+const HodAnnouncementsPage = lazy(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.HodAnnouncementsPage })));
+const ParentDashboardPage = lazy(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.ParentDashboardPage })));
+const ParentFinesLeavesPage = lazy(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.ParentFinesLeavesPage })));
 
 const TimetableView = lazy(() => import('../components/shared/TimetableView').then((m) => ({ default: m.TimetableView })));
 const NotificationsView = lazy(() => import('../components/shared/NotificationsView').then((m) => ({ default: m.NotificationsView })));
@@ -84,10 +103,13 @@ export function AppRoutes() {
         <Route path="/teacher" element={<Navigate to="/teacher/dashboard" replace />} />
         <Route path="/teacher/dashboard" element={<ProtectedRoute allowedRoles={['teacher']}><TeacherOverviewPage /></ProtectedRoute>} />
         <Route path="/teacher/take-attendance" element={<ProtectedRoute allowedRoles={['teacher']}><TakeAttendancePage /></ProtectedRoute>} />
+        <Route path="/teacher/qr-attendance" element={<ProtectedRoute allowedRoles={['teacher']}><TeacherQrAttendancePage /></ProtectedRoute>} />
+        <Route path="/teacher/analytics" element={<ProtectedRoute allowedRoles={['teacher']}><TeacherAnalyticsPage /></ProtectedRoute>} />
         <Route path="/teacher/subjects" element={<ProtectedRoute allowedRoles={['teacher']}><TeacherSubjectsPage /></ProtectedRoute>} />
         <Route path="/teacher/classes" element={<ProtectedRoute allowedRoles={['teacher']}><TeacherClassesPage /></ProtectedRoute>} />
         <Route path="/teacher/timetable" element={<ProtectedRoute allowedRoles={['teacher']}><TimetableView role="teacher" /></ProtectedRoute>} />
         <Route path="/teacher/history" element={<ProtectedRoute allowedRoles={['teacher']}><TeacherHistoryPage /></ProtectedRoute>} />
+        <Route path="/teacher/leaves" element={<ProtectedRoute allowedRoles={['teacher']}><TeacherLeavesPage /></ProtectedRoute>} />
         <Route path="/teacher/reports" element={<ProtectedRoute allowedRoles={['teacher']}><ReportsView role="teacher" /></ProtectedRoute>} />
         <Route path="/teacher/corrections" element={<ProtectedRoute allowedRoles={['teacher']}><TeacherCorrectionsPage /></ProtectedRoute>} />
         <Route path="/teacher/notifications" element={<ProtectedRoute allowedRoles={['teacher']}><NotificationsView /></ProtectedRoute>} />
@@ -104,6 +126,10 @@ export function AppRoutes() {
         <Route path="/student/timetable" element={<ProtectedRoute allowedRoles={['student']}><TimetableView role="student" /></ProtectedRoute>} />
         <Route path="/student/calculator" element={<ProtectedRoute allowedRoles={['student']}><StudentCalculatorPage /></ProtectedRoute>} />
         <Route path="/student/recovery" element={<ProtectedRoute allowedRoles={['student']}><StudentRecoveryPlannerPage /></ProtectedRoute>} />
+        <Route path="/student/eligibility" element={<ProtectedRoute allowedRoles={['student']}><StudentEligibilityPage /></ProtectedRoute>} />
+        <Route path="/student/fines" element={<ProtectedRoute allowedRoles={['student']}><StudentFinesPage /></ProtectedRoute>} />
+        <Route path="/student/leaves" element={<ProtectedRoute allowedRoles={['student']}><StudentLeavesPage /></ProtectedRoute>} />
+        <Route path="/student/qr-checkin" element={<ProtectedRoute allowedRoles={['student']}><StudentQrCheckinPage /></ProtectedRoute>} />
         <Route path="/student/corrections" element={<ProtectedRoute allowedRoles={['student']}><StudentCorrectionsPage /></ProtectedRoute>} />
         <Route path="/student/notifications" element={<ProtectedRoute allowedRoles={['student']}><NotificationsView /></ProtectedRoute>} />
         <Route path="/student/profile" element={<ProtectedRoute allowedRoles={['student']}><ProfileView /></ProtectedRoute>} />
@@ -124,10 +150,33 @@ export function AppRoutes() {
         <Route path="/admin/time-slots" element={<ProtectedRoute allowedRoles={['admin']}><AdminTimeSlotsPage /></ProtectedRoute>} />
         <Route path="/admin/timetable" element={<ProtectedRoute allowedRoles={['admin']}><TimetableView role="admin" /></ProtectedRoute>} />
         <Route path="/admin/calendar" element={<ProtectedRoute allowedRoles={['admin']}><AdminCalendarPage /></ProtectedRoute>} />
+        <Route path="/admin/fines" element={<ProtectedRoute allowedRoles={['admin']}><AdminFinesPage /></ProtectedRoute>} />
+        <Route path="/admin/leaves" element={<ProtectedRoute allowedRoles={['admin']}><AdminLeavesPage /></ProtectedRoute>} />
+        <Route path="/admin/announcements" element={<ProtectedRoute allowedRoles={['admin']}><AdminAnnouncementsPage /></ProtectedRoute>} />
+        <Route path="/admin/portals" element={<ProtectedRoute allowedRoles={['admin']}><AdminPortalsPage /></ProtectedRoute>} />
+        <Route path="/admin/backups" element={<ProtectedRoute allowedRoles={['admin']}><AdminBackupsPage /></ProtectedRoute>} />
         <Route path="/admin/reports" element={<ProtectedRoute allowedRoles={['admin']}><ReportsView role="admin" /></ProtectedRoute>} />
         <Route path="/admin/corrections" element={<ProtectedRoute allowedRoles={['admin']}><AdminCorrectionsPage /></ProtectedRoute>} />
         <Route path="/admin/logs" element={<ProtectedRoute allowedRoles={['admin']}><AdminLogsPage /></ProtectedRoute>} />
         <Route path="/admin/settings" element={<ProtectedRoute allowedRoles={['admin']}><AdminSettingsPage /></ProtectedRoute>} />
+
+        {/* HOD & Department Coordinator Routes */}
+        <Route path="/hod" element={<Navigate to="/hod/dashboard" replace />} />
+        <Route path="/hod/dashboard" element={<ProtectedRoute allowedRoles={['hod']}><HodDashboardPage /></ProtectedRoute>} />
+        <Route path="/hod/reviews" element={<ProtectedRoute allowedRoles={['hod']}><HodReviewsPage /></ProtectedRoute>} />
+        <Route path="/hod/reports" element={<ProtectedRoute allowedRoles={['hod']}><HodReportsPage /></ProtectedRoute>} />
+        <Route path="/hod/announcements" element={<ProtectedRoute allowedRoles={['hod']}><HodAnnouncementsPage /></ProtectedRoute>} />
+        <Route path="/hod/notifications" element={<ProtectedRoute allowedRoles={['hod']}><NotificationsView /></ProtectedRoute>} />
+        <Route path="/hod/profile" element={<ProtectedRoute allowedRoles={['hod']}><ProfileView /></ProtectedRoute>} />
+        <Route path="/hod/settings" element={<ProtectedRoute allowedRoles={['hod']}><AccountSettingsView /></ProtectedRoute>} />
+
+        {/* Parent / Guardian Routes */}
+        <Route path="/parent" element={<Navigate to="/parent/dashboard" replace />} />
+        <Route path="/parent/dashboard" element={<ProtectedRoute allowedRoles={['parent']}><ParentDashboardPage /></ProtectedRoute>} />
+        <Route path="/parent/fines-leaves" element={<ProtectedRoute allowedRoles={['parent']}><ParentFinesLeavesPage /></ProtectedRoute>} />
+        <Route path="/parent/notifications" element={<ProtectedRoute allowedRoles={['parent']}><NotificationsView /></ProtectedRoute>} />
+        <Route path="/parent/profile" element={<ProtectedRoute allowedRoles={['parent']}><ProfileView /></ProtectedRoute>} />
+        <Route path="/parent/settings" element={<ProtectedRoute allowedRoles={['parent']}><AccountSettingsView /></ProtectedRoute>} />
 
         <Route path="*" element={<NotFoundPage />} />
       </Routes>

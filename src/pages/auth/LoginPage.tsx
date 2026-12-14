@@ -8,12 +8,13 @@ import { ConnectivityBanner } from '../../components/ui/ConnectivityBanner';
 import { getDashboardPathForRole } from '../../components/routes/ProtectedRoute';
 
 export function LoginPage() {
-  const { signIn, user, profile, sessionExpired, clearSessionExpired } = useAuth();
+  const { signIn, verifyMfaLogin, mfaFactorIdRequired, user, profile, sessionExpired, clearSessionExpired } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [mfaCode, setMfaCode] = useState('');
   const [rememberMe, setRememberMe] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -49,7 +50,7 @@ export function LoginPage() {
     }
 
     setSubmitting(true);
-    const { error, role } = await signIn(email, password, rememberMe);
+    const { error, role, mfaRequired } = await signIn(email, password, rememberMe);
     setSubmitting(false);
 
     if (error) {
@@ -57,7 +58,26 @@ export function LoginPage() {
       return;
     }
 
+    if (mfaRequired) {
+      setInfoMsg('Two-factor authentication is enabled. Enter the 6-digit code from your authenticator app.');
+      return;
+    }
+
     showToast('Welcome back', { variant: 'success' });
+    navigate(getDashboardPathForRole(role), { replace: true });
+  };
+
+  const handleMfaSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setSubmitting(true);
+    const { error, role } = await verifyMfaLogin(mfaCode);
+    setSubmitting(false);
+    if (error) {
+      setErrorMsg(error);
+      return;
+    }
+    showToast('Two-factor verification passed', { variant: 'success' });
     navigate(getDashboardPathForRole(role), { replace: true });
   };
 
@@ -181,7 +201,30 @@ export function LoginPage() {
                 </div>
               )}
 
-              <form onSubmit={handleSubmit} className="space-y-4">
+              {mfaFactorIdRequired ? (
+                <form onSubmit={handleMfaSubmit} className="space-y-4">
+                  <div>
+                    <label htmlFor="mfa-code" className="block text-xs font-semibold mb-1.5">
+                      6-Digit Authenticator Code
+                    </label>
+                    <input
+                      id="mfa-code"
+                      type="text"
+                      inputMode="numeric"
+                      required
+                      maxLength={6}
+                      value={mfaCode}
+                      onChange={(e) => setMfaCode(e.target.value)}
+                      placeholder="123456"
+                      className="input-field font-mono text-center text-lg tracking-widest"
+                    />
+                  </div>
+                  <button type="submit" disabled={submitting} className="btn-primary w-full">
+                    {submitting ? 'Verifying...' : 'Verify & Sign In'}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleSubmit} className="space-y-4">
                 <div>
                   <label htmlFor="login-email" className="block text-xs font-semibold mb-1.5">
                     Email Address
@@ -247,10 +290,11 @@ export function LoginPage() {
                   <span>Remember me on this device</span>
                 </label>
 
-                <button type="submit" disabled={submitting} className="btn-primary w-full">
-                  {submitting ? 'Signing in...' : 'Sign In'}
-                </button>
-              </form>
+                  <button type="submit" disabled={submitting} className="btn-primary w-full">
+                    {submitting ? 'Signing in...' : 'Sign In'}
+                  </button>
+                </form>
+              )}
 
               <div className="pt-4 border-t border-[#E2E8F0] dark:border-[#3F3F46] space-y-3 text-center">
                 <p className="text-xs text-[#64748B] dark:text-[#A1A1AA]">

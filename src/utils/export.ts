@@ -26,6 +26,50 @@ export function exportToCsv(filename: string, headers: string[], rows: Array<Arr
   URL.revokeObjectURL(url);
 }
 
+export function exportToExcel(
+  sheetName: string,
+  filename: string,
+  headers: string[],
+  rows: Array<Array<string | number | null | undefined>>
+): void {
+  const esc = (v: string | number | null | undefined) =>
+    String(v ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+
+  const headerXml = `<Row>${headers.map((h) => `<Cell><Data ss:Type="String">${esc(h)}</Data></Cell>`).join('')}</Row>`;
+  const rowsXml = rows
+    .map(
+      (r) =>
+        `<Row>${r
+          .map((cell) => {
+            const isNum = typeof cell === 'number' && !Number.isNaN(cell);
+            return `<Cell><Data ss:Type="${isNum ? 'Number' : 'String'}">${esc(cell)}</Data></Cell>`;
+          })
+          .join('')}</Row>`
+    )
+    .join('');
+
+  const xml = `<?xml version="1.0"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+  <Worksheet ss:Name="${esc(sheetName.slice(0, 31) || 'Report')}">
+    <Table>${headerXml}${rowsXml}</Table>
+  </Worksheet>
+</Workbook>`;
+
+  const blob = new Blob([xml], { type: 'application/vnd.ms-excel;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename.endsWith('.xls') ? filename : `${filename}.xls`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
 export function exportToPdf(
   title: string,
   subtitle: string,

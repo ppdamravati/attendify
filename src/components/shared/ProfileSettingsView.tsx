@@ -1,22 +1,21 @@
-import React, { useState } from 'react';
-import { KeyRound, Laptop, Monitor, Moon, Save, ShieldCheck, Sun, User } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { History, KeyRound, Laptop, Monitor, Moon, Save, ShieldCheck, Smartphone, Sun, User } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme, type ThemeMode } from '../../contexts/ThemeContext';
 import { useToast } from '../../contexts/ToastContext';
 import { Modal } from '../ui/Modal';
 import { StatusBadge } from '../ui/StatusBadge';
-import type { NotificationPreferences } from '../../types/database';
+import type { LoginHistoryItem, NotificationPreferences } from '../../types/database';
 
 export function ProfileView() {
-  const { profile, teacher, student, user, refreshAuthData } = useAuth();
+  const { profile, teacher, student, hodDepartments, parentLinks, user, refreshAuthData } = useAuth();
   const { showToast } = useToast();
   const [fullName, setFullName] = useState(profile?.full_name ?? '');
   const [phone, setPhone] = useState(profile?.phone ?? '');
   const [avatarUrl, setAvatarUrl] = useState(profile?.avatar_url ?? '');
   const [saving, setSaving] = useState(false);
 
-  // Student identity correction request modal
   const [reqOpen, setReqOpen] = useState(false);
   const [reqRoll, setReqRoll] = useState(student?.roll_number ?? '');
   const [reqPrn, setReqPrn] = useState(student?.prn_number ?? '');
@@ -62,7 +61,7 @@ export function ProfileView() {
       showToast('Request failed', { message: error.message, variant: 'error' });
       return;
     }
-    showToast('Identity correction request submitted to administrator', { variant: 'success' });
+    showToast('Identity correction request submitted', { variant: 'success' });
     setReqOpen(false);
     setReqReason('');
   };
@@ -75,7 +74,7 @@ export function ProfileView() {
           My Profile
         </h1>
         <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">
-          Manage your profile photo, display name, and review verified institutional identity.
+          Institutional profile details, academic batch/division info, and contact settings.
         </p>
       </div>
 
@@ -104,13 +103,29 @@ export function ProfileView() {
           </div>
         )}
 
+        {hodDepartments.length > 0 && (
+          <div className="p-4 rounded-xl elevated-surface text-xs">
+            <p className="text-[#64748B] mb-1">Assigned HOD Departments</p>
+            <p className="font-semibold">{hodDepartments.map((d) => d.department?.name).join(', ')}</p>
+          </div>
+        )}
+
+        {parentLinks.length > 0 && (
+          <div className="p-4 rounded-xl elevated-surface text-xs">
+            <p className="text-[#64748B] mb-1">Linked Students</p>
+            <p className="font-semibold">{parentLinks.map((l) => `${l.student?.full_name} (${l.student?.roll_number})`).join(', ')}</p>
+          </div>
+        )}
+
         {student && (
           <div className="space-y-2">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs p-4 rounded-xl elevated-surface">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs p-4 rounded-xl elevated-surface">
               <div><p className="text-[#64748B]">Roll No (Locked)</p><p className="font-mono font-semibold">{student.roll_number}</p></div>
-              <div><p className="text-[#64748B]">PRN (Locked)</p><p className="font-mono font-semibold">{student.prn_number}</p></div>
+              <div><p className="text-[#64748B]">PRN / Enrollment (Locked)</p><p className="font-mono font-semibold">{student.prn_number}</p></div>
               <div><p className="text-[#64748B]">Course</p><p className="font-semibold">{student.course?.code}</p></div>
-              <div><p className="text-[#64748B]">Division</p><p className="font-semibold">{student.division?.name}</p></div>
+              <div><p className="text-[#64748B]">Academic Year</p><p className="font-semibold">{student.academic_year?.label}</p></div>
+              <div><p className="text-[#64748B]">Semester &amp; Division</p><p className="font-semibold">{student.semester?.name} &middot; {student.division?.name}</p></div>
+              <div><p className="text-[#64748B]">Batch</p><p className="font-semibold">{student.batch?.name ?? 'General'}</p></div>
             </div>
             <button type="button" onClick={() => setReqOpen(true)} className="text-xs font-semibold text-[#4F46E5] hover:underline">
               Request institutional roll/PRN correction &rarr;
@@ -141,9 +156,7 @@ export function ProfileView() {
 
       <Modal isOpen={reqOpen} onClose={() => setReqOpen(false)} title="Request Institutional Identity Update">
         <form onSubmit={handleIdentityRequest} className="space-y-4">
-          <p className="text-xs text-[#64748B]">
-            Verified enrollment attributes cannot be edited directly. Submit a request for administrator review.
-          </p>
+          <p className="text-xs text-[#64748B]">Verified enrollment attributes require administrator approval.</p>
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-semibold mb-1">Correct Roll Number</label>
@@ -169,13 +182,23 @@ export function ProfileView() {
 }
 
 export function AccountSettingsView() {
-  const { profile, session, updatePassword, signOut, refreshAuthData } = useAuth();
+  const { profile, session, user, updatePassword, signOut, refreshAuthData } = useAuth();
   const { theme, setTheme } = useTheme();
   const { showToast } = useToast();
 
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [saving, setSaving] = useState(false);
+
+  // Login history
+  const [loginHistory, setLoginHistory] = useState<LoginHistoryItem[]>([]);
+
+  // Optional Two-Factor Authentication (TOTP)
+  const [mfaEnabled, setMfaEnabled] = useState(false);
+  const [mfaFactorId, setMfaFactorId] = useState<string | null>(null);
+  const [enrollingQr, setEnrollingQr] = useState<string | null>(null);
+  const [enrollFactorId, setEnrollFactorId] = useState<string | null>(null);
+  const [totpCode, setTotpCode] = useState('');
 
   const [prefs, setPrefs] = useState<NotificationPreferences>(
     profile?.notification_preferences ?? {
@@ -185,6 +208,72 @@ export function AccountSettingsView() {
       browser_push: false,
     }
   );
+
+  useEffect(() => {
+    if (!user) return;
+    supabase
+      .from('login_history')
+      .select('*')
+      .eq('user_id', user.id)
+      .order('created_at', { ascending: false })
+      .limit(10)
+      .then(({ data }) => {
+        if (data) setLoginHistory(data as LoginHistoryItem[]);
+      });
+
+    supabase.auth.mfa.listFactors().then(({ data }) => {
+      const verified = data?.totp?.find((f) => f.status === 'verified');
+      setMfaEnabled(Boolean(verified));
+      setMfaFactorId(verified?.id ?? null);
+    });
+  }, [user]);
+
+  const startMfaEnrollment = async () => {
+    const { data, error } = await supabase.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'Attendify Authenticator' });
+    if (error || !data) {
+      showToast('Unable to start 2FA setup', { message: error?.message, variant: 'error' });
+      return;
+    }
+    setEnrollFactorId(data.id);
+    setEnrollingQr(data.totp.qr_code);
+  };
+
+  const confirmMfaEnrollment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!enrollFactorId) return;
+    const { data: challenge, error: cErr } = await supabase.auth.mfa.challenge({ factorId: enrollFactorId });
+    if (cErr || !challenge) {
+      showToast('2FA challenge failed', { message: cErr?.message, variant: 'error' });
+      return;
+    }
+    const { error: vErr } = await supabase.auth.mfa.verify({
+      factorId: enrollFactorId,
+      challengeId: challenge.id,
+      code: totpCode.trim(),
+    });
+    if (vErr) {
+      showToast('Invalid authenticator code', { message: vErr.message, variant: 'error' });
+      return;
+    }
+    setMfaEnabled(true);
+    setMfaFactorId(enrollFactorId);
+    setEnrollingQr(null);
+    setEnrollFactorId(null);
+    setTotpCode('');
+    showToast('Two-Factor Authentication enabled', { variant: 'success' });
+  };
+
+  const disableMfa = async () => {
+    if (!mfaFactorId) return;
+    const { error } = await supabase.auth.mfa.unenroll({ factorId: mfaFactorId });
+    if (error) {
+      showToast('Unable to disable 2FA', { message: error.message, variant: 'error' });
+      return;
+    }
+    setMfaEnabled(false);
+    setMfaFactorId(null);
+    showToast('Two-Factor Authentication disabled', { variant: 'info' });
+  };
 
   const savePrefs = async (next: NotificationPreferences) => {
     setPrefs(next);
@@ -221,13 +310,13 @@ export function AccountSettingsView() {
   return (
     <div className="space-y-6 max-w-2xl">
       <div>
-        <h1 className="font-display text-2xl font-bold">Account Settings</h1>
+        <h1 className="font-display text-2xl font-bold">Account Settings &amp; Security</h1>
         <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">
-          Theme mode, notification preferences, security, and active session management.
+          Theme preferences, optional 2FA, password management, and login history.
         </p>
       </div>
 
-      {/* Theme Mode (Light / Dark / System) */}
+      {/* Theme Mode */}
       <div className="card-surface p-6 space-y-3">
         <h2 className="text-sm font-semibold">Theme Preference</h2>
         <div className="grid grid-cols-3 gap-2">
@@ -246,9 +335,7 @@ export function AccountSettingsView() {
                 type="button"
                 onClick={() => setTheme(opt.id as ThemeMode)}
                 className={`py-2.5 px-3 rounded-lg text-xs font-semibold border flex items-center justify-center gap-2 ${
-                  active
-                    ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
-                    : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
+                  active ? 'bg-[#4F46E5] text-white border-[#4F46E5]' : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
                 }`}
               >
                 <Icon className="w-4 h-4" />
@@ -259,9 +346,51 @@ export function AccountSettingsView() {
         </div>
       </div>
 
-      {/* Notification & Privacy Preferences */}
+      {/* Optional 2FA */}
+      <div className="card-surface p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold flex items-center gap-2">
+              <Smartphone className="w-4 h-4 text-[#4F46E5]" />
+              Two-Factor Authentication (Optional)
+            </h2>
+            <p className="text-xs text-[#64748B]">Protect your account with an authenticator app (TOTP).</p>
+          </div>
+          {mfaEnabled ? (
+            <button type="button" onClick={() => void disableMfa()} className="btn-secondary text-xs text-[#DC2626]">
+              Disable 2FA
+            </button>
+          ) : (
+            <button type="button" onClick={() => void startMfaEnrollment()} className="btn-secondary text-xs">
+              Enable 2FA
+            </button>
+          )}
+        </div>
+
+        {enrollingQr && (
+          <form onSubmit={confirmMfaEnrollment} className="p-4 rounded-xl elevated-surface space-y-3">
+            <p className="text-xs text-[#64748B]">Scan this QR code with Google Authenticator / Authy, then enter the 6-digit code:</p>
+            <img src={enrollingQr} alt="2FA QR Code" className="w-40 h-40 rounded-lg bg-white p-2" />
+            <div className="flex gap-2">
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                required
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value)}
+                placeholder="123456"
+                className="input-field font-mono w-40"
+              />
+              <button type="submit" className="btn-primary">Verify &amp; Activate</button>
+            </div>
+          </form>
+        )}
+      </div>
+
+      {/* Notification Preferences */}
       <div className="card-surface p-6 space-y-3">
-        <h2 className="text-sm font-semibold">Notification &amp; Privacy Preferences</h2>
+        <h2 className="text-sm font-semibold">Notification Preferences</h2>
         {(
           [
             { key: 'in_app_attendance', label: 'In-app attendance updates' },
@@ -296,12 +425,35 @@ export function AccountSettingsView() {
         </button>
       </form>
 
-      {/* Active Session Management */}
+      {/* Login Activity History */}
+      <div className="card-surface p-6 space-y-3">
+        <h2 className="text-sm font-semibold flex items-center gap-2">
+          <History className="w-4 h-4 text-[#4F46E5]" />
+          Recent Login Activity
+        </h2>
+        {loginHistory.length === 0 ? (
+          <p className="text-xs text-[#64748B]">No login events logged yet.</p>
+        ) : (
+          <div className="divide-y divide-[#E2E8F0] dark:divide-[#3F3F46] text-xs">
+            {loginHistory.map((item) => (
+              <div key={item.id} className="py-2 flex items-center justify-between gap-2">
+                <div>
+                  <span className="font-semibold uppercase">{item.event_type.replace('_', ' ')}</span>
+                  <p className="text-[11px] text-[#64748B] truncate max-w-xs">{item.user_agent ?? 'Web Browser'}</p>
+                </div>
+                <span className="text-[#64748B]">{new Date(item.created_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Active Session */}
       <div className="card-surface p-6 flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-1">
           <h2 className="text-sm font-semibold flex items-center gap-2">
             <Laptop className="w-4 h-4 text-[#059669]" />
-            Active Authenticated Session
+            Active Session
           </h2>
           <p className="text-xs text-[#64748B] flex items-center gap-1.5">
             <ShieldCheck className="w-3.5 h-3.5 text-[#059669]" />
@@ -309,7 +461,7 @@ export function AccountSettingsView() {
           </p>
         </div>
         <button type="button" onClick={() => void signOut()} className="btn-secondary text-[#DC2626]">
-          Sign Out Everywhere
+          Sign Out
         </button>
       </div>
     </div>

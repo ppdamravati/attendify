@@ -34,7 +34,9 @@ describe('Attendify 2.0 Homepage, Universal Login, RBAC & Calculator', () => {
     renderWithProviders(<LandingPage />);
 
     expect(screen.getByText(/Attendance made smarter\./i)).toBeInTheDocument();
-    expect(screen.getByText(/Stay informed\. Stay consistent\. Stay ahead\./i)).toBeInTheDocument();
+    expect(screen.getByText(/Smart Attendance\. Smarter Education\./i)).toBeInTheDocument();
+    expect(screen.getByText(/Parth Deshmukh/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Request Demo/i })).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /Teacher Login/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /Admin Console/i })).not.toBeInTheDocument();
 
@@ -59,10 +61,12 @@ describe('Attendify 2.0 Homepage, Universal Login, RBAC & Calculator', () => {
     expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
   });
 
-  it('computes correct server-role dashboard redirect paths', () => {
+  it('computes correct server-role dashboard redirect paths for all 5 roles', () => {
     expect(getDashboardPathForRole('student')).toBe('/student/dashboard');
     expect(getDashboardPathForRole('teacher')).toBe('/teacher/dashboard');
     expect(getDashboardPathForRole('admin')).toBe('/admin/dashboard');
+    expect(getDashboardPathForRole('hod')).toBe('/hod/dashboard');
+    expect(getDashboardPathForRole('parent')).toBe('/parent/dashboard');
   });
 
   it('redirects unauthenticated users to /login and restricts unauthorized role routes', () => {

@@ -6,10 +6,10 @@ import { StatusBadge } from '../ui/StatusBadge';
 import { TableSkeleton } from '../ui/Skeleton';
 import { EmptyState } from '../ui/EmptyState';
 import { calculateAttendancePercentage, calculateEffectiveAttended } from '../../utils/attendance';
-import { exportToCsv, exportToPdf } from '../../utils/export';
+import { exportToCsv, exportToExcel, exportToPdf } from '../../utils/export';
 import type { AttendanceRecord, Department, Subject } from '../../types/database';
 
-type ReportTab = 'student_summary' | 'subject_summary' | 'shortage' | 'session_log';
+type ReportTab = 'student_summary' | 'subject_summary' | 'shortage' | 'eligibility' | 'session_log';
 
 export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
   const { teacher, settings } = useAuth();
@@ -165,6 +165,17 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
         `${r.pct}%`,
         `${Math.max(0, Math.round((minThreshold - r.pct) * 100) / 100)}%`,
       ]);
+    } else if (activeTab === 'eligibility') {
+      headers = ['Roll No', 'Student Name', 'Division', 'Attended / Total', 'Overall %', 'Required %', 'Provisional Status'];
+      rows = studentRows.map((r) => [
+        r.roll,
+        r.name,
+        r.division,
+        `${r.effective} / ${r.total}`,
+        `${r.pct}%`,
+        `${minThreshold}%`,
+        r.total === 0 || r.pct >= minThreshold ? 'PROVISIONALLY ELIGIBLE' : 'BELOW THRESHOLD',
+      ]);
     } else if (activeTab === 'subject_summary') {
       headers = ['Subject Code', 'Subject Name', 'Total Marks', 'Present', 'Late', 'Absent', 'Attendance %'];
       rows = subjectRows.map((r) => [r.code, r.name, r.total, r.present, r.late, r.absent, `${r.pct}%`]);
@@ -201,7 +212,7 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
             {role === 'admin' ? 'Institutional Attendance Reports' : 'Teacher Student Reports'}
           </h1>
           <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">
-            {settings?.institution_name ?? 'Attendify'} &middot; Threshold {minThreshold}%
+            {settings?.report_header_text || settings?.institution_name || 'Attendify'} &middot; Threshold {minThreshold}%
           </p>
         </div>
         <div className="no-print flex flex-wrap gap-2">
@@ -210,14 +221,28 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
             onClick={() => exportToCsv(`attendify-${activeTab}`, activeData.headers, activeData.rows)}
             className="btn-secondary"
           >
-            <FileSpreadsheet className="w-4 h-4" /> Export CSV
+            <FileSpreadsheet className="w-4 h-4" /> CSV
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              exportToExcel(
+                activeTab.replace('_', ' '),
+                `attendify-${activeTab}`,
+                activeData.headers,
+                activeData.rows
+              )
+            }
+            className="btn-secondary"
+          >
+            <FileSpreadsheet className="w-4 h-4 text-[#059669]" /> Excel
           </button>
           <button
             type="button"
             onClick={() =>
               exportToPdf(
-                `${settings?.institution_name ?? 'Attendify'} — ${activeTab.replace('_', ' ').toUpperCase()}`,
-                `Generated ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} | Threshold: ${minThreshold}%`,
+                `${settings?.report_header_text || settings?.institution_name || 'Attendify'} — ${activeTab.replace('_', ' ').toUpperCase()}`,
+                `Generated ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} | Threshold: ${minThreshold}%${settings?.report_footer_text ? ` | ${settings.report_footer_text}` : ''}`,
                 `attendify-${activeTab}`,
                 activeData.headers,
                 activeData.rows.map((r) => r.map((c) => String(c)))
@@ -225,7 +250,7 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
             }
             className="btn-secondary"
           >
-            <Download className="w-4 h-4" /> Export PDF
+            <Download className="w-4 h-4" /> PDF
           </button>
           <button type="button" onClick={() => window.print()} className="btn-primary">
             <Printer className="w-4 h-4" /> Print
@@ -239,7 +264,8 @@ export function ReportsView({ role }: { role: 'teacher' | 'admin' }) {
           [
             { id: 'student_summary', label: 'Student-wise Attendance' },
             { id: 'subject_summary', label: 'Subject-wise Attendance' },
-            { id: 'shortage', label: `Below ${minThreshold}% (Shortage)` },
+            { id: 'shortage', label: `Below ${minThreshold}% (Defaulters)` },
+            { id: 'eligibility', label: 'Exam Eligibility' },
             { id: 'session_log', label: 'Daily / Session Records' },
           ] as const
         ).map((tab) => (

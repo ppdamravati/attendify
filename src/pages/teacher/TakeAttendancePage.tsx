@@ -25,6 +25,7 @@ import { formatTime12h, getTodayInKolkata } from '../../utils/attendance';
 import type {
   AttendanceDraft,
   AttendanceStatus,
+  Batch,
   LectureType,
   Student,
   TeacherSubjectAssignment,
@@ -36,6 +37,7 @@ interface PrefillState {
   academicYearId?: string;
   semesterId?: string;
   divisionId?: string;
+  batchId?: string;
   subjectId?: string;
   timeSlotId?: string;
   sessionDate?: string;
@@ -53,6 +55,7 @@ export function TakeAttendancePage() {
   const prefill = (location.state as PrefillState | null) ?? null;
 
   const [assignments, setAssignments] = useState<TeacherSubjectAssignment[]>([]);
+  const [batches, setBatches] = useState<Batch[]>([]);
   const [timeSlots, setTimeSlots] = useState<TimeSlot[]>([]);
   const [savedDrafts, setSavedDrafts] = useState<AttendanceDraft[]>([]);
   const [loadingInit, setLoadingInit] = useState(true);
@@ -61,7 +64,9 @@ export function TakeAttendancePage() {
   const [academicYearId, setAcademicYearId] = useState(prefill?.academicYearId ?? '');
   const [semesterId, setSemesterId] = useState(prefill?.semesterId ?? '');
   const [divisionId, setDivisionId] = useState(prefill?.divisionId ?? '');
+  const [batchId, setBatchId] = useState(prefill?.batchId ?? '');
   const [subjectId, setSubjectId] = useState(prefill?.subjectId ?? '');
+  const [focusedIdx, setFocusedIdx] = useState(0);
   const [sessionDate, setSessionDate] = useState(prefill?.sessionDate ?? getTodayInKolkata());
   const [timeSlotId, setTimeSlotId] = useState(prefill?.timeSlotId ?? '');
   const [lectureType, setLectureType] = useState<LectureType>(prefill?.lectureType ?? 'Theory');
@@ -91,13 +96,14 @@ export function TakeAttendancePage() {
   const loadInit = useCallback(async () => {
     if (!teacher) return;
     setLoadingInit(true);
-    const [aRes, tsRes, dRes] = await Promise.all([
+    const [aRes, bRes, tsRes, dRes] = await Promise.all([
       supabase
         .from('teacher_subject_assignments')
         .select(
           '*, subject:subjects(*), academic_year:academic_years(*), semester:semesters(*, course:courses(*)), division:divisions(*)'
         )
         .eq('teacher_id', teacher.id),
+      supabase.from('batches').select('*').order('name'),
       supabase.from('time_slots').select('*').eq('is_active', true).order('sort_order'),
       supabase
         .from('attendance_drafts')
@@ -107,6 +113,7 @@ export function TakeAttendancePage() {
     ]);
 
     if (aRes.data) setAssignments(aRes.data as TeacherSubjectAssignment[]);
+    if (bRes.data) setBatches(bRes.data as Batch[]);
     if (tsRes.data) setTimeSlots(tsRes.data as TimeSlot[]);
     if (dRes.data) setSavedDrafts(dRes.data as AttendanceDraft[]);
     setLoadingInit(false);
@@ -213,6 +220,7 @@ export function TakeAttendancePage() {
   const selectedSlot = timeSlots.find((ts) => ts.id === timeSlotId);
   const selectedSubject = subjectOptions.find((s) => s.id === subjectId);
   const selectedDivision = divisionOptions.find((d) => d.id === divisionId);
+  const batchOptions = useMemo(() => batches.filter((b) => b.division_id === divisionId), [batches, divisionId]);
 
   const activeDraft = savedDrafts.find(
     (d) =>
@@ -222,7 +230,7 @@ export function TakeAttendancePage() {
       d.time_slot_id === timeSlotId
   );
 
-  const handleLoadStudents = async (overrideDiv = divisionId, overrideSub = subjectId) => {
+  const handleLoadStudents = async (overrideDiv = divisionId, overrideSub = subjectId, overrideBatch = batchId) => {
     if (!overrideDiv || !overrideSub) {
       showToast('Select class and subject first', { variant: 'warning' });
       return;
@@ -250,8 +258,13 @@ export function TakeAttendancePage() {
       list = (divStudents as Student[] | null) ?? [];
     }
 
+    if (overrideBatch) {
+      list = list.filter((s) => s.batch_id === overrideBatch);
+    }
+
     list.sort((a, b) => a.roll_number.localeCompare(b.roll_number, undefined, { numeric: true }));
     setStudents(list);
+    setFocusedIdx(0);
 
     // Recover from DB draft or localStorage draft if available
     const initialMarks: Record<string, AttendanceStatus | null> = {};
@@ -345,6 +358,7 @@ export function TakeAttendancePage() {
         teacher_id: teacher.id,
         subject_id: subjectId,
         division_id: divisionId,
+        batch_id: batchId || null,
         academic_year_id: academicYearId,
         semester_id: semesterId,
         session_date: sessionDate,
@@ -415,6 +429,38 @@ export function TakeAttendancePage() {
     });
   }, [students, searchQuery, statusFilter, marks, sortAsc]);
 
+  // Desktop keyboard shortcuts: P/A/L/E to mark focused student & advance, Up/Down to navigate
+  useEffect(() => {
+    if (displayedStudents.length === 0 || confirmOpen || confirmResetOpen || confirmDiscardDraftOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const idx = Math.min(Math.max(0, focusedIdx), displayedStudents.length - 1);
+      const targetStudent = displayedStudents[idx];
+      if (!targetStudent) return;
+
+      const k = e.key.toLowerCase();
+      if (k === 'arrowdown' || k === 'j') {
+        e.preventDefault();
+        setFocusedIdx(Math.min(displayedStudents.length - 1, idx + 1));
+      } else if (k === 'arrowup' || k === 'k') {
+        e.preventDefault();
+        setFocusedIdx(Math.max(0, idx - 1));
+      } else if (k === 'p' || k === 'a' || k === 'l' || k === 'e') {
+        e.preventDefault();
+        const status: AttendanceStatus =
+          k === 'p' ? 'present' : k === 'a' ? 'absent' : k === 'l' ? 'late' : 'approved_leave';
+        updateMark(targetStudent.id, status);
+        if (idx < displayedStudents.length - 1) setFocusedIdx(idx + 1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [displayedStudents, focusedIdx, confirmOpen, confirmResetOpen, confirmDiscardDraftOpen, marks]);
+
   const handleOpenConfirm = () => {
     if (!isOnline) {
       showToast('Offline', { message: 'Verified internet connection is required to submit attendance.', variant: 'error' });
@@ -468,6 +514,7 @@ export function TakeAttendancePage() {
       p_lecture_type: lectureType,
       p_topic_covered: topicCovered,
       p_records: recordsPayload,
+      p_batch_id: batchId || null,
     });
 
     setSubmitting(false);
@@ -612,6 +659,7 @@ export function TakeAttendancePage() {
               value={divisionId}
               onChange={(e) => {
                 setDivisionId(e.target.value);
+                setBatchId('');
                 setSubjectId('');
                 setStudents([]);
               }}
@@ -621,6 +669,22 @@ export function TakeAttendancePage() {
               {divisionOptions.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
             </select>
           </div>
+          {batchOptions.length > 0 && (
+            <div>
+              <label className="block text-xs font-semibold mb-1">Practical Batch (Optional)</label>
+              <select
+                value={batchId}
+                onChange={(e) => {
+                  setBatchId(e.target.value);
+                  setStudents([]);
+                }}
+                className="input-field"
+              >
+                <option value="">Entire Division</option>
+                {batchOptions.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+              </select>
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
@@ -761,15 +825,26 @@ export function TakeAttendancePage() {
           </div>
 
           {/* Student List (Desktop table & Mobile compact cards) */}
+          <div className="hidden lg:flex items-center justify-between text-[11px] text-[#64748B] px-1">
+            <span>
+              Desktop keyboard shortcuts: press <kbd className="px-1.5 py-0.5 rounded border border-[#E2E8F0] dark:border-[#3F3F46] font-mono">P</kbd> Present,{' '}
+              <kbd className="px-1.5 py-0.5 rounded border border-[#E2E8F0] dark:border-[#3F3F46] font-mono">A</kbd> Absent,{' '}
+              <kbd className="px-1.5 py-0.5 rounded border border-[#E2E8F0] dark:border-[#3F3F46] font-mono">L</kbd> Late,{' '}
+              <kbd className="px-1.5 py-0.5 rounded border border-[#E2E8F0] dark:border-[#3F3F46] font-mono">E</kbd> Leave, or{' '}
+              <kbd className="px-1.5 py-0.5 rounded border border-[#E2E8F0] dark:border-[#3F3F46] font-mono">↑/↓</kbd> to navigate.
+            </span>
+          </div>
           <div className="card-surface divide-y divide-[#E2E8F0] dark:divide-[#3F3F46]">
-            {displayedStudents.map((st) => {
+            {displayedStudents.map((st, rowIdx) => {
               const current = marks[st.id];
+              const isFocused = rowIdx === focusedIdx;
               return (
                 <div
                   key={st.id}
-                  className={`p-3.5 sm:p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 ${
+                  onClick={() => setFocusedIdx(rowIdx)}
+                  className={`p-3.5 sm:p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 transition-colors ${
                     current === null ? 'bg-indigo-50/20 dark:bg-indigo-950/10' : ''
-                  }`}
+                  } ${isFocused ? 'lg:ring-2 lg:ring-inset lg:ring-[#4F46E5]/40' : ''}`}
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     <div className="w-10 h-10 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-[#4F46E5] dark:text-[#818CF8] font-mono font-bold text-xs flex items-center justify-center shrink-0">

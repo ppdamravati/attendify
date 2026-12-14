@@ -34,7 +34,13 @@ export function AdminTeachersPage() {
   const [csvRows, setCsvRows] = useState<Array<{ full_name: string; email: string; faculty_id: string; department_code: string }>>([]);
 
   const [editing, setEditing] = useState<Teacher | null>(null);
-  const [editForm, setEditForm] = useState({ faculty_id: '', department_id: '', designation: '' });
+  const [editForm, setEditForm] = useState({
+    faculty_id: '',
+    department_id: '',
+    designation: '',
+    can_approve_leaves: true,
+    can_edit_within_window: true,
+  });
   const [confirmToggle, setConfirmToggle] = useState<Teacher | null>(null);
 
   const load = useCallback(async () => {
@@ -157,6 +163,8 @@ export function AdminTeachersPage() {
         faculty_id: editForm.faculty_id.trim(),
         department_id: editForm.department_id,
         designation: editForm.designation.trim(),
+        can_approve_leaves: editForm.can_approve_leaves,
+        can_edit_within_window: editForm.can_edit_within_window,
       })
       .eq('id', editing.id);
     if (error) {
@@ -319,7 +327,13 @@ export function AdminTeachersPage() {
                           type="button"
                           onClick={() => {
                             setEditing(t);
-                            setEditForm({ faculty_id: t.faculty_id, department_id: t.department_id, designation: t.designation ?? '' });
+                            setEditForm({
+                              faculty_id: t.faculty_id,
+                              department_id: t.department_id,
+                              designation: t.designation ?? '',
+                              can_approve_leaves: t.can_approve_leaves ?? true,
+                              can_edit_within_window: t.can_edit_within_window ?? true,
+                            });
                           }}
                           className="p-1.5 rounded text-[#64748B] hover:bg-slate-100"
                         >
@@ -371,13 +385,31 @@ export function AdminTeachersPage() {
       </Modal>
 
       {/* Edit Modal */}
-      <Modal isOpen={Boolean(editing)} onClose={() => setEditing(null)} title="Edit Teacher">
+      <Modal isOpen={Boolean(editing)} onClose={() => setEditing(null)} title="Edit Teacher & Permissions">
         <form onSubmit={handleSaveEdit} className="space-y-4">
           <input type="text" required value={editForm.faculty_id} onChange={(e) => setEditForm((f) => ({ ...f, faculty_id: e.target.value }))} className="input-field" />
           <select required value={editForm.department_id} onChange={(e) => setEditForm((f) => ({ ...f, department_id: e.target.value }))} className="input-field">
             {departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
           </select>
           <input type="text" value={editForm.designation} onChange={(e) => setEditForm((f) => ({ ...f, designation: e.target.value }))} className="input-field" />
+          <div className="space-y-2 p-3 rounded-xl elevated-surface text-xs">
+            <label className="flex items-center gap-2 font-medium">
+              <input
+                type="checkbox"
+                checked={editForm.can_approve_leaves}
+                onChange={(e) => setEditForm((f) => ({ ...f, can_approve_leaves: e.target.checked }))}
+              />
+              Can review &amp; approve student leave applications
+            </label>
+            <label className="flex items-center gap-2 font-medium">
+              <input
+                type="checkbox"
+                checked={editForm.can_edit_within_window}
+                onChange={(e) => setEditForm((f) => ({ ...f, can_edit_within_window: e.target.checked }))}
+              />
+              Can edit attendance directly within institutional time window
+            </label>
+          </div>
           <div className="flex justify-end gap-2">
             <button type="button" onClick={() => setEditing(null)} className="btn-secondary">Cancel</button>
             <button type="submit" className="btn-primary">Save</button>

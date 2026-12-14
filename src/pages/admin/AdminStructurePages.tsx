@@ -7,6 +7,7 @@ import { TableSkeleton } from '../../components/ui/Skeleton';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import type {
   AcademicYear,
+  Batch,
   Course,
   Department,
   Division,
@@ -521,18 +522,23 @@ export function AdminSemestersPage() {
 export function AdminDivisionsPage() {
   const { showToast } = useToast();
   const [divisions, setDivisions] = useState<Division[]>([]);
+  const [batches, setBatches] = useState<Batch[]>([]);
   const [semesters, setSemesters] = useState<Semester[]>([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
+  const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [form, setForm] = useState({ semester_id: '', name: '', capacity: 60 });
+  const [batchForm, setBatchForm] = useState({ division_id: '', name: '', capacity: 25 });
 
   const load = useCallback(async () => {
     setLoading(true);
-    const [dRes, sRes] = await Promise.all([
+    const [dRes, bRes, sRes] = await Promise.all([
       supabase.from('divisions').select('*, semester:semesters(name, course:courses(code))').order('name'),
+      supabase.from('batches').select('*, division:divisions(name)').order('name'),
       supabase.from('semesters').select('*, course:courses(code)').order('semester_number'),
     ]);
     if (dRes.data) setDivisions(dRes.data as Division[]);
+    if (bRes.data) setBatches(bRes.data as Batch[]);
     if (sRes.data) setSemesters(sRes.data as Semester[]);
     setLoading(false);
   }, []);
@@ -553,39 +559,100 @@ export function AdminDivisionsPage() {
     void load();
   };
 
+  const handleCreateBatch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const { error } = await supabase.from('batches').insert({ ...batchForm, name: batchForm.name.trim() });
+    if (error) {
+      showToast('Failed to add practical batch', { message: error.message, variant: 'error' });
+      return;
+    }
+    showToast('Practical batch added', { variant: 'success' });
+    setBatchModalOpen(false);
+    void load();
+  };
+
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold">Manage Divisions</h1>
-          <p className="text-sm text-[#64748B]">Create class divisions/sections within semesters.</p>
+          <h1 className="text-2xl font-bold">Manage Divisions &amp; Practical Batches</h1>
+          <p className="text-sm text-[#64748B]">Create class divisions/sections and lab practical batches.</p>
         </div>
-        <button type="button" onClick={() => { setForm({ semester_id: semesters[0]?.id ?? '', name: 'Division A', capacity: 60 }); setModalOpen(true); }} className="btn-primary">
-          <Plus className="w-4 h-4" />
-          Add Division
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setBatchForm({ division_id: divisions[0]?.id ?? '', name: 'Batch A1', capacity: 25 });
+              setBatchModalOpen(true);
+            }}
+            className="btn-secondary"
+          >
+            <Plus className="w-4 h-4" /> Add Batch
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setForm({ semester_id: semesters[0]?.id ?? '', name: 'Division A', capacity: 60 });
+              setModalOpen(true);
+            }}
+            className="btn-primary"
+          >
+            <Plus className="w-4 h-4" />
+            Add Division
+          </button>
+        </div>
       </div>
 
       {loading ? <TableSkeleton rows={4} /> : (
-        <div className="card-surface overflow-hidden">
-          <table className="w-full text-left text-sm">
-            <thead className="bg-slate-50 dark:bg-slate-800/50 text-xs uppercase text-[#64748B]">
-              <tr>
-                <th className="px-5 py-3">Division Name</th>
-                <th className="px-5 py-3">Course &amp; Semester</th>
-                <th className="px-5 py-3">Capacity</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#E2E8F0] dark:divide-slate-800">
-              {divisions.map((d) => (
-                <tr key={d.id}>
-                  <td className="px-5 py-3 font-medium">{d.name}</td>
-                  <td className="px-5 py-3 text-[#64748B]">{d.semester?.course?.code} &middot; {d.semester?.name}</td>
-                  <td className="px-5 py-3">{d.capacity} students</td>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <div className="card-surface overflow-hidden">
+            <div className="px-5 py-3 border-b border-[#E2E8F0] dark:border-slate-800 font-semibold text-sm">Divisions</div>
+            <table className="w-full text-left text-sm">
+              <thead className="bg-slate-50 dark:bg-slate-800/50 text-xs uppercase text-[#64748B]">
+                <tr>
+                  <th className="px-5 py-3">Division Name</th>
+                  <th className="px-5 py-3">Course &amp; Semester</th>
+                  <th className="px-5 py-3">Capacity</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0] dark:divide-slate-800">
+                {divisions.map((d) => (
+                  <tr key={d.id}>
+                    <td className="px-5 py-3 font-medium">{d.name}</td>
+                    <td className="px-5 py-3 text-[#64748B]">{d.semester?.course?.code} &middot; {d.semester?.name}</td>
+                    <td className="px-5 py-3">{d.capacity}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="card-surface overflow-hidden">
+            <div className="px-5 py-3 border-b border-[#E2E8F0] dark:border-slate-800 font-semibold text-sm">Practical Batches</div>
+            <table className="w-full text-left text-sm">
+              <thead className="bg-slate-50 dark:bg-slate-800/50 text-xs uppercase text-[#64748B]">
+                <tr>
+                  <th className="px-5 py-3">Batch</th>
+                  <th className="px-5 py-3">Division</th>
+                  <th className="px-5 py-3">Capacity</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0] dark:divide-slate-800">
+                {batches.map((b) => (
+                  <tr key={b.id}>
+                    <td className="px-5 py-3 font-medium">{b.name}</td>
+                    <td className="px-5 py-3 text-[#64748B]">{b.division?.name}</td>
+                    <td className="px-5 py-3">{b.capacity}</td>
+                  </tr>
+                ))}
+                {batches.length === 0 && (
+                  <tr>
+                    <td colSpan={3} className="px-5 py-6 text-center text-xs text-[#64748B]">No practical batches defined yet.</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
@@ -600,6 +667,21 @@ export function AdminDivisionsPage() {
           <div className="flex justify-end gap-2">
             <button type="button" onClick={() => setModalOpen(false)} className="btn-secondary">Cancel</button>
             <button type="submit" className="btn-primary">Create</button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal isOpen={batchModalOpen} onClose={() => setBatchModalOpen(false)} title="Add Practical Batch">
+        <form onSubmit={handleCreateBatch} className="space-y-4">
+          <select required value={batchForm.division_id} onChange={(e) => setBatchForm((f) => ({ ...f, division_id: e.target.value }))} className="input-field">
+            <option value="">Select Division</option>
+            {divisions.map((d) => <option key={d.id} value={d.id}>{d.semester?.course?.code} - {d.name}</option>)}
+          </select>
+          <input type="text" required value={batchForm.name} onChange={(e) => setBatchForm((f) => ({ ...f, name: e.target.value }))} className="input-field" placeholder="Batch A1" />
+          <input type="number" min={1} required value={batchForm.capacity} onChange={(e) => setBatchForm((f) => ({ ...f, capacity: Number(e.target.value) }))} className="input-field" />
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setBatchModalOpen(false)} className="btn-secondary">Cancel</button>
+            <button type="submit" className="btn-primary">Create Batch</button>
           </div>
         </form>
       </Modal>

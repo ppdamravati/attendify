@@ -27,6 +27,8 @@ import { BrandLogo } from '../components/ui/BrandLogo';
 import { ConnectivityBanner } from '../components/ui/ConnectivityBanner';
 import { useTheme } from '../contexts/ThemeContext';
 import { useAuth } from '../contexts/AuthContext';
+import { useToast } from '../contexts/ToastContext';
+import { supabase } from '../lib/supabase';
 import { getDashboardPathForRole } from '../components/routes/ProtectedRoute';
 
 const FEATURES = [
@@ -103,6 +105,7 @@ const FAQS = [
 export function LandingPage() {
   const { resolvedTheme, toggleTheme } = useTheme();
   const { user, profile } = useAuth();
+  const { showToast } = useToast();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [showcaseTab, setShowcaseTab] = useState<'overview' | 'subjects' | 'calculator' | 'recording'>('overview');
   const [openFaq, setOpenFaq] = useState<number | null>(0);
@@ -112,6 +115,35 @@ export function LandingPage() {
     '03': 'late',
     '04': 'absent',
   });
+  const [demoForm, setDemoForm] = useState({
+    full_name: '',
+    email: '',
+    institution_name: '',
+    role_title: 'Department Coordinator / HOD',
+    message: '',
+  });
+  const [sendingDemo, setSendingDemo] = useState(false);
+  const [demoSubmitted, setDemoSubmitted] = useState(false);
+
+  const handleDemoSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSendingDemo(true);
+    const { error } = await supabase.from('demo_requests').insert({
+      full_name: demoForm.full_name.trim(),
+      email: demoForm.email.trim().toLowerCase(),
+      institution_name: demoForm.institution_name.trim() || null,
+      role_title: demoForm.role_title.trim() || null,
+      message: demoForm.message.trim(),
+    });
+    setSendingDemo(false);
+    if (error) {
+      showToast('Could not submit request', { message: error.message, variant: 'error' });
+      return;
+    }
+    setDemoSubmitted(true);
+    setDemoForm({ full_name: '', email: '', institution_name: '', role_title: 'Department Coordinator / HOD', message: '' });
+    showToast('Demo inquiry submitted successfully', { variant: 'success' });
+  };
 
   return (
     <div id="home" className="min-h-screen bg-[#F8FAFC] dark:bg-[#09090B] text-[#0F172A] dark:text-[#FAFAFA]">
@@ -222,11 +254,11 @@ export function LandingPage() {
       </header>
 
       {/* Hero Section */}
-      <section className="pt-12 pb-16 sm:pt-20 sm:pb-24">
+      <section className="pt-12 pb-16 sm:pt-20 sm:pb-24 bg-gradient-to-b from-[#0F172A]/[0.03] via-transparent to-transparent dark:from-indigo-950/20">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center">
-          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800/60 text-[#4F46E5] dark:text-[#818CF8] text-xs font-semibold mb-6">
-            <ShieldCheck className="w-3.5 h-3.5" />
-            Your classroom. Connected.
+          <div className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-[#0F172A] dark:bg-indigo-950/70 text-white border border-indigo-500/30 text-xs font-semibold mb-6">
+            <ShieldCheck className="w-3.5 h-3.5 text-[#10B981]" />
+            Smart Attendance. Smarter Education.
           </div>
 
           <h1 className="font-display text-3xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight max-w-4xl mx-auto leading-[1.1]">
@@ -549,6 +581,100 @@ export function LandingPage() {
         </div>
       </section>
 
+      {/* Request Demo & Institutional Contact */}
+      <section id="request-demo" className="py-16 sm:py-20 bg-slate-50 dark:bg-[#18181B]/40 border-t border-[#E2E8F0] dark:border-[#3F3F46]">
+        <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-1 lg:grid-cols-5 gap-8 items-start">
+          <div className="lg:col-span-2 space-y-4">
+            <p className="text-xs font-bold uppercase tracking-wider text-[#4F46E5]">Institutional Onboarding</p>
+            <h2 className="font-display text-2xl sm:text-3xl font-bold">Request a Platform Walkthrough</h2>
+            <p className="text-sm text-[#64748B] dark:text-[#A1A1AA] leading-relaxed">
+              Coordinate with our engineering team to evaluate Attendify across student, teacher, HOD, guardian, and institutional admin workflows.
+            </p>
+            <div className="p-4 rounded-xl card-surface text-xs space-y-1.5">
+              <p className="font-semibold">Included in Enterprise Evaluation:</p>
+              <p className="text-[#64748B]">&bull; Theory, Practical &amp; Batch tracking</p>
+              <p className="text-[#64748B]">&bull; Configurable Fine Policies &amp; Exam Eligibility</p>
+              <p className="text-[#64748B]">&bull; Optional QR Check-In &amp; HOD Coordination</p>
+            </div>
+          </div>
+
+          <div className="lg:col-span-3 card-surface p-6">
+            {demoSubmitted ? (
+              <div className="py-8 text-center space-y-3">
+                <CheckCircle2 className="w-10 h-10 text-[#059669] mx-auto" />
+                <h3 className="font-bold text-lg">Demo Request Received</h3>
+                <p className="text-sm text-[#64748B]">Thank you for reaching out. Your institutional request has been logged.</p>
+                <button type="button" onClick={() => setDemoSubmitted(false)} className="btn-secondary text-xs">
+                  Submit Another Inquiry
+                </button>
+              </div>
+            ) : (
+              <form onSubmit={handleDemoSubmit} className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Full Name</label>
+                    <input
+                      type="text"
+                      required
+                      value={demoForm.full_name}
+                      onChange={(e) => setDemoForm((f) => ({ ...f, full_name: e.target.value }))}
+                      placeholder="Prof. Ananya Kulkarni"
+                      className="input-field"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Institutional Email</label>
+                    <input
+                      type="email"
+                      required
+                      value={demoForm.email}
+                      onChange={(e) => setDemoForm((f) => ({ ...f, email: e.target.value }))}
+                      placeholder="name@college.edu"
+                      className="input-field"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Institution Name</label>
+                    <input
+                      type="text"
+                      value={demoForm.institution_name}
+                      onChange={(e) => setDemoForm((f) => ({ ...f, institution_name: e.target.value }))}
+                      placeholder="Campus / Institute Name"
+                      className="input-field"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Role / Designation</label>
+                    <input
+                      type="text"
+                      value={demoForm.role_title}
+                      onChange={(e) => setDemoForm((f) => ({ ...f, role_title: e.target.value }))}
+                      className="input-field"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Requirements / Message</label>
+                  <textarea
+                    required
+                    rows={3}
+                    value={demoForm.message}
+                    onChange={(e) => setDemoForm((f) => ({ ...f, message: e.target.value }))}
+                    placeholder="Department size, semester policies, or questions..."
+                    className="input-field"
+                  />
+                </div>
+                <button type="submit" disabled={sendingDemo} className="btn-primary w-full">
+                  {sendingDemo ? 'Submitting...' : 'Request Demo'}
+                </button>
+              </form>
+            )}
+          </div>
+        </div>
+      </section>
+
       {/* Final CTA */}
       <section className="py-16 border-t border-[#E2E8F0] dark:border-[#3F3F46] bg-[#0F172A] dark:bg-[#18181B] text-white">
         <div className="max-w-4xl mx-auto px-4 sm:px-6 text-center space-y-6">
@@ -584,9 +710,12 @@ export function LandingPage() {
             <Link to="/privacy" className="hover:text-[#4F46E5]">Privacy Policy</Link>
             <Link to="/terms" className="hover:text-[#4F46E5]">Terms of Use</Link>
           </div>
-          <p className="text-xs text-[#64748B] dark:text-[#A1A1AA]">
-            &copy; {new Date().getFullYear()} Attendify. All rights reserved.
-          </p>
+          <div className="text-xs text-[#64748B] dark:text-[#A1A1AA] md:text-right space-y-1">
+            <p>&copy; {new Date().getFullYear()} Attendify. All rights reserved.</p>
+            <p>
+              Designed &amp; engineered by <strong className="text-[#0F172A] dark:text-[#FAFAFA]">Parth Deshmukh</strong>
+            </p>
+          </div>
         </div>
       </footer>
     </div>

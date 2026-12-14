@@ -1,7 +1,15 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
-import type { InstitutionSettings, Profile, Student, Teacher, UserRole } from '../types/database';
+import type {
+  HodDepartmentLink,
+  InstitutionSettings,
+  ParentStudentLink,
+  Profile,
+  Student,
+  Teacher,
+  UserRole,
+} from '../types/database';
 
 export interface StudentSignupPayload {
   fullName: string;
@@ -28,10 +36,18 @@ interface AuthContextValue {
   profile: Profile | null;
   teacher: Teacher | null;
   student: Student | null;
+  hodDepartments: HodDepartmentLink[];
+  parentLinks: ParentStudentLink[];
   settings: InstitutionSettings | null;
   loading: boolean;
   sessionExpired: boolean;
-  signIn: (email: string, password: string, rememberMe?: boolean) => Promise<{ error: string | null; role?: UserRole }>;
+  mfaFactorIdRequired: string | null;
+  signIn: (
+    email: string,
+    password: string,
+    rememberMe?: boolean
+  ) => Promise<{ error: string | null; role?: UserRole; mfaRequired?: boolean }>;
+  verifyMfaLogin: (code: string) => Promise<{ error: string | null; role?: UserRole }>;
   signUpStudent: (payload: StudentSignupPayload) => Promise<{ error: string | null; requiresEmailVerification?: boolean }>;
   acceptTeacherInvite: (payload: TeacherInviteSignupPayload) => Promise<{ error: string | null; requiresEmailVerification?: boolean }>;
   signOut: () => Promise<void>;
@@ -63,9 +79,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [teacher, setTeacher] = useState<Teacher | null>(null);
   const [student, setStudent] = useState<Student | null>(null);
+  const [hodDepartments, setHodDepartments] = useState<HodDepartmentLink[]>([]);
+  const [parentLinks, setParentLinks] = useState<ParentStudentLink[]>([]);
   const [settings, setSettings] = useState<InstitutionSettings | null>(null);
   const [loading, setLoading] = useState<boolean>(isSupabaseConfigured);
   const [sessionExpired, setSessionExpired] = useState<boolean>(false);
+  const [mfaFactorIdRequired, setMfaFactorIdRequired] = useState<string | null>(null);
 
   const loadUserContext = useCallback(async (currentUser: User | null) => {
     if (!isSupabaseConfigured) {
@@ -88,6 +107,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setProfile(null);
         setTeacher(null);
         setStudent(null);
+        setHodDepartments([]);
+        setParentLinks([]);
         return;
       }
 
@@ -108,17 +129,42 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           .maybeSingle();
         setTeacher((teacherData as Teacher | null) ?? null);
         setStudent(null);
+        setHodDepartments([]);
+        setParentLinks([]);
       } else if (typedProfile?.role === 'student') {
         const { data: studentData } = await supabase
           .from('students')
-          .select('*, course:courses(*), academic_year:academic_years(*), semester:semesters(*), division:divisions(*)')
+          .select('*, course:courses(*), academic_year:academic_years(*), semester:semesters(*), division:divisions(*), batch:batches(*)')
           .eq('profile_id', currentUser.id)
           .maybeSingle();
         setStudent((studentData as Student | null) ?? null);
         setTeacher(null);
+        setHodDepartments([]);
+        setParentLinks([]);
+      } else if (typedProfile?.role === 'hod') {
+        const { data: hodData } = await supabase
+          .from('hod_departments')
+          .select('*, department:departments(*)')
+          .eq('profile_id', currentUser.id);
+        setHodDepartments((hodData as HodDepartmentLink[] | null) ?? []);
+        setTeacher(null);
+        setStudent(null);
+        setParentLinks([]);
+      } else if (typedProfile?.role === 'parent') {
+        const { data: pData } = await supabase
+          .from('parent_student_links')
+          .select('*, student:students(*, course:courses(*), semester:semesters(*), division:divisions(*))')
+          .eq('parent_profile_id', currentUser.id)
+          .eq('verification_status', 'verified');
+        setParentLinks((pData as ParentStudentLink[] | null) ?? []);
+        setTeacher(null);
+        setStudent(null);
+        setHodDepartments([]);
       } else {
         setTeacher(null);
         setStudent(null);
+        setHodDepartments([]);
+        setParentLinks([]);
       }
     } finally {
       setLoading(false);
@@ -167,16 +213,37 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await loadUserContext(data.user ?? null);
   }, [loadUserContext]);
 
+  const recordLoginEvent = async (
+    userId: string,
+    email: string,
+    eventType: 'login' | 'logout' | 'password_reset' | 'mfa_verified'
+  ) => {
+    try {
+      await supabase.from('login_history').insert({
+        user_id: userId,
+        email: email.toLowerCase(),
+        event_type: eventType,
+        user_agent: typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 220) : null,
+      });
+      if (eventType === 'login' || eventType === 'mfa_verified') {
+        await supabase.from('profiles').update({ last_login_at: new Date().toISOString() }).eq('id', userId);
+      }
+    } catch {
+      // Non-fatal if migration 005 has not been applied yet
+    }
+  };
+
   const signIn = async (
     email: string,
     password: string,
     rememberMe = true
-  ): Promise<{ error: string | null; role?: UserRole }> => {
+  ): Promise<{ error: string | null; role?: UserRole; mfaRequired?: boolean }> => {
     if (!isSupabaseConfigured) {
       return { error: 'Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to .env.' };
     }
 
     setSessionExpired(false);
+    setMfaFactorIdRequired(null);
     localStorage.setItem('attendify-remember-me', rememberMe ? '1' : '0');
 
     const { data, error } = await supabase.auth.signInWithPassword({
@@ -189,6 +256,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (data.user) {
+      // Check if MFA (TOTP) is enrolled & required
+      const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+      if (aal?.nextLevel === 'aal2' && aal.currentLevel !== 'aal2') {
+        const { data: factors } = await supabase.auth.mfa.listFactors();
+        const verifiedTotp = factors?.totp?.find((f) => f.status === 'verified');
+        if (verifiedTotp) {
+          setMfaFactorIdRequired(verifiedTotp.id);
+          return { error: null, mfaRequired: true };
+        }
+      }
+
       const { data: profileData, error: profErr } = await supabase
         .from('profiles')
         .select('role, status')
@@ -206,11 +284,39 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { error: 'Your account has been disabled by your administrator.' };
       }
 
+      await recordLoginEvent(data.user.id, data.user.email ?? email, 'login');
       await loadUserContext(data.user);
       return { error: null, role: profileData.role as UserRole };
     }
 
     return { error: null };
+  };
+
+  const verifyMfaLogin = async (code: string): Promise<{ error: string | null; role?: UserRole }> => {
+    if (!mfaFactorIdRequired) return { error: 'No MFA challenge active.' };
+    const { data: challenge, error: chErr } = await supabase.auth.mfa.challenge({ factorId: mfaFactorIdRequired });
+    if (chErr || !challenge) return { error: chErr?.message ?? 'MFA challenge failed.' };
+
+    const { error: verErr } = await supabase.auth.mfa.verify({
+      factorId: mfaFactorIdRequired,
+      challengeId: challenge.id,
+      code: code.trim(),
+    });
+    if (verErr) return { error: verErr.message };
+
+    setMfaFactorIdRequired(null);
+    const { data: userData } = await supabase.auth.getUser();
+    if (!userData.user) return { error: 'Session verification failed.' };
+
+    const { data: profileData } = await supabase
+      .from('profiles')
+      .select('role')
+      .eq('id', userData.user.id)
+      .maybeSingle();
+
+    await recordLoginEvent(userData.user.id, userData.user.email ?? '', 'mfa_verified');
+    await loadUserContext(userData.user);
+    return { error: null, role: profileData?.role as UserRole | undefined };
   };
 
   const signUpStudent = async (payload: StudentSignupPayload) => {
@@ -295,6 +401,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const signOut = async () => {
     localStorage.setItem('attendify-manual-signout', '1');
     if (isSupabaseConfigured) {
+      if (user) {
+        await recordLoginEvent(user.id, user.email ?? '', 'logout');
+      }
       await supabase.auth.signOut();
     }
     setSession(null);
@@ -302,6 +411,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setProfile(null);
     setTeacher(null);
     setStudent(null);
+    setHodDepartments([]);
+    setParentLinks([]);
+    setMfaFactorIdRequired(null);
   };
 
   const sendPasswordReset = async (email: string) => {
@@ -319,6 +431,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return { error: 'Supabase is not configured.' };
     }
     const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (!error && user) {
+      await supabase.from('profiles').update({ must_change_password: false }).eq('id', user.id);
+      await recordLoginEvent(user.id, user.email ?? '', 'password_reset');
+      await loadUserContext(user);
+    }
     return { error: error ? mapFriendlyAuthError(error.message) : null };
   };
 
@@ -330,10 +447,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         profile,
         teacher,
         student,
+        hodDepartments,
+        parentLinks,
         settings,
         loading,
         sessionExpired,
+        mfaFactorIdRequired,
         signIn,
+        verifyMfaLogin,
         signUpStudent,
         acceptTeacherInvite,
         signOut,

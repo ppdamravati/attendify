@@ -1,13 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, FileSpreadsheet, Plus, Search, Upload, Edit3, Trash2, XCircle } from 'lucide-react';
+import { CheckCircle2, Download, FileSpreadsheet, KeyRound, Plus, Search, Upload, Edit3, Trash2, Users, XCircle } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { useToast } from '../../contexts/ToastContext';
 import { Modal } from '../../components/ui/Modal';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { TableSkeleton } from '../../components/ui/Skeleton';
 import { EmptyState } from '../../components/ui/EmptyState';
-import { parseCsvText, validateStudentCsvRows, type StudentCsvRow } from '../../utils/export';
-import type { AcademicYear, Course, Division, Semester, Student } from '../../types/database';
+import { exportToCsv, parseCsvText, validateStudentCsvRows, type StudentCsvRow } from '../../utils/export';
+import type { AcademicYear, Batch, Course, Division, Semester, Student } from '../../types/database';
 
 export function AdminStudentsPage() {
   const { showToast } = useToast();
@@ -16,6 +16,10 @@ export function AdminStudentsPage() {
   const [academicYears, setAcademicYears] = useState<AcademicYear[]>([]);
   const [semesters, setSemesters] = useState<Semester[]>([]);
   const [divisions, setDivisions] = useState<Division[]>([]);
+  const [batches, setBatches] = useState<Batch[]>([]);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkOpen, setBulkOpen] = useState(false);
+  const [bulkTarget, setBulkTarget] = useState({ semester_id: '', division_id: '', action: 'promote' as 'promote' | 'archive' });
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -32,6 +36,7 @@ export function AdminStudentsPage() {
     academic_year_id: '',
     semester_id: '',
     division_id: '',
+    batch_id: '',
     verification_status: 'verified' as 'pending' | 'verified' | 'rejected',
   });
   const [saving, setSaving] = useState(false);
@@ -51,21 +56,23 @@ export function AdminStudentsPage() {
 
   const loadData = useCallback(async () => {
     setLoading(true);
-    const [stRes, cRes, ayRes, sRes, dRes] = await Promise.all([
+    const [stRes, cRes, ayRes, sRes, dRes, bRes] = await Promise.all([
       supabase
         .from('students')
-        .select('*, course:courses(name, code), academic_year:academic_years(label), semester:semesters(name), division:divisions(name)')
+        .select('*, course:courses(name, code), academic_year:academic_years(label), semester:semesters(name), division:divisions(name), batch:batches(name)')
         .order('roll_number'),
       supabase.from('courses').select('*').order('name'),
       supabase.from('academic_years').select('*').order('label', { ascending: false }),
       supabase.from('semesters').select('*').order('semester_number'),
       supabase.from('divisions').select('*').order('name'),
+      supabase.from('batches').select('*').order('name'),
     ]);
     if (stRes.data) setStudents(stRes.data as Student[]);
     if (cRes.data) setCourses(cRes.data as Course[]);
     if (ayRes.data) setAcademicYears(ayRes.data as AcademicYear[]);
     if (sRes.data) setSemesters(sRes.data as Semester[]);
     if (dRes.data) setDivisions(dRes.data as Division[]);
+    if (bRes.data) setBatches(bRes.data as Batch[]);
     setLoading(false);
   }, []);
 
@@ -98,6 +105,7 @@ export function AdminStudentsPage() {
       academic_year_id: academicYears[0]?.id ?? '',
       semester_id: '',
       division_id: '',
+      batch_id: '',
       verification_status: 'verified',
     });
     setModalOpen(true);
@@ -114,6 +122,7 @@ export function AdminStudentsPage() {
       academic_year_id: st.academic_year_id,
       semester_id: st.semester_id,
       division_id: st.division_id,
+      batch_id: st.batch_id ?? '',
       verification_status: st.verification_status,
     });
     setModalOpen(true);
@@ -124,6 +133,7 @@ export function AdminStudentsPage() {
     setSaving(true);
     const payload = {
       ...form,
+      batch_id: form.batch_id || null,
       email: form.email.trim().toLowerCase(),
       full_name: form.full_name.trim(),
       roll_number: form.roll_number.trim(),
@@ -164,6 +174,50 @@ export function AdminStudentsPage() {
     }
     showToast(nextActive ? 'Student reactivated' : 'Student deactivated', { variant: 'info' });
     setConfirmDeactivate(null);
+    void loadData();
+  };
+
+  const handleResetPasswordEmail = async (student: Student) => {
+    const { error } = await supabase.auth.resetPasswordForEmail(student.email, {
+      redirectTo: `${window.location.origin}/reset-password`,
+    });
+    if (error) {
+      showToast('Password reset email failed', { message: error.message, variant: 'error' });
+      return;
+    }
+    showToast('Password reset link sent', { message: `Sent reset email to ${student.email}`, variant: 'success' });
+  };
+
+  const handleBulkSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (selectedIds.length === 0) return;
+    if (bulkTarget.action === 'archive') {
+      const { error } = await supabase
+        .from('students')
+        .update({ is_active: false, graduated_at: new Date().toISOString() })
+        .in('id', selectedIds);
+      if (error) {
+        showToast('Archive failed', { message: error.message, variant: 'error' });
+        return;
+      }
+      showToast(`Archived ${selectedIds.length} graduated student(s)`, { variant: 'info' });
+    } else {
+      if (!bulkTarget.semester_id || !bulkTarget.division_id) {
+        showToast('Select destination semester and division', { variant: 'warning' });
+        return;
+      }
+      const { error } = await supabase
+        .from('students')
+        .update({ semester_id: bulkTarget.semester_id, division_id: bulkTarget.division_id, batch_id: null })
+        .in('id', selectedIds);
+      if (error) {
+        showToast('Transfer/Promote failed', { message: error.message, variant: 'error' });
+        return;
+      }
+      showToast(`Updated ${selectedIds.length} student(s)`, { variant: 'success' });
+    }
+    setSelectedIds([]);
+    setBulkOpen(false);
     void loadData();
   };
 
@@ -243,6 +297,41 @@ export function AdminStudentsPage() {
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
+            onClick={() =>
+              exportToCsv(
+                'attendify-student-import-template',
+                ['full_name', 'email', 'roll_number', 'prn_number'],
+                [['Aarav Sharma', 'aarav@institution.edu', 'CS01', 'PRN2026001']]
+              )
+            }
+            className="btn-secondary text-xs"
+          >
+            <Download className="w-4 h-4" /> Template
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              exportToCsv(
+                'attendify-students-export',
+                ['Roll No', 'PRN', 'Full Name', 'Email', 'Course', 'Semester', 'Division', 'Status'],
+                filteredStudents.map((s) => [
+                  s.roll_number,
+                  s.prn_number,
+                  s.full_name,
+                  s.email,
+                  s.course?.code ?? '',
+                  s.semester?.name ?? '',
+                  s.division?.name ?? '',
+                  s.is_active ? 'Active' : 'Inactive',
+                ])
+              )
+            }
+            className="btn-secondary text-xs"
+          >
+            <FileSpreadsheet className="w-4 h-4" /> Export
+          </button>
+          <button
+            type="button"
             onClick={() => {
               setCsvPreview(null);
               setCsvModalOpen(true);
@@ -282,6 +371,18 @@ export function AdminStudentsPage() {
           <option value="pending">Pending Verification</option>
           <option value="rejected">Rejected</option>
         </select>
+        {selectedIds.length > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              setBulkTarget({ semester_id: semesters[0]?.id ?? '', division_id: divisions[0]?.id ?? '', action: 'promote' });
+              setBulkOpen(true);
+            }}
+            className="btn-primary text-xs"
+          >
+            <Users className="w-4 h-4" /> Bulk Manage ({selectedIds.length})
+          </button>
+        )}
       </div>
 
       {loading ? (
@@ -297,6 +398,16 @@ export function AdminStudentsPage() {
             <table className="w-full text-left text-sm">
               <thead className="bg-slate-50 dark:bg-slate-800/50 text-xs uppercase text-[#64748B]">
                 <tr>
+                  <th className="px-4 py-3">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all students"
+                      checked={selectedIds.length > 0 && selectedIds.length === filteredStudents.length}
+                      onChange={(e) =>
+                        setSelectedIds(e.target.checked ? filteredStudents.map((s) => s.id) : [])
+                      }
+                    />
+                  </th>
                   <th className="px-5 py-3">Roll / PRN</th>
                   <th className="px-5 py-3">Student</th>
                   <th className="px-5 py-3">Class</th>
@@ -308,6 +419,18 @@ export function AdminStudentsPage() {
               <tbody className="divide-y divide-[#E2E8F0] dark:divide-slate-800">
                 {filteredStudents.map((st) => (
                   <tr key={st.id} className={!st.is_active ? 'opacity-60' : ''}>
+                    <td className="px-4 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${st.full_name}`}
+                        checked={selectedIds.includes(st.id)}
+                        onChange={(e) =>
+                          setSelectedIds((prev) =>
+                            e.target.checked ? [...prev, st.id] : prev.filter((id) => id !== st.id)
+                          )
+                        }
+                      />
+                    </td>
                     <td className="px-5 py-3">
                       <p className="font-mono font-semibold text-xs">{st.roll_number}</p>
                       <p className="text-[11px] text-[#64748B]">{st.prn_number}</p>
@@ -318,6 +441,7 @@ export function AdminStudentsPage() {
                     </td>
                     <td className="px-5 py-3 text-xs text-[#64748B]">
                       {st.course?.code} &middot; {st.semester?.name} &middot; {st.division?.name}
+                      {st.batch?.name ? ` (${st.batch.name})` : ''}
                     </td>
                     <td className="px-5 py-3">
                       <StatusBadge status={st.verification_status} />
@@ -354,6 +478,14 @@ export function AdminStudentsPage() {
                           className="p-1.5 rounded-lg text-[#64748B] hover:bg-slate-100 dark:hover:bg-slate-800"
                         >
                           <Edit3 className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleResetPasswordEmail(st)}
+                          title="Send password reset link"
+                          className="p-1.5 rounded-lg text-[#4F46E5] hover:bg-indigo-50 dark:hover:bg-indigo-950/40"
+                        >
+                          <KeyRound className="w-4 h-4" />
                         </button>
                         <button
                           type="button"
@@ -492,19 +624,38 @@ export function AdminStudentsPage() {
               </select>
             </div>
           </div>
-          <div>
-            <label className="block text-xs font-semibold mb-1">Verification Status</label>
-            <select
-              value={form.verification_status}
-              onChange={(e) =>
-                setForm((f) => ({ ...f, verification_status: e.target.value as 'pending' | 'verified' | 'rejected' }))
-              }
-              className="input-field"
-            >
-              <option value="verified">Verified</option>
-              <option value="pending">Pending</option>
-              <option value="rejected">Rejected</option>
-            </select>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold mb-1">Practical Batch (Optional)</label>
+              <select
+                value={form.batch_id}
+                onChange={(e) => setForm((f) => ({ ...f, batch_id: e.target.value }))}
+                className="input-field"
+              >
+                <option value="">No Specific Batch</option>
+                {batches
+                  .filter((b) => !form.division_id || b.division_id === form.division_id)
+                  .map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Verification Status</label>
+              <select
+                value={form.verification_status}
+                onChange={(e) =>
+                  setForm((f) => ({ ...f, verification_status: e.target.value as 'pending' | 'verified' | 'rejected' }))
+                }
+                className="input-field"
+              >
+                <option value="verified">Verified</option>
+                <option value="pending">Pending</option>
+                <option value="rejected">Rejected</option>
+              </select>
+            </div>
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <button type="button" onClick={() => setModalOpen(false)} className="btn-secondary">
@@ -513,6 +664,54 @@ export function AdminStudentsPage() {
             <button type="submit" disabled={saving} className="btn-primary">
               {saving ? 'Saving...' : 'Save Student'}
             </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Bulk Promote / Transfer / Archive Modal */}
+      <Modal
+        isOpen={bulkOpen}
+        onClose={() => setBulkOpen(false)}
+        title={`Bulk Manage ${selectedIds.length} Student(s)`}
+      >
+        <form onSubmit={handleBulkSubmit} className="space-y-4">
+          <select
+            value={bulkTarget.action}
+            onChange={(e) => setBulkTarget((b) => ({ ...b, action: e.target.value as 'promote' | 'archive' }))}
+            className="input-field"
+          >
+            <option value="promote">Promote Semester / Transfer Division</option>
+            <option value="archive">Archive Graduated Students</option>
+          </select>
+          {bulkTarget.action === 'promote' && (
+            <div className="grid grid-cols-2 gap-3">
+              <select
+                value={bulkTarget.semester_id}
+                onChange={(e) => setBulkTarget((b) => ({ ...b, semester_id: e.target.value, division_id: '' }))}
+                className="input-field"
+              >
+                <option value="">Target Semester</option>
+                {semesters.map((s) => (
+                  <option key={s.id} value={s.id}>{s.name}</option>
+                ))}
+              </select>
+              <select
+                value={bulkTarget.division_id}
+                onChange={(e) => setBulkTarget((b) => ({ ...b, division_id: e.target.value }))}
+                className="input-field"
+              >
+                <option value="">Target Division</option>
+                {divisions
+                  .filter((d) => !bulkTarget.semester_id || d.semester_id === bulkTarget.semester_id)
+                  .map((d) => (
+                    <option key={d.id} value={d.id}>{d.name}</option>
+                  ))}
+              </select>
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setBulkOpen(false)} className="btn-secondary">Cancel</button>
+            <button type="submit" className="btn-primary">Apply Changes</button>
           </div>
         </form>
       </Modal>

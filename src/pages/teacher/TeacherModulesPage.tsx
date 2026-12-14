@@ -134,7 +134,7 @@ export function TeacherClassesPage() {
 }
 
 export function TeacherHistoryPage() {
-  const { teacher } = useAuth();
+  const { teacher, settings } = useAuth();
   const { showToast } = useToast();
   const [sessions, setSessions] = useState<AttendanceSession[]>([]);
   const [loading, setLoading] = useState(true);
@@ -144,6 +144,15 @@ export function TeacherHistoryPage() {
   const [newStatus, setNewStatus] = useState<AttendanceStatus>('present');
   const [reason, setReason] = useState('');
   const [savingCorrection, setSavingCorrection] = useState(false);
+
+  const editWindowMinutes = settings?.attendance_edit_window_minutes ?? 1440;
+  const lockHours = settings?.attendance_lock_hours ?? 72;
+  const isSelectedSessionInWindow = Boolean(
+    selectedSession?.submitted_at &&
+      selectedSession.submission_status !== 'locked' &&
+      Date.now() - new Date(selectedSession.submitted_at).getTime() <=
+        Math.min(editWindowMinutes * 60 * 1000, lockHours * 3600 * 1000)
+  );
 
   const loadSessions = useCallback(async () => {
     if (!teacher) return;
@@ -183,17 +192,31 @@ export function TeacherHistoryPage() {
       return;
     }
     setSavingCorrection(true);
-    const { error } = await supabase.rpc('submit_teacher_correction', {
-      p_record_id: correctTarget.id,
-      p_updated_status: newStatus,
-      p_reason: reason.trim(),
-    });
-    setSavingCorrection(false);
-    if (error) {
-      showToast('Correction failed', { message: error.message, variant: 'error' });
-      return;
+    if (isSelectedSessionInWindow) {
+      const { error } = await supabase.rpc('update_session_attendance_within_window', {
+        p_record_id: correctTarget.id,
+        p_new_status: newStatus,
+        p_reason: reason.trim(),
+      });
+      setSavingCorrection(false);
+      if (error) {
+        showToast('Edit failed', { message: error.message, variant: 'error' });
+        return;
+      }
+      showToast('Attendance updated directly (within edit window)', { variant: 'success' });
+    } else {
+      const { error } = await supabase.rpc('submit_teacher_correction', {
+        p_record_id: correctTarget.id,
+        p_updated_status: newStatus,
+        p_reason: reason.trim(),
+      });
+      setSavingCorrection(false);
+      if (error) {
+        showToast('Correction failed', { message: error.message, variant: 'error' });
+        return;
+      }
+      showToast('Correction recorded in audit log', { variant: 'success' });
     }
-    showToast('Correction recorded', { variant: 'success' });
     setCorrectTarget(null);
     setReason('');
     if (selectedSession) void openSessionDetail(selectedSession);
@@ -249,7 +272,11 @@ export function TeacherHistoryPage() {
         isOpen={Boolean(selectedSession)}
         onClose={() => setSelectedSession(null)}
         title={`${selectedSession?.subject?.code ?? ''} — ${formatDateDisplay(selectedSession?.session_date ?? '')}`}
-        subtitle={`${selectedSession?.division?.name ?? ''} • Audited correction controls`}
+        subtitle={`${selectedSession?.division?.name ?? ''} • ${
+          isSelectedSessionInWindow
+            ? `Direct Edit Window Active (${editWindowMinutes}m)`
+            : 'Locked / Past Window — Audited Correction'
+        }`}
         maxWidthClass="max-w-2xl"
       >
         <div className="divide-y divide-[#E2E8F0] dark:divide-[#3F3F46]">
@@ -278,7 +305,11 @@ export function TeacherHistoryPage() {
         </div>
       </Modal>
 
-      <Modal isOpen={Boolean(correctTarget)} onClose={() => setCorrectTarget(null)} title="Attendance Correction">
+      <Modal
+        isOpen={Boolean(correctTarget)}
+        onClose={() => setCorrectTarget(null)}
+        title={isSelectedSessionInWindow ? 'Direct Edit (Within Window)' : 'Audited Attendance Correction'}
+      >
         <form onSubmit={handleSubmitCorrection} className="space-y-4">
           <p className="text-xs text-[#64748B]">
             Changing status for <strong>{correctTarget?.student?.full_name}</strong> (Current: <strong className="uppercase">{correctTarget?.status}</strong>)

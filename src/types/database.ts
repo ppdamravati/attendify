@@ -1,4 +1,4 @@
-export type UserRole = 'admin' | 'teacher' | 'student';
+export type UserRole = 'admin' | 'teacher' | 'student' | 'hod' | 'parent';
 export type AccountStatus = 'active' | 'inactive' | 'suspended';
 export type TeacherApprovalStatus = 'pending' | 'approved' | 'rejected';
 export type StudentVerificationStatus = 'pending' | 'verified' | 'rejected';
@@ -8,6 +8,10 @@ export type TimetableStatus = 'scheduled' | 'cancelled' | 'rescheduled';
 export type CorrectionApprovalStatus = 'pending' | 'under_review' | 'approved' | 'rejected';
 export type LatePolicy = 'count_as_present' | 'count_as_half' | 'count_as_absent';
 export type ApprovedLeavePolicy = 'count_as_present' | 'exclude_from_total';
+export type LeaveType = 'medical' | 'personal' | 'emergency' | 'college_event' | 'sports_cultural';
+export type LeaveStatus = 'pending' | 'under_review' | 'approved' | 'rejected' | 'cancelled';
+export type FineMethod = 'fixed_per_missed' | 'per_percentage_below' | 'subject_fixed' | 'slab';
+export type FineAssessmentStatus = 'estimated' | 'approved' | 'partially_paid' | 'paid' | 'waived' | 'disputed' | 'rejected';
 
 export interface NotificationPreferences {
   email_shortage: boolean;
@@ -24,6 +28,8 @@ export interface Profile {
   avatar_url: string | null;
   phone: string | null;
   status: AccountStatus;
+  must_change_password?: boolean;
+  last_login_at?: string | null;
   notification_preferences?: NotificationPreferences;
   created_at: string;
   updated_at: string;
@@ -84,6 +90,16 @@ export interface Division {
   semester?: Semester;
 }
 
+export interface Batch {
+  id: string;
+  division_id: string;
+  name: string;
+  capacity: number;
+  created_at: string;
+  updated_at: string;
+  division?: Division;
+}
+
 export interface Teacher {
   id: string;
   profile_id: string;
@@ -94,6 +110,8 @@ export interface Teacher {
   approved_by: string | null;
   approved_at: string | null;
   is_active: boolean;
+  can_approve_leaves?: boolean;
+  can_edit_within_window?: boolean;
   created_at: string;
   updated_at: string;
   profile?: Profile;
@@ -125,6 +143,8 @@ export interface Student {
   academic_year_id: string;
   semester_id: string;
   division_id: string;
+  batch_id?: string | null;
+  graduation_status?: 'enrolled' | 'graduated' | 'archived';
   verification_status: StudentVerificationStatus;
   is_active: boolean;
   avatar_url: string | null;
@@ -135,6 +155,7 @@ export interface Student {
   academic_year?: AcademicYear;
   semester?: Semester;
   division?: Division;
+  batch?: Batch;
 }
 
 export interface Subject {
@@ -199,20 +220,25 @@ export interface TimeSlot {
 export interface TimetableEntry {
   id: string;
   division_id: string;
+  batch_id?: string | null;
   subject_id: string;
   teacher_id: string;
+  substitute_teacher_id?: string | null;
   time_slot_id: string;
   day_of_week: number;
   room_number: string;
   lecture_type: LectureType;
   status: TimetableStatus;
+  is_extra_lecture?: boolean;
   rescheduled_date: string | null;
   notes: string | null;
   created_at: string;
   updated_at: string;
   division?: Division;
+  batch?: Batch;
   subject?: Subject;
   teacher?: Teacher;
+  substitute_teacher?: Teacher;
   time_slot?: TimeSlot;
 }
 
@@ -221,6 +247,7 @@ export interface AttendanceSession {
   teacher_id: string;
   subject_id: string;
   division_id: string;
+  batch_id?: string | null;
   academic_year_id: string;
   semester_id: string;
   session_date: string;
@@ -229,11 +256,13 @@ export interface AttendanceSession {
   topic_covered: string | null;
   submission_status: 'submitted' | 'locked';
   submitted_at: string;
+  last_edited_at?: string | null;
   created_at: string;
   updated_at: string;
   teacher?: Teacher;
   subject?: Subject;
   division?: Division;
+  batch?: Batch;
   time_slot?: TimeSlot;
   academic_year?: AcademicYear;
   semester?: Semester;
@@ -256,6 +285,7 @@ export interface AttendanceDraft {
   teacher_id: string;
   subject_id: string;
   division_id: string;
+  batch_id?: string | null;
   academic_year_id: string;
   semester_id: string;
   session_date: string;
@@ -292,6 +322,156 @@ export interface AttendanceCorrection {
   requester?: Profile;
 }
 
+export interface LeaveApplication {
+  id: string;
+  student_id: string;
+  leave_type: LeaveType;
+  start_date: string;
+  end_date: string;
+  reason: string;
+  document_url: string | null;
+  status: LeaveStatus;
+  reviewed_by: string | null;
+  reviewer_remarks: string | null;
+  reviewed_at: string | null;
+  created_at: string;
+  updated_at: string;
+  student?: Student;
+}
+
+export interface FineSlab {
+  min_pct: number;
+  max_pct: number;
+  amount: number;
+}
+
+export interface FinePolicy {
+  id: string;
+  name: string;
+  calculation_method: FineMethod;
+  amount_per_unit: number;
+  slabs: FineSlab[];
+  max_fine_limit: number | null;
+  grace_percentage: number;
+  is_active: boolean;
+  approved_by: string | null;
+  approved_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FineAssessment {
+  id: string;
+  student_id: string;
+  subject_id: string | null;
+  policy_id: string | null;
+  required_percentage: number;
+  actual_percentage: number;
+  shortage_lectures: number;
+  estimated_amount: number;
+  assessed_amount: number;
+  waived_amount: number;
+  paid_amount: number;
+  status: FineAssessmentStatus;
+  waiver_reason: string | null;
+  dispute_reason: string | null;
+  approved_by: string | null;
+  approved_at: string | null;
+  created_at: string;
+  updated_at: string;
+  student?: Student;
+  subject?: Subject;
+  policy?: FinePolicy;
+}
+
+export interface FinePayment {
+  id: string;
+  assessment_id: string;
+  student_id: string;
+  amount: number;
+  payment_method: 'manual_cash' | 'manual_upi' | 'manual_bank' | 'waiver';
+  receipt_number: string;
+  recorded_by: string | null;
+  notes: string | null;
+  paid_at: string;
+  student?: Student;
+}
+
+export interface Announcement {
+  id: string;
+  title: string;
+  body: string;
+  priority: 'low' | 'normal' | 'high' | 'urgent';
+  target_scope: 'all' | 'students' | 'teachers' | 'department' | 'course' | 'semester' | 'division' | 'individual';
+  target_department_id: string | null;
+  target_course_id: string | null;
+  target_semester_id: string | null;
+  target_division_id: string | null;
+  target_user_id: string | null;
+  publish_at: string;
+  expires_at: string | null;
+  created_by: string | null;
+  created_at: string;
+}
+
+export interface QrAttendanceToken {
+  id: string;
+  teacher_id: string;
+  subject_id: string;
+  division_id: string;
+  batch_id: string | null;
+  academic_year_id: string;
+  semester_id: string;
+  session_date: string;
+  time_slot_id: string;
+  lecture_type: LectureType;
+  token_code: string;
+  short_pin: string;
+  expires_at: string;
+  is_active: boolean;
+  finalized_session_id: string | null;
+  created_at: string;
+  subject?: Subject;
+  division?: Division;
+}
+
+export interface QrCheckin {
+  id: string;
+  qr_token_id: string;
+  student_id: string;
+  checked_in_at: string;
+  student?: Student;
+}
+
+export interface HodDepartmentLink {
+  id: string;
+  profile_id: string;
+  department_id: string;
+  created_at: string;
+  profile?: Profile;
+  department?: Department;
+}
+
+export interface ParentStudentLink {
+  id: string;
+  parent_profile_id: string;
+  student_id: string;
+  relationship: string;
+  verification_status: 'pending' | 'verified' | 'revoked';
+  created_at: string;
+  parent?: Profile;
+  student?: Student;
+}
+
+export interface LoginHistoryItem {
+  id: string;
+  user_id: string;
+  email: string;
+  event_type: 'login' | 'logout' | 'password_reset' | 'mfa_verified';
+  user_agent: string | null;
+  created_at: string;
+}
+
 export interface NotificationItem {
   id: string;
   user_id: string;
@@ -321,12 +501,24 @@ export interface InstitutionSettings {
   institution_code: string;
   logo_url?: string | null;
   min_attendance_percentage: number;
+  min_subject_attendance_percentage?: number;
+  min_theory_percentage?: number;
+  min_practical_percentage?: number;
   warning_threshold_percentage: number;
+  grace_attendance_percentage?: number;
+  attendance_edit_window_minutes?: number;
+  attendance_lock_hours?: number;
   late_policy: LatePolicy;
   approved_leave_policy?: ApprovedLeavePolicy;
   working_days?: number[];
   default_lecture_duration_minutes?: number;
+  date_format?: string;
+  report_header_text?: string | null;
   report_footer_text?: string | null;
+  enable_parent_portal?: boolean;
+  enable_hod_portal?: boolean;
+  enable_qr_attendance?: boolean;
+  enable_fine_module?: boolean;
   require_correction_approval: boolean;
   allow_student_self_registration: boolean;
   timezone: string;
@@ -365,5 +557,13 @@ export interface ProfileChangeRequest {
   requested_changes: Record<string, string>;
   reason: string;
   status: 'pending' | 'approved' | 'rejected';
+  created_at: string;
+}
+
+export interface BackupLog {
+  id: string;
+  triggered_by: string | null;
+  backup_type: 'manual_json' | 'scheduled' | 'archive';
+  record_summary: Record<string, number>;
   created_at: string;
 }

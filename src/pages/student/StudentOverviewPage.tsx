@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   Clock,
   Flame,
+  Megaphone,
   TrendingUp,
   XCircle,
 } from 'lucide-react';
@@ -17,6 +18,7 @@ import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { CardSkeleton, TableSkeleton } from '../../components/ui/Skeleton';
 import { StatusBadge } from '../../components/ui/StatusBadge';
+import { assessAttendanceRisk } from '../../utils/intelligence';
 import {
   calculateAttendancePercentage,
   calculateSmartRecovery,
@@ -31,6 +33,7 @@ import {
 } from '../../utils/attendance';
 import type {
   AcademicCalendarEvent,
+  Announcement,
   AttendanceRecord,
   StudentSubjectStat,
   TimetableEntry,
@@ -42,6 +45,8 @@ export function StudentOverviewPage() {
   const [records, setRecords] = useState<AttendanceRecord[]>([]);
   const [todayLectures, setTodayLectures] = useState<TimetableEntry[]>([]);
   const [calendarEvents, setCalendarEvents] = useState<AcademicCalendarEvent[]>([]);
+  const [announcements, setAnnouncements] = useState<Announcement[]>([]);
+  const [lastUpdated, setLastUpdated] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [showStreaks, setShowStreaks] = useState(true);
 
@@ -54,7 +59,7 @@ export function StudentOverviewPage() {
     const dayOfWeek = getCurrentDayOfWeekInKolkata();
     const today = getTodayInKolkata();
 
-    const [statsRes, recRes, ttRes, calRes] = await Promise.all([
+    const [statsRes, recRes, ttRes, calRes, annRes] = await Promise.all([
       supabase.rpc('get_student_subject_stats', { p_student_id: student.id }),
       supabase
         .from('attendance_records')
@@ -76,6 +81,11 @@ export function StudentOverviewPage() {
         .gte('event_date', today)
         .order('event_date')
         .limit(4),
+      supabase
+        .from('announcements')
+        .select('*')
+        .order('publish_at', { ascending: false })
+        .limit(5),
     ]);
 
     if (statsRes.data) setSubjectStats(statsRes.data as StudentSubjectStat[]);
@@ -88,6 +98,21 @@ export function StudentOverviewPage() {
       );
     }
     if (calRes.data) setCalendarEvents(calRes.data as AcademicCalendarEvent[]);
+    if (annRes.data) {
+      const nowIso = new Date().toISOString();
+      setAnnouncements(
+        (annRes.data as Announcement[]).filter(
+          (a) =>
+            (!a.expires_at || a.expires_at > nowIso) &&
+            (a.target_scope === 'all' ||
+              a.target_scope === 'students' ||
+              a.target_division_id === student.division_id ||
+              a.target_semester_id === student.semester_id ||
+              a.target_course_id === student.course_id)
+        )
+      );
+    }
+    setLastUpdated(new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' }));
     setLoading(false);
   }, [student]);
 
@@ -119,14 +144,47 @@ export function StudentOverviewPage() {
     const pct = calculateAttendancePercentage(effective, conducted);
     const belowMin = subjectStats.filter((s) => Number(s.total_conducted) > 0 && Number(s.percentage) < minThreshold);
     const health = getAttendanceHealth(pct, minThreshold, warningThreshold, conducted);
+
+    const plannedKnown = subjectStats.length > 0 && subjectStats.every((s) => s.total_planned_lectures !== null);
+    const remainingScheduled = plannedKnown
+      ? Math.max(0, subjectStats.reduce((sum, s) => sum + (s.total_planned_lectures ?? 0), 0) - conducted)
+      : null;
+
+    const risk = assessAttendanceRisk(pct, minThreshold, conducted, remainingScheduled, effective);
+
+    const theoryList = records.filter((r) => r.session?.lecture_type === 'Theory' || r.session?.lecture_type === 'Tutorial');
+    const practicalList = records.filter((r) => r.session?.lecture_type === 'Practical');
+    const calcTypePct = (arr: AttendanceRecord[]) => {
+      if (arr.length === 0) return null;
+      const att = arr.filter((r) => r.status === 'present' || r.status === 'late' || r.status === 'approved_leave').length;
+      return calculateAttendancePercentage(att, arr.length);
+    };
+
+    const todayStr = getTodayInKolkata();
+    const todayMarks = records.filter((r) => r.session?.session_date === todayStr);
+
     const calc = calculateSmartRecovery({
       attended: effective,
       totalConducted: conducted,
       targetPercentage: minThreshold,
+      remainingLectures: remainingScheduled,
       latePolicy: 'count_as_present',
     });
-    return { conducted, effective, absent, pct, belowMin, health, calc };
-  }, [subjectStats, minThreshold, warningThreshold]);
+    return {
+      conducted,
+      effective,
+      absent,
+      pct,
+      belowMin,
+      health,
+      risk,
+      remainingScheduled,
+      theoryPct: calcTypePct(theoryList),
+      practicalPct: calcTypePct(practicalList),
+      todayMarks,
+      calc,
+    };
+  }, [subjectStats, records, minThreshold, warningThreshold]);
 
   const nextLecture = useMemo(() => {
     const nowHHMM = getCurrentTimeHHMMInKolkata();
@@ -204,20 +262,33 @@ export function StudentOverviewPage() {
           <p className="text-xs text-[#64748B] dark:text-[#A1A1AA] mt-0.5">
             Roll: <span className="font-mono font-semibold">{student?.roll_number}</span> &middot; PRN:{' '}
             <span className="font-mono font-semibold">{student?.prn_number}</span> &middot; {student?.course?.code}
+            {lastUpdated && ` • Updated ${lastUpdated} IST`}
           </p>
         </div>
 
         <div className="flex flex-wrap gap-2">
+          <Link to="/student/qr-checkin" className="btn-secondary">QR Check-In</Link>
+          <Link to="/student/eligibility" className="btn-secondary">Eligibility</Link>
+          <Link to="/student/fines" className="btn-secondary">Fines</Link>
           <Link to="/student/calculator" className="btn-secondary">
-            <Calculator className="w-4 h-4" />
-            Predictor
+            <Calculator className="w-4 h-4" /> Predictor
           </Link>
           <Link to="/student/recovery" className="btn-primary">
-            <TrendingUp className="w-4 h-4" />
-            Recovery Plan
+            <TrendingUp className="w-4 h-4" /> Recovery Plan
           </Link>
         </div>
       </div>
+
+      {/* Institutional Announcements */}
+      {announcements.length > 0 && (
+        <div className="card-surface p-4 border-l-4 border-l-[#4F46E5] flex items-start gap-3">
+          <Megaphone className="w-5 h-5 text-[#4F46E5] shrink-0 mt-0.5" />
+          <div className="text-xs space-y-1">
+            <p className="font-semibold text-sm">{announcements[0].title}</p>
+            <p className="text-[#64748B] dark:text-[#A1A1AA]">{announcements[0].body}</p>
+          </div>
+        </div>
+      )}
 
       {/* Primary Attendance Hero Card + Next Lecture Countdown */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
@@ -258,24 +329,20 @@ export function StudentOverviewPage() {
           <div className="flex-1 space-y-3 text-center sm:text-left">
             <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
               <StatusBadge status={totals.health.tier} label={totals.health.label} />
+              <span className={`inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-semibold border ${totals.risk.colorClass}`}>
+                {totals.risk.label}
+              </span>
               <span className="text-xs text-[#64748B] dark:text-[#A1A1AA]">
-                {totals.effective} / {totals.conducted} lectures attended
+                {totals.effective} / {totals.conducted} attended
               </span>
             </div>
-            <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">{totals.health.description}</p>
-            {totals.conducted > 0 && (
-              <div className="flex flex-wrap justify-center sm:justify-start gap-4 text-xs pt-1">
-                {totals.pct < minThreshold ? (
-                  <span className="font-semibold text-[#DC2626]">
-                    Attend {totals.calc.minConsecutiveNeeded ?? 'N/A'} consecutive lectures to reach {minThreshold}%
-                  </span>
-                ) : (
-                  <span className="font-semibold text-[#059669]">
-                    Safe buffer: {totals.calc.maxConsecutiveCanMiss ?? 'Unlimited'} lecture(s) can be missed
-                  </span>
-                )}
-              </div>
-            )}
+            <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">{totals.risk.suggestion}</p>
+            <div className="flex flex-wrap justify-center sm:justify-start gap-4 text-xs pt-1 text-[#64748B] tabular-metrics">
+              <span>Theory: <strong>{totals.theoryPct !== null ? `${totals.theoryPct}%` : '--'}</strong></span>
+              <span>Practical: <strong>{totals.practicalPct !== null ? `${totals.practicalPct}%` : '--'}</strong></span>
+              <span>Remaining: <strong>{totals.remainingScheduled ?? 'Not configured'}</strong></span>
+              <span>Today: <strong>{totals.todayMarks.length} marked</strong></span>
+            </div>
           </div>
         </div>
 

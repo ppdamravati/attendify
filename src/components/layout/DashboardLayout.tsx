@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Link, NavLink, useNavigate } from 'react-router-dom';
 import {
+  Activity,
+  Award,
   Bell,
   BookOpen,
   Building2,
@@ -11,8 +13,11 @@ import {
   ChevronRight,
   ClipboardCheck,
   Clock,
+  CreditCard,
+  DatabaseBackup,
   Download,
   FileBarChart2,
+  FileCheck2,
   GitPullRequest,
   GraduationCap,
   History,
@@ -20,8 +25,10 @@ import {
   Layers,
   LayoutDashboard,
   LogOut,
+  Megaphone,
   Menu,
   Moon,
+  QrCode,
   ScrollText,
   Search,
   Settings,
@@ -51,12 +58,15 @@ interface NavItem {
 const TEACHER_NAV: NavItem[] = [
   { label: 'Overview', to: '/teacher/dashboard', icon: LayoutDashboard, end: true },
   { label: 'Take Attendance', to: '/teacher/take-attendance', icon: ClipboardCheck },
+  { label: 'QR Attendance', to: '/teacher/qr-attendance', icon: QrCode },
+  { label: 'Class Analytics', to: '/teacher/analytics', icon: Activity },
   { label: 'My Subjects', to: '/teacher/subjects', icon: BookOpen },
   { label: 'My Classes', to: '/teacher/classes', icon: Users },
   { label: 'Schedule', to: '/teacher/timetable', icon: CalendarDays },
   { label: 'History', to: '/teacher/history', icon: History },
-  { label: 'Reports', to: '/teacher/reports', icon: FileBarChart2 },
+  { label: 'Leave Requests', to: '/teacher/leaves', icon: FileCheck2 },
   { label: 'Corrections', to: '/teacher/corrections', icon: GitPullRequest },
+  { label: 'Reports', to: '/teacher/reports', icon: FileBarChart2 },
   { label: 'Notifications', to: '/teacher/notifications', icon: Bell },
   { label: 'Profile', to: '/teacher/profile', icon: User },
   { label: 'Settings', to: '/teacher/settings', icon: Settings },
@@ -69,6 +79,10 @@ const STUDENT_NAV: NavItem[] = [
   { label: 'Timetable', to: '/student/timetable', icon: CalendarDays },
   { label: 'Calculator', to: '/student/calculator', icon: Calculator },
   { label: 'Recovery Plan', to: '/student/recovery', icon: TrendingUp },
+  { label: 'Exam Eligibility', to: '/student/eligibility', icon: Award },
+  { label: 'Fines & Dues', to: '/student/fines', icon: CreditCard },
+  { label: 'Leave Requests', to: '/student/leaves', icon: FileCheck2 },
+  { label: 'QR Check-In', to: '/student/qr-checkin', icon: QrCode },
   { label: 'Corrections', to: '/student/corrections', icon: GitPullRequest },
   { label: 'Notifications', to: '/student/notifications', icon: Bell },
   { label: 'Profile', to: '/student/profile', icon: User },
@@ -83,19 +97,41 @@ const ADMIN_NAV: NavItem[] = [
   { label: 'Courses', to: '/admin/courses', icon: BookOpen },
   { label: 'Academic Years', to: '/admin/academic-years', icon: Calendar },
   { label: 'Semesters', to: '/admin/semesters', icon: Layers },
-  { label: 'Divisions', to: '/admin/divisions', icon: Users },
+  { label: 'Divisions & Batches', to: '/admin/divisions', icon: Users },
   { label: 'Subjects', to: '/admin/subjects', icon: ClipboardCheck },
   { label: 'Allocations', to: '/admin/allocations', icon: ShieldCheck },
   { label: 'Time Slots', to: '/admin/time-slots', icon: Clock },
   { label: 'Timetable', to: '/admin/timetable', icon: CalendarDays },
   { label: 'Academic Calendar', to: '/admin/calendar', icon: Calendar },
+  { label: 'Fine Management', to: '/admin/fines', icon: CreditCard },
+  { label: 'Leave Requests', to: '/admin/leaves', icon: FileCheck2 },
+  { label: 'Announcements', to: '/admin/announcements', icon: Megaphone },
+  { label: 'HOD & Parent Portals', to: '/admin/portals', icon: Users },
   { label: 'Reports', to: '/admin/reports', icon: FileBarChart2 },
   { label: 'Corrections', to: '/admin/corrections', icon: GitPullRequest },
+  { label: 'Backups & Data', to: '/admin/backups', icon: DatabaseBackup },
   { label: 'Activity Logs', to: '/admin/logs', icon: ScrollText },
   { label: 'Settings', to: '/admin/settings', icon: Settings },
 ];
 
-// Dedicated 5-tab mobile bottom bars per Sections 9 & 10
+const HOD_NAV: NavItem[] = [
+  { label: 'Department Overview', to: '/hod/dashboard', icon: LayoutDashboard, end: true },
+  { label: 'Corrections & Leaves', to: '/hod/reviews', icon: GitPullRequest },
+  { label: 'Department Reports', to: '/hod/reports', icon: FileBarChart2 },
+  { label: 'Announcements', to: '/hod/announcements', icon: Megaphone },
+  { label: 'Notifications', to: '/hod/notifications', icon: Bell },
+  { label: 'Profile', to: '/hod/profile', icon: User },
+  { label: 'Settings', to: '/hod/settings', icon: Settings },
+];
+
+const PARENT_NAV: NavItem[] = [
+  { label: 'Student Summary', to: '/parent/dashboard', icon: LayoutDashboard, end: true },
+  { label: 'Fines & Leaves', to: '/parent/fines-leaves', icon: CreditCard },
+  { label: 'Notifications', to: '/parent/notifications', icon: Bell },
+  { label: 'Profile', to: '/parent/profile', icon: User },
+  { label: 'Settings', to: '/parent/settings', icon: Settings },
+];
+
 const STUDENT_BOTTOM_NAV: NavItem[] = [
   { label: 'Home', to: '/student/dashboard', icon: Home, end: true },
   { label: 'Attendance', to: '/student/history', icon: History },
@@ -115,9 +151,25 @@ const TEACHER_BOTTOM_NAV: Array<NavItem & { prominent?: boolean }> = [
 const ADMIN_BOTTOM_NAV: NavItem[] = [
   { label: 'Home', to: '/admin/dashboard', icon: Home, end: true },
   { label: 'Students', to: '/admin/students', icon: GraduationCap },
-  { label: 'Teachers', to: '/admin/teachers', icon: UserCheck },
+  { label: 'Fines', to: '/admin/fines', icon: CreditCard },
   { label: 'Reports', to: '/admin/reports', icon: FileBarChart2 },
   { label: 'Settings', to: '/admin/settings', icon: Settings },
+];
+
+const HOD_BOTTOM_NAV: NavItem[] = [
+  { label: 'Home', to: '/hod/dashboard', icon: Home, end: true },
+  { label: 'Reviews', to: '/hod/reviews', icon: GitPullRequest },
+  { label: 'Reports', to: '/hod/reports', icon: FileBarChart2 },
+  { label: 'Notices', to: '/hod/announcements', icon: Megaphone },
+  { label: 'Profile', to: '/hod/profile', icon: User },
+];
+
+const PARENT_BOTTOM_NAV: NavItem[] = [
+  { label: 'Summary', to: '/parent/dashboard', icon: Home, end: true },
+  { label: 'Fines/Leave', to: '/parent/fines-leaves', icon: CreditCard },
+  { label: 'Alerts', to: '/parent/notifications', icon: Bell },
+  { label: 'Profile', to: '/parent/profile', icon: User },
+  { label: 'Settings', to: '/parent/settings', icon: Settings },
 ];
 
 export function DashboardLayout({ role, children }: { role: UserRole; children: React.ReactNode }) {
@@ -131,12 +183,38 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
 
-  const navItems = role === 'teacher' ? TEACHER_NAV : role === 'student' ? STUDENT_NAV : ADMIN_NAV;
+  const navItems =
+    role === 'teacher'
+      ? TEACHER_NAV
+      : role === 'student'
+      ? STUDENT_NAV
+      : role === 'hod'
+      ? HOD_NAV
+      : role === 'parent'
+      ? PARENT_NAV
+      : ADMIN_NAV;
+
   const bottomNavItems =
-    role === 'teacher' ? TEACHER_BOTTOM_NAV : role === 'student' ? STUDENT_BOTTOM_NAV : ADMIN_BOTTOM_NAV;
+    role === 'teacher'
+      ? TEACHER_BOTTOM_NAV
+      : role === 'student'
+      ? STUDENT_BOTTOM_NAV
+      : role === 'hod'
+      ? HOD_BOTTOM_NAV
+      : role === 'parent'
+      ? PARENT_BOTTOM_NAV
+      : ADMIN_BOTTOM_NAV;
 
   const notificationRoute =
-    role === 'teacher' ? '/teacher/notifications' : role === 'student' ? '/student/notifications' : '/admin/corrections';
+    role === 'teacher'
+      ? '/teacher/notifications'
+      : role === 'student'
+      ? '/student/notifications'
+      : role === 'hod'
+      ? '/hod/notifications'
+      : role === 'parent'
+      ? '/parent/notifications'
+      : '/admin/corrections';
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -188,7 +266,6 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
       <CommandPalette role={role} isOpen={paletteOpen} onClose={() => setPaletteOpen(false)} />
 
       <div className="flex-1 flex">
-        {/* Desktop Collapsible Sidebar */}
         <aside
           className={`no-print hidden lg:flex lg:flex-col lg:fixed lg:inset-y-0 border-r border-[#E2E8F0] dark:border-[#3F3F46] bg-white dark:bg-[#18181B] z-30 transition-all duration-200 ${
             collapsed ? 'lg:w-20' : 'lg:w-64'
@@ -254,7 +331,7 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
             {!collapsed && (
               <div className="px-3 py-2 rounded-lg elevated-surface">
                 <p className="text-xs font-semibold truncate">{profile?.full_name ?? 'Account'}</p>
-                <p className="text-[11px] text-[#64748B] dark:text-[#A1A1AA] capitalize truncate">{role} Workspace</p>
+                <p className="text-[11px] text-[#64748B] dark:text-[#A1A1AA] uppercase truncate">{role} Portal</p>
               </div>
             )}
             <button
@@ -269,19 +346,13 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
           </div>
         </aside>
 
-        {/* Mobile Slide-Out Drawer (More Menu) */}
         {sidebarOpen && (
           <div className="no-print fixed inset-0 z-50 lg:hidden flex">
             <div className="fixed inset-0 bg-slate-950/60" onClick={() => setSidebarOpen(false)} />
             <aside className="relative w-72 max-w-[85vw] bg-white dark:bg-[#18181B] h-full flex flex-col shadow-2xl">
               <div className="h-16 px-5 flex items-center justify-between border-b border-[#E2E8F0] dark:border-[#3F3F46]">
                 <BrandLogo />
-                <button
-                  type="button"
-                  onClick={() => setSidebarOpen(false)}
-                  aria-label="Close menu"
-                  className="p-2 rounded-lg text-[#64748B]"
-                >
+                <button type="button" onClick={() => setSidebarOpen(false)} aria-label="Close menu" className="p-2 rounded-lg text-[#64748B]">
                   <X className="w-5 h-5" />
                 </button>
               </div>
@@ -309,11 +380,7 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
                 })}
               </nav>
               <div className="p-3 border-t border-[#E2E8F0] dark:border-[#3F3F46]">
-                <button
-                  type="button"
-                  onClick={() => void handleLogout()}
-                  className="w-full flex items-center gap-2.5 px-3 py-3 rounded-lg text-sm font-medium text-[#DC2626] hover:bg-red-50 dark:hover:bg-red-950/40"
-                >
+                <button type="button" onClick={() => void handleLogout()} className="w-full flex items-center gap-2.5 px-3 py-3 rounded-lg text-sm font-medium text-[#DC2626] hover:bg-red-50">
                   <LogOut className="w-4 h-4" />
                   Sign out
                 </button>
@@ -322,25 +389,19 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
           </div>
         )}
 
-        {/* Main Content */}
         <div className={`flex-1 flex flex-col min-w-0 transition-all duration-200 ${collapsed ? 'lg:pl-20' : 'lg:pl-64'}`}>
           <header className="no-print sticky top-0 z-20 h-16 bg-white/90 dark:bg-[#18181B]/90 backdrop-blur border-b border-[#E2E8F0] dark:border-[#3F3F46] px-4 sm:px-6 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
-              <button
-                type="button"
-                onClick={() => setSidebarOpen(true)}
-                aria-label="Open menu"
-                className="lg:hidden p-2 rounded-lg text-[#0F172A] dark:text-[#FAFAFA] hover:bg-slate-100 dark:hover:bg-[#27272A]"
-              >
+              <button type="button" onClick={() => setSidebarOpen(true)} aria-label="Open menu" className="lg:hidden p-2 rounded-lg text-[#0F172A] dark:text-[#FAFAFA] hover:bg-slate-100 dark:hover:bg-[#27272A]">
                 <Menu className="w-5 h-5" />
               </button>
               <button
                 type="button"
                 onClick={() => setPaletteOpen(true)}
-                className="flex items-center gap-2 px-3 py-2 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] bg-[#F8FAFC] dark:bg-[#09090B] text-xs text-[#64748B] dark:text-[#A1A1AA] hover:border-[#818CF8] transition-colors"
+                className="flex items-center gap-2 px-3 py-2 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] bg-[#F8FAFC] dark:bg-[#09090B] text-xs text-[#64748B] dark:text-[#A1A1AA] hover:border-[#818CF8]"
               >
                 <Search className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Search subjects, pages...</span>
+                <span className="hidden sm:inline">Search pages, subjects...</span>
                 <span className="sm:hidden">Search</span>
                 <kbd className="hidden md:inline-block ml-4 px-1.5 py-0.5 text-[10px] rounded bg-white dark:bg-[#27272A] border border-[#E2E8F0] dark:border-[#3F3F46]">
                   Ctrl K
@@ -349,20 +410,10 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
             </div>
 
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={toggleTheme}
-                aria-label="Toggle theme"
-                className="p-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B] dark:text-[#A1A1AA] hover:bg-slate-100 dark:hover:bg-[#27272A]"
-              >
+              <button type="button" onClick={toggleTheme} aria-label="Toggle theme" className="p-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B] dark:text-[#A1A1AA] hover:bg-slate-100 dark:hover:bg-[#27272A]">
                 {resolvedTheme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
-
-              <Link
-                to={notificationRoute}
-                aria-label="Notifications"
-                className="relative p-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B] dark:text-[#A1A1AA] hover:bg-slate-100 dark:hover:bg-[#27272A]"
-              >
+              <Link to={notificationRoute} aria-label="Notifications" className="relative p-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B] dark:text-[#A1A1AA] hover:bg-slate-100 dark:hover:bg-[#27272A]">
                 <Bell className="w-4 h-4" />
                 {unreadCount > 0 && (
                   <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#DC2626] text-white text-[10px] font-bold flex items-center justify-center">
@@ -370,17 +421,13 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
                   </span>
                 )}
               </Link>
-
-              <Link
-                to={`/${role}/profile`}
-                className="hidden sm:flex items-center gap-2.5 pl-2 border-l border-[#E2E8F0] dark:border-[#3F3F46]"
-              >
+              <Link to={`/${role}/profile`} className="hidden sm:flex items-center gap-2.5 pl-2 border-l border-[#E2E8F0] dark:border-[#3F3F46]">
                 <div className="w-8 h-8 rounded-full bg-indigo-100 dark:bg-indigo-950/70 text-[#4F46E5] dark:text-[#818CF8] font-bold text-xs flex items-center justify-center">
                   {(profile?.full_name ?? 'U').slice(0, 2).toUpperCase()}
                 </div>
                 <div className="leading-tight">
                   <p className="text-xs font-semibold">{profile?.full_name ?? 'Account'}</p>
-                  <p className="text-[11px] text-[#64748B] dark:text-[#A1A1AA] capitalize">{role}</p>
+                  <p className="text-[11px] text-[#64748B] dark:text-[#A1A1AA] uppercase">{role}</p>
                 </div>
               </Link>
             </div>
@@ -390,11 +437,7 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
             {children}
           </main>
 
-          {/* Native-Style Mobile Bottom Navigation (5 items + Safe Area) */}
-          <nav
-            aria-label="Mobile navigation"
-            className="no-print lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#18181B]/95 backdrop-blur border-t border-[#E2E8F0] dark:border-[#3F3F46] grid grid-cols-5 px-1 pt-1.5 pb-safe"
-          >
+          <nav aria-label="Mobile navigation" className="no-print lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#18181B]/95 backdrop-blur border-t border-[#E2E8F0] dark:border-[#3F3F46] grid grid-cols-5 px-1 pt-1.5 pb-safe">
             {bottomNavItems.map((item) => {
               const Icon = item.icon;
               const isProminent = 'prominent' in item && item.prominent;

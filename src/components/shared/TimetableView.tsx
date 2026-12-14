@@ -15,8 +15,10 @@ import {
   getCurrentTimeHHMMInKolkata,
   getTodayInKolkata,
 } from '../../utils/attendance';
+import { detectTimetableConflicts } from '../../utils/intelligence';
 import type {
   AttendanceSession,
+  Batch,
   Division,
   LectureType,
   Subject,
@@ -45,6 +47,7 @@ export function TimetableView({ role }: { role: UserRole }) {
   const [timeSlots, setTimeSlots] = useState<TimeSlot[]>([]);
   const [todaySessions, setTodaySessions] = useState<AttendanceSession[]>([]);
   const [divisions, setDivisions] = useState<Division[]>([]);
+  const [batches, setBatches] = useState<Batch[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [teachers, setTeachers] = useState<Teacher[]>([]);
   const [selectedDivisionId, setSelectedDivisionId] = useState<string>('');
@@ -55,13 +58,16 @@ export function TimetableView({ role }: { role: UserRole }) {
   const [editing, setEditing] = useState<TimetableEntry | null>(null);
   const [form, setForm] = useState({
     division_id: '',
+    batch_id: '',
     subject_id: '',
     teacher_id: '',
+    substitute_teacher_id: '',
     time_slot_id: '',
     day_of_week: 1,
     room_number: '',
     lecture_type: 'Theory' as LectureType,
     status: 'scheduled' as TimetableStatus,
+    is_extra_lecture: false,
     rescheduled_date: '',
     notes: '',
   });
@@ -72,10 +78,11 @@ export function TimetableView({ role }: { role: UserRole }) {
 
   const load = useCallback(async () => {
     setLoading(true);
-    const [tsRes, sessRes, divRes, subRes, tRes] = await Promise.all([
+    const [tsRes, sessRes, divRes, batchRes, subRes, tRes] = await Promise.all([
       supabase.from('time_slots').select('*').eq('is_active', true).order('sort_order'),
       supabase.from('attendance_sessions').select('*').eq('session_date', todayDate),
       supabase.from('divisions').select('*, semester:semesters(name, course:courses(code))').order('name'),
+      supabase.from('batches').select('*').order('name'),
       supabase.from('subjects').select('*').order('code'),
       supabase.from('teachers').select('*, profile:profiles!teachers_profile_id_fkey(full_name)').eq('approval_status', 'approved'),
     ]);
@@ -89,17 +96,18 @@ export function TimetableView({ role }: { role: UserRole }) {
         setSelectedDivisionId(divs[0].id);
       }
     }
+    if (batchRes.data) setBatches(batchRes.data as Batch[]);
     if (subRes.data) setSubjects(subRes.data as Subject[]);
     if (tRes.data) setTeachers(tRes.data as Teacher[]);
 
     let query = supabase
       .from('timetable_entries')
       .select(
-        '*, subject:subjects(code, name), division:divisions(id, name, semester:semesters(id, course_id, academic_year_id, name, course:courses(code))), teacher:teachers(id, profile:profiles!teachers_profile_id_fkey(full_name)), time_slot:time_slots(*)'
+        '*, batch:batches(id, name), subject:subjects(code, name), division:divisions(id, name, semester:semesters(id, course_id, academic_year_id, name, course:courses(code))), teacher:teachers!timetable_entries_teacher_id_fkey(id, profile:profiles!teachers_profile_id_fkey(full_name)), substitute_teacher:teachers!timetable_entries_substitute_teacher_id_fkey(id, profile:profiles!teachers_profile_id_fkey(full_name)), time_slot:time_slots(*)'
       );
 
     if (role === 'teacher' && teacher) {
-      query = query.eq('teacher_id', teacher.id);
+      query = query.or(`teacher_id.eq.${teacher.id},substitute_teacher_id.eq.${teacher.id}`);
     } else if (role === 'student' && student) {
       query = query.eq('division_id', student.division_id);
     }
@@ -117,8 +125,28 @@ export function TimetableView({ role }: { role: UserRole }) {
     if (role === 'admin' && selectedDivisionId) {
       return entries.filter((e) => e.division_id === selectedDivisionId);
     }
+    if (role === 'student' && student?.batch_id) {
+      return entries.filter((e) => !e.batch_id || e.batch_id === student.batch_id);
+    }
     return entries;
-  }, [entries, role, selectedDivisionId]);
+  }, [entries, role, selectedDivisionId, student?.batch_id]);
+
+  const formConflicts = useMemo(() => {
+    if (!modalOpen) return [];
+    return detectTimetableConflicts(
+      {
+        id: editing?.id,
+        division_id: form.division_id,
+        batch_id: form.batch_id || null,
+        teacher_id: form.teacher_id,
+        time_slot_id: form.time_slot_id,
+        day_of_week: form.day_of_week,
+        room_number: form.room_number,
+        status: form.status,
+      },
+      entries
+    );
+  }, [modalOpen, editing?.id, form, entries]);
 
   const todayLectures = useMemo(
     () =>
@@ -150,8 +178,22 @@ export function TimetableView({ role }: { role: UserRole }) {
 
   const handleSaveEntry = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (formConflicts.length > 0) {
+      showToast('Scheduling conflict detected', { message: formConflicts[0], variant: 'error' });
+      return;
+    }
     const payload = {
-      ...form,
+      division_id: form.division_id,
+      batch_id: form.batch_id || null,
+      subject_id: form.subject_id,
+      teacher_id: form.teacher_id,
+      substitute_teacher_id: form.substitute_teacher_id || null,
+      time_slot_id: form.time_slot_id,
+      day_of_week: form.day_of_week,
+      room_number: form.room_number,
+      lecture_type: form.lecture_type,
+      status: form.status,
+      is_extra_lecture: form.is_extra_lecture,
       rescheduled_date: form.status === 'rescheduled' && form.rescheduled_date ? form.rescheduled_date : null,
       notes: form.notes.trim() || null,
     };
@@ -199,13 +241,16 @@ export function TimetableView({ role }: { role: UserRole }) {
                 setEditing(null);
                 setForm({
                   division_id: selectedDivisionId || divisions[0]?.id || '',
+                  batch_id: '',
                   subject_id: subjects[0]?.id ?? '',
                   teacher_id: teachers[0]?.id ?? '',
+                  substitute_teacher_id: '',
                   time_slot_id: timeSlots[0]?.id ?? '',
                   day_of_week: 1,
                   room_number: 'CR-301',
                   lecture_type: 'Theory',
                   status: 'scheduled',
+                  is_extra_lecture: false,
                   rescheduled_date: '',
                   notes: '',
                 });
@@ -414,8 +459,15 @@ export function TimetableView({ role }: { role: UserRole }) {
                                     </div>
                                     <p className="font-semibold truncate">{entry.subject?.name}</p>
                                     <p className="text-[11px] text-[#64748B]">
-                                      {entry.division?.name} &middot; Rm {entry.room_number}
+                                      {entry.division?.name}
+                                      {entry.batch?.name ? ` (${entry.batch.name})` : ''} &middot; Rm {entry.room_number}
+                                      {entry.is_extra_lecture ? ' • Extra' : ''}
                                     </p>
+                                    {entry.substitute_teacher?.profile?.full_name && (
+                                      <p className="text-[10px] text-[#D97706] font-medium">
+                                        Sub: {entry.substitute_teacher.profile.full_name}
+                                      </p>
+                                    )}
                                     {isTodayCol && entry.status !== 'cancelled' && (
                                       <div className="pt-1 flex items-center justify-between gap-1">
                                         <StatusBadge status={isSubmitted ? 'submitted' : 'pending'} />
@@ -429,6 +481,7 @@ export function TimetableView({ role }: { role: UserRole }) {
                                                   academicYearId: entry.division?.semester?.academic_year_id,
                                                   semesterId: entry.division?.semester_id,
                                                   divisionId: entry.division_id,
+                                                  batchId: entry.batch_id ?? undefined,
                                                   subjectId: entry.subject_id,
                                                   timeSlotId: entry.time_slot_id,
                                                   lectureType: entry.lecture_type,
@@ -449,13 +502,16 @@ export function TimetableView({ role }: { role: UserRole }) {
                                           setEditing(entry);
                                           setForm({
                                             division_id: entry.division_id,
+                                            batch_id: entry.batch_id ?? '',
                                             subject_id: entry.subject_id,
                                             teacher_id: entry.teacher_id,
+                                            substitute_teacher_id: entry.substitute_teacher_id ?? '',
                                             time_slot_id: entry.time_slot_id,
                                             day_of_week: entry.day_of_week,
                                             room_number: entry.room_number,
                                             lecture_type: entry.lecture_type,
                                             status: entry.status,
+                                            is_extra_lecture: Boolean(entry.is_extra_lecture),
                                             rescheduled_date: entry.rescheduled_date ?? '',
                                             notes: entry.notes ?? '',
                                           });
@@ -484,8 +540,21 @@ export function TimetableView({ role }: { role: UserRole }) {
 
       <Modal isOpen={modalOpen} onClose={() => setModalOpen(false)} title={editing ? 'Edit Timetable Slot' : 'Add Timetable Slot'}>
         <form onSubmit={handleSaveEntry} className="space-y-4">
+          {formConflicts.length > 0 && (
+            <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-[#DC2626] space-y-1">
+              <p className="font-semibold">Schedule Conflict Detected:</p>
+              {formConflicts.map((c) => (
+                <p key={c}>&bull; {c}</p>
+              ))}
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-3">
-            <select required value={form.division_id} onChange={(e) => setForm((f) => ({ ...f, division_id: e.target.value }))} className="input-field">
+            <select
+              required
+              value={form.division_id}
+              onChange={(e) => setForm((f) => ({ ...f, division_id: e.target.value, batch_id: '' }))}
+              className="input-field"
+            >
               <option value="">Division</option>
               {divisions.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
             </select>
@@ -493,6 +562,14 @@ export function TimetableView({ role }: { role: UserRole }) {
               {DAYS.map((d) => <option key={d.num} value={d.num}>{d.name}</option>)}
             </select>
           </div>
+          {batches.filter((b) => b.division_id === form.division_id).length > 0 && (
+            <select value={form.batch_id} onChange={(e) => setForm((f) => ({ ...f, batch_id: e.target.value }))} className="input-field">
+              <option value="">All Batches (Full Division)</option>
+              {batches
+                .filter((b) => b.division_id === form.division_id)
+                .map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+            </select>
+          )}
           <select required value={form.time_slot_id} onChange={(e) => setForm((f) => ({ ...f, time_slot_id: e.target.value }))} className="input-field">
             <option value="">Time Slot</option>
             {timeSlots.map((ts) => <option key={ts.id} value={ts.id}>{ts.label}</option>)}
@@ -501,10 +578,24 @@ export function TimetableView({ role }: { role: UserRole }) {
             <option value="">Subject</option>
             {subjects.map((s) => <option key={s.id} value={s.id}>{s.code} - {s.name}</option>)}
           </select>
-          <select required value={form.teacher_id} onChange={(e) => setForm((f) => ({ ...f, teacher_id: e.target.value }))} className="input-field">
-            <option value="">Teacher</option>
-            {teachers.map((t) => <option key={t.id} value={t.id}>{t.profile?.full_name}</option>)}
-          </select>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <select required value={form.teacher_id} onChange={(e) => setForm((f) => ({ ...f, teacher_id: e.target.value }))} className="input-field">
+              <option value="">Primary Teacher</option>
+              {teachers.map((t) => <option key={t.id} value={t.id}>{t.profile?.full_name}</option>)}
+            </select>
+            <select value={form.substitute_teacher_id} onChange={(e) => setForm((f) => ({ ...f, substitute_teacher_id: e.target.value }))} className="input-field">
+              <option value="">No Substitute Faculty</option>
+              {teachers.filter((t) => t.id !== form.teacher_id).map((t) => <option key={t.id} value={t.id}>{t.profile?.full_name}</option>)}
+            </select>
+          </div>
+          <label className="inline-flex items-center gap-2 text-xs font-medium">
+            <input
+              type="checkbox"
+              checked={form.is_extra_lecture}
+              onChange={(e) => setForm((f) => ({ ...f, is_extra_lecture: e.target.checked }))}
+            />
+            Extra / Compensatory Lecture
+          </label>
           <div className="grid grid-cols-3 gap-3">
             <input type="text" required value={form.room_number} onChange={(e) => setForm((f) => ({ ...f, room_number: e.target.value }))} className="input-field" placeholder="Room" />
             <select value={form.lecture_type} onChange={(e) => setForm((f) => ({ ...f, lecture_type: e.target.value as LectureType }))} className="input-field">

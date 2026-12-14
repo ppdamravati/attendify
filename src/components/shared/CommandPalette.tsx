@@ -21,6 +21,10 @@ const ROLE_PAGES: Record<UserRole, PaletteItem[]> = {
     { id: 's-tt', label: 'Smart Timetable', subtitle: 'Today, weekly & upcoming lectures', to: '/student/timetable', category: 'Pages' },
     { id: 's-calc', label: 'Attendance Predictor', subtitle: 'Simulate future lectures', to: '/student/calculator', category: 'Pages' },
     { id: 's-rec', label: 'Recovery Planner', subtitle: 'Plan consecutive recovery lectures', to: '/student/recovery', category: 'Pages' },
+    { id: 's-elig', label: 'Exam Eligibility Checker', subtitle: 'Check theory, practical & overall rules', to: '/student/eligibility', category: 'Intelligence' },
+    { id: 's-fine', label: 'Fine Calculator & Dues', subtitle: 'Estimated & official shortage fines', to: '/student/fines', category: 'Finance' },
+    { id: 's-leave', label: 'Leave Applications', subtitle: 'Medical, personal & event leaves', to: '/student/leaves', category: 'Pages' },
+    { id: 's-qr', label: 'QR Attendance Check-In', subtitle: 'Scan or enter active lecture PIN', to: '/student/qr-checkin', category: 'Actions' },
     { id: 's-corr', label: 'Correction Requests', subtitle: 'Track submitted requests', to: '/student/corrections', category: 'Pages' },
     { id: 's-notif', label: 'Notifications', subtitle: 'Alerts & updates', to: '/student/notifications', category: 'Pages' },
     { id: 's-prof', label: 'Profile & Settings', subtitle: 'Theme & password preferences', to: '/student/profile', category: 'Settings' },
@@ -28,6 +32,9 @@ const ROLE_PAGES: Record<UserRole, PaletteItem[]> = {
   teacher: [
     { id: 't-dash', label: 'Teacher Dashboard', subtitle: 'Today’s schedule & quick attendance', to: '/teacher/dashboard', category: 'Pages' },
     { id: 't-take', label: 'Take Attendance', subtitle: 'Mark class attendance or resume draft', to: '/teacher/take-attendance', category: 'Actions' },
+    { id: 't-qr', label: 'QR Attendance Generator', subtitle: 'Generate expiring lecture QR/PIN', to: '/teacher/qr-attendance', category: 'Actions' },
+    { id: 't-ana', label: 'Smart Class Analytics', subtitle: 'Consecutive absences & defaulters', to: '/teacher/analytics', category: 'Intelligence' },
+    { id: 't-leave', label: 'Leave Review', subtitle: 'Approve or reject student leaves', to: '/teacher/leaves', category: 'Pages' },
     { id: 't-sub', label: 'My Subjects', subtitle: 'Assigned courses & subjects', to: '/teacher/subjects', category: 'Pages' },
     { id: 't-cls', label: 'My Classes', subtitle: 'Assigned divisions', to: '/teacher/classes', category: 'Pages' },
     { id: 't-tt', label: 'Weekly Schedule', subtitle: 'Smart timetable', to: '/teacher/timetable', category: 'Pages' },
@@ -46,6 +53,20 @@ const ROLE_PAGES: Record<UserRole, PaletteItem[]> = {
     { id: 'a-tt', label: 'Timetable Management', subtitle: 'Edit weekly slots', to: '/admin/timetable', category: 'Admin' },
     { id: 'a-rep', label: 'Institutional Reports', subtitle: 'Exports & analytics', to: '/admin/reports', category: 'Reports' },
     { id: 'a-set', label: 'Institution Settings', subtitle: 'Thresholds, policies & branding', to: '/admin/settings', category: 'Settings' },
+    { id: 'a-fine', label: 'Fine Management', subtitle: 'Policies, waivers & manual payments', to: '/admin/fines', category: 'Admin' },
+    { id: 'a-ann', label: 'Announcements', subtitle: 'Targeted notices & schedules', to: '/admin/announcements', category: 'Admin' },
+    { id: 'a-bkp', label: 'Backups & Data Management', subtitle: 'JSON backups & academic archiving', to: '/admin/backups', category: 'Admin' },
+    { id: 'a-prt', label: 'HOD & Parent Portals', subtitle: 'Department coordinators & guardians', to: '/admin/portals', category: 'Admin' },
+  ],
+  hod: [
+    { id: 'h-dash', label: 'Department Overview', subtitle: 'Department attendance & defaulters', to: '/hod/dashboard', category: 'Pages' },
+    { id: 'h-rev', label: 'Corrections & Leaves', subtitle: 'Review department requests', to: '/hod/reviews', category: 'Pages' },
+    { id: 'h-rep', label: 'Department Reports', subtitle: 'Export departmental summaries', to: '/hod/reports', category: 'Reports' },
+    { id: 'h-ann', label: 'Department Announcements', subtitle: 'Publish department notices', to: '/hod/announcements', category: 'Pages' },
+  ],
+  parent: [
+    { id: 'p-dash', label: 'Student Attendance Summary', subtitle: 'Ward attendance & warnings', to: '/parent/dashboard', category: 'Pages' },
+    { id: 'p-fl', label: 'Fines & Approved Leaves', subtitle: 'Financial dues & leave records', to: '/parent/fines-leaves', category: 'Pages' },
   ],
 };
 

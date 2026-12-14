@@ -63,14 +63,26 @@ export function AdminSettingsPage() {
         institution_code: settings.institution_code.trim(),
         logo_url: settings.logo_url?.trim() || null,
         min_attendance_percentage: Number(settings.min_attendance_percentage),
+        min_subject_attendance_percentage: Number(settings.min_subject_attendance_percentage ?? 75),
+        min_theory_percentage: Number(settings.min_theory_percentage ?? 75),
+        min_practical_percentage: Number(settings.min_practical_percentage ?? 75),
+        grace_attendance_percentage: Number(settings.grace_attendance_percentage ?? 0),
         warning_threshold_percentage: Number(settings.warning_threshold_percentage),
         late_policy: settings.late_policy,
         approved_leave_policy: settings.approved_leave_policy ?? 'count_as_present',
+        attendance_edit_window_minutes: Number(settings.attendance_edit_window_minutes ?? 1440),
+        attendance_lock_hours: Number(settings.attendance_lock_hours ?? 72),
         working_days: settings.working_days ?? [1, 2, 3, 4, 5, 6],
         default_lecture_duration_minutes: Number(settings.default_lecture_duration_minutes ?? 60),
+        date_format: settings.date_format ?? 'DD/MM/YYYY',
+        report_header_text: settings.report_header_text?.trim() || null,
         report_footer_text: settings.report_footer_text?.trim() || null,
         require_correction_approval: settings.require_correction_approval,
         allow_student_self_registration: settings.allow_student_self_registration,
+        enable_parent_portal: settings.enable_parent_portal ?? true,
+        enable_hod_portal: settings.enable_hod_portal ?? true,
+        enable_qr_attendance: settings.enable_qr_attendance ?? true,
+        enable_fine_module: settings.enable_fine_module ?? true,
         timezone: settings.timezone || 'Asia/Kolkata',
       })
       .eq('id', settings.id);
@@ -229,6 +241,102 @@ export function AdminSettingsPage() {
         </div>
 
         <div>
+          <label className="block text-xs font-semibold mb-1.5">Report Header Title</label>
+          <input
+            type="text"
+            value={settings.report_header_text ?? ''}
+            onChange={(e) => setSettings((s) => (s ? { ...s, report_header_text: e.target.value } : s))}
+            placeholder="Official Institutional Attendance Statement"
+            className="input-field"
+          />
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+          <div>
+            <label className="block text-xs font-semibold mb-1.5">Subject Min (%)</label>
+            <input
+              type="number"
+              min={0}
+              max={100}
+              value={settings.min_subject_attendance_percentage ?? 75}
+              onChange={(e) => setSettings((s) => (s ? { ...s, min_subject_attendance_percentage: Number(e.target.value) } : s))}
+              className="input-field"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1.5">Theory Min (%)</label>
+            <input
+              type="number"
+              min={0}
+              max={100}
+              value={settings.min_theory_percentage ?? 75}
+              onChange={(e) => setSettings((s) => (s ? { ...s, min_theory_percentage: Number(e.target.value) } : s))}
+              className="input-field"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1.5">Practical Min (%)</label>
+            <input
+              type="number"
+              min={0}
+              max={100}
+              value={settings.min_practical_percentage ?? 75}
+              onChange={(e) => setSettings((s) => (s ? { ...s, min_practical_percentage: Number(e.target.value) } : s))}
+              className="input-field"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1.5">Grace Condonation (%)</label>
+            <input
+              type="number"
+              min={0}
+              max={25}
+              step={0.5}
+              value={settings.grace_attendance_percentage ?? 0}
+              onChange={(e) => setSettings((s) => (s ? { ...s, grace_attendance_percentage: Number(e.target.value) } : s))}
+              className="input-field"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div>
+            <label className="block text-xs font-semibold mb-1.5">Edit Window (Minutes)</label>
+            <input
+              type="number"
+              min={0}
+              max={10080}
+              value={settings.attendance_edit_window_minutes ?? 1440}
+              onChange={(e) => setSettings((s) => (s ? { ...s, attendance_edit_window_minutes: Number(e.target.value) } : s))}
+              className="input-field"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1.5">Session Lock After (Hours)</label>
+            <input
+              type="number"
+              min={1}
+              max={720}
+              value={settings.attendance_lock_hours ?? 72}
+              onChange={(e) => setSettings((s) => (s ? { ...s, attendance_lock_hours: Number(e.target.value) } : s))}
+              className="input-field"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1.5">Date Format</label>
+            <select
+              value={settings.date_format ?? 'DD/MM/YYYY'}
+              onChange={(e) => setSettings((s) => (s ? { ...s, date_format: e.target.value as InstitutionSettings['date_format'] } : s))}
+              className="input-field"
+            >
+              <option value="DD/MM/YYYY">DD/MM/YYYY</option>
+              <option value="YYYY-MM-DD">YYYY-MM-DD</option>
+              <option value="MM/DD/YYYY">MM/DD/YYYY</option>
+            </select>
+          </div>
+        </div>
+
+        <div>
           <label className="block text-xs font-semibold mb-1.5">Report Footer Text</label>
           <input
             type="text"
@@ -260,6 +368,54 @@ export function AdminSettingsPage() {
               type="checkbox"
               checked={settings.allow_student_self_registration}
               onChange={(e) => setSettings((s) => (s ? { ...s, allow_student_self_registration: e.target.checked } : s))}
+              className="w-4 h-4 accent-[#4F46E5]"
+            />
+          </label>
+          <label className="flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <p className="text-sm font-medium">Enable HOD / Department Coordinator Portal</p>
+              <p className="text-xs text-[#64748B]">Department heads can monitor assigned department metrics and leaves.</p>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.enable_hod_portal ?? true}
+              onChange={(e) => setSettings((s) => (s ? { ...s, enable_hod_portal: e.target.checked } : s))}
+              className="w-4 h-4 accent-[#4F46E5]"
+            />
+          </label>
+          <label className="flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <p className="text-sm font-medium">Enable Parent / Guardian Portal</p>
+              <p className="text-xs text-[#64748B]">Verified guardians can monitor linked student attendance &amp; fines.</p>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.enable_parent_portal ?? true}
+              onChange={(e) => setSettings((s) => (s ? { ...s, enable_parent_portal: e.target.checked } : s))}
+              className="w-4 h-4 accent-[#4F46E5]"
+            />
+          </label>
+          <label className="flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <p className="text-sm font-medium">Enable Temporary QR Attendance Check-In</p>
+              <p className="text-xs text-[#64748B]">Allow faculty to generate expiring QR codes &amp; PINs in class.</p>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.enable_qr_attendance ?? true}
+              onChange={(e) => setSettings((s) => (s ? { ...s, enable_qr_attendance: e.target.checked } : s))}
+              className="w-4 h-4 accent-[#4F46E5]"
+            />
+          </label>
+          <label className="flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <p className="text-sm font-medium">Enable Attendance Fine Management</p>
+              <p className="text-xs text-[#64748B]">Calculate shortage estimates and manage official fine receipts.</p>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.enable_fine_module ?? true}
+              onChange={(e) => setSettings((s) => (s ? { ...s, enable_fine_module: e.target.checked } : s))}
               className="w-4 h-4 accent-[#4F46E5]"
             />
           </label>
