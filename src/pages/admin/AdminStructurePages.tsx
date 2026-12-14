@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Plus, Trash2, Edit3 } from 'lucide-react';
+import { AlertTriangle, Plus, Trash2, Edit3 } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { useToast } from '../../contexts/ToastContext';
 import { Modal } from '../../components/ui/Modal';
@@ -16,6 +16,127 @@ import type {
   Subject,
   TimeSlot,
 } from '../../types/database';
+
+function StructureDeleteModal({
+  target,
+  entityTitle,
+  tableName,
+  rpcEntity,
+  onClose,
+  onDeleted,
+}: {
+  target: { id: string; name: string } | null;
+  entityTitle: string;
+  tableName: string;
+  rpcEntity: 'department' | 'course' | 'academic_year' | 'semester' | 'division' | 'batch' | 'subject' | 'time_slot';
+  onClose: () => void;
+  onDeleted: () => void;
+}) {
+  const { showToast } = useToast();
+  const [forceCascade, setForceCascade] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [fkError, setFkError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (target) {
+      setForceCascade(false);
+      setFkError(null);
+    }
+  }, [target]);
+
+  const handleConfirmDelete = async () => {
+    if (!target) return;
+    setDeleting(true);
+    setFkError(null);
+
+    if (forceCascade) {
+      const { error } = await supabase.rpc('admin_cascade_delete_structure', {
+        p_entity: rpcEntity,
+        p_id: target.id,
+      });
+      setDeleting(false);
+      if (error) {
+        const needsMigration =
+          error.message.toLowerCase().includes('could not find the function') ||
+          error.message.toLowerCase().includes('does not exist');
+        setFkError(
+          needsMigration
+            ? 'Please run migration supabase/migrations/006_admin_structure_delete.sql in Supabase SQL Editor first to enable Force Cascade Delete.'
+            : error.message
+        );
+        return;
+      }
+      showToast(`${entityTitle} and linked records deleted`, { variant: 'info' });
+      onClose();
+      onDeleted();
+      return;
+    }
+
+    const { error } = await supabase.from(tableName).delete().eq('id', target.id);
+    setDeleting(false);
+    if (error) {
+      const isFk = error.code === '23503' || error.message.toLowerCase().includes('foreign key');
+      setFkError(
+        isFk
+          ? 'Blocked because other records (courses, subjects, students, or attendance sessions) reference this item. Delete child items first or check "Force delete linked records" below.'
+          : error.message
+      );
+      return;
+    }
+
+    showToast(`${entityTitle} deleted`, { variant: 'info' });
+    onClose();
+    onDeleted();
+  };
+
+  return (
+    <Modal
+      isOpen={Boolean(target)}
+      onClose={() => !deleting && onClose()}
+      title={`Delete ${entityTitle}`}
+      footer={
+        <>
+          <button type="button" disabled={deleting} onClick={onClose} className="btn-secondary">
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={deleting}
+            onClick={() => void handleConfirmDelete()}
+            className="btn-primary bg-[#EF4444] hover:bg-red-700"
+          >
+            {deleting ? 'Deleting...' : forceCascade ? 'Force Delete All' : 'Delete'}
+          </button>
+        </>
+      }
+    >
+      <div className="space-y-4 text-sm">
+        <p className="text-[#64748B] dark:text-[#A1A1AA]">
+          Delete <strong>{target?.name}</strong>? Safe deletion succeeds automatically when no dependent records exist.
+        </p>
+
+        {fkError && (
+          <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-[#DC2626] flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{fkError}</span>
+          </div>
+        )}
+
+        <label className="flex items-start gap-2.5 p-3 rounded-xl elevated-surface cursor-pointer text-xs">
+          <input
+            type="checkbox"
+            checked={forceCascade}
+            onChange={(e) => setForceCascade(e.target.checked)}
+            className="mt-0.5 accent-[#EF4444]"
+          />
+          <span>
+            <strong className="text-[#DC2626]">Force delete linked child records</strong> — also permanently removes any dependent courses, semesters, subjects, students, teachers, timetables, and attendance sessions under this {entityTitle.toLowerCase()}.
+          </span>
+        </label>
+      </div>
+    </Modal>
+  );
+}
 
 export function AdminDepartmentsPage() {
   const { showToast } = useToast();
@@ -49,18 +170,6 @@ export function AdminDepartmentsPage() {
     }
     showToast(editing ? 'Department updated' : 'Department created', { variant: 'success' });
     setModalOpen(false);
-    void load();
-  };
-
-  const handleDelete = async () => {
-    if (!deleteTarget) return;
-    const { error } = await supabase.from('departments').delete().eq('id', deleteTarget.id);
-    if (error) {
-      showToast('Delete failed', { message: error.message, variant: 'error' });
-      return;
-    }
-    showToast('Department deleted', { variant: 'info' });
-    setDeleteTarget(null);
     void load();
   };
 
@@ -152,19 +261,14 @@ export function AdminDepartmentsPage() {
         </form>
       </Modal>
 
-      <Modal
-        isOpen={Boolean(deleteTarget)}
+      <StructureDeleteModal
+        target={deleteTarget}
+        entityTitle="Department"
+        tableName="departments"
+        rpcEntity="department"
         onClose={() => setDeleteTarget(null)}
-        title="Confirm Department Deletion"
-        footer={
-          <>
-            <button type="button" onClick={() => setDeleteTarget(null)} className="btn-secondary">Cancel</button>
-            <button type="button" onClick={() => void handleDelete()} className="btn-primary bg-[#EF4444] hover:bg-red-700">Delete</button>
-          </>
-        }
-      >
-        <p className="text-sm text-[#64748B]">Delete department <strong>{deleteTarget?.name}</strong>? This fails if courses or teachers still reference it.</p>
-      </Modal>
+        onDeleted={() => void load()}
+      />
     </div>
   );
 }
@@ -177,6 +281,7 @@ export function AdminCoursesPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState({ department_id: '', code: '', name: '', duration_years: 4 });
   const [editing, setEditing] = useState<Course | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Course | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -240,7 +345,7 @@ export function AdminCoursesPage() {
                 <th className="px-5 py-3">Course Name</th>
                 <th className="px-5 py-3">Department</th>
                 <th className="px-5 py-3">Duration</th>
-                <th className="px-5 py-3 text-right">Edit</th>
+                <th className="px-5 py-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E2E8F0] dark:divide-slate-800">
@@ -250,7 +355,7 @@ export function AdminCoursesPage() {
                   <td className="px-5 py-3 font-medium">{c.name}</td>
                   <td className="px-5 py-3 text-[#64748B]">{c.department?.name}</td>
                   <td className="px-5 py-3">{c.duration_years} yrs</td>
-                  <td className="px-5 py-3 text-right">
+                  <td className="px-5 py-3 text-right space-x-1">
                     <button
                       type="button"
                       onClick={() => {
@@ -262,6 +367,13 @@ export function AdminCoursesPage() {
                     >
                       <Edit3 className="w-4 h-4" />
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(c)}
+                      className="p-1.5 rounded-lg text-[#EF4444] hover:bg-red-50 dark:hover:bg-red-950/40"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
                   </td>
                 </tr>
               ))}
@@ -269,6 +381,15 @@ export function AdminCoursesPage() {
           </table>
         </div>
       )}
+
+      <StructureDeleteModal
+        target={deleteTarget}
+        entityTitle="Course"
+        tableName="courses"
+        rpcEntity="course"
+        onClose={() => setDeleteTarget(null)}
+        onDeleted={() => void load()}
+      />
 
       <Modal isOpen={modalOpen} onClose={() => setModalOpen(false)} title={editing ? 'Edit Course' : 'Add Course'}>
         <form onSubmit={handleSave} className="space-y-4">
@@ -307,6 +428,7 @@ export function AdminAcademicYearsPage() {
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState({ label: '', start_date: '', end_date: '', is_current: false });
+  const [deleteTarget, setDeleteTarget] = useState<AcademicYear | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -372,12 +494,19 @@ export function AdminAcademicYearsPage() {
                   <td className="px-5 py-3">{y.start_date}</td>
                   <td className="px-5 py-3">{y.end_date}</td>
                   <td className="px-5 py-3"><StatusBadge status={y.is_current ? 'active' : 'inactive'} label={y.is_current ? 'Current' : 'Archived'} /></td>
-                  <td className="px-5 py-3 text-right">
+                  <td className="px-5 py-3 text-right space-x-2">
                     {!y.is_current && (
                       <button type="button" onClick={() => void toggleCurrent(y.id)} className="text-xs font-semibold text-[#4F46E5] hover:underline">
                         Set Current
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(y)}
+                      className="p-1.5 rounded-lg text-[#EF4444] hover:bg-red-50 dark:hover:bg-red-950/40 inline-flex"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
                   </td>
                 </tr>
               ))}
@@ -385,6 +514,15 @@ export function AdminAcademicYearsPage() {
           </table>
         </div>
       )}
+
+      <StructureDeleteModal
+        target={deleteTarget ? { id: deleteTarget.id, name: deleteTarget.label } : null}
+        entityTitle="Academic Year"
+        tableName="academic_years"
+        rpcEntity="academic_year"
+        onClose={() => setDeleteTarget(null)}
+        onDeleted={() => void load()}
+      />
 
       <Modal isOpen={modalOpen} onClose={() => setModalOpen(false)} title="Add Academic Year">
         <form onSubmit={handleSave} className="space-y-4">
@@ -420,6 +558,7 @@ export function AdminSemestersPage() {
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState({ course_id: '', academic_year_id: '', semester_number: 1, name: '', is_active: true });
+  const [deleteTarget, setDeleteTarget] = useState<Semester | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -480,6 +619,7 @@ export function AdminSemestersPage() {
                 <th className="px-5 py-3">Sem #</th>
                 <th className="px-5 py-3">Name</th>
                 <th className="px-5 py-3">Status</th>
+                <th className="px-5 py-3 text-right">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E2E8F0] dark:divide-slate-800">
@@ -490,12 +630,30 @@ export function AdminSemestersPage() {
                   <td className="px-5 py-3">{s.semester_number}</td>
                   <td className="px-5 py-3">{s.name}</td>
                   <td className="px-5 py-3"><StatusBadge status={s.is_active ? 'active' : 'inactive'} /></td>
+                  <td className="px-5 py-3 text-right">
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(s)}
+                      className="p-1.5 rounded-lg text-[#EF4444] hover:bg-red-50 dark:hover:bg-red-950/40"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
+
+      <StructureDeleteModal
+        target={deleteTarget}
+        entityTitle="Semester"
+        tableName="semesters"
+        rpcEntity="semester"
+        onClose={() => setDeleteTarget(null)}
+        onDeleted={() => void load()}
+      />
 
       <Modal isOpen={modalOpen} onClose={() => setModalOpen(false)} title="Add Semester">
         <form onSubmit={handleCreate} className="space-y-4">
@@ -529,6 +687,8 @@ export function AdminDivisionsPage() {
   const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [form, setForm] = useState({ semester_id: '', name: '', capacity: 60 });
   const [batchForm, setBatchForm] = useState({ division_id: '', name: '', capacity: 25 });
+  const [deleteDivisionTarget, setDeleteDivisionTarget] = useState<Division | null>(null);
+  const [deleteBatchTarget, setDeleteBatchTarget] = useState<Batch | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -613,6 +773,7 @@ export function AdminDivisionsPage() {
                   <th className="px-5 py-3">Division Name</th>
                   <th className="px-5 py-3">Course &amp; Semester</th>
                   <th className="px-5 py-3">Capacity</th>
+                  <th className="px-5 py-3 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E2E8F0] dark:divide-slate-800">
@@ -621,6 +782,15 @@ export function AdminDivisionsPage() {
                     <td className="px-5 py-3 font-medium">{d.name}</td>
                     <td className="px-5 py-3 text-[#64748B]">{d.semester?.course?.code} &middot; {d.semester?.name}</td>
                     <td className="px-5 py-3">{d.capacity}</td>
+                    <td className="px-5 py-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => setDeleteDivisionTarget(d)}
+                        className="p-1.5 rounded-lg text-[#EF4444] hover:bg-red-50 dark:hover:bg-red-950/40"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -635,6 +805,7 @@ export function AdminDivisionsPage() {
                   <th className="px-5 py-3">Batch</th>
                   <th className="px-5 py-3">Division</th>
                   <th className="px-5 py-3">Capacity</th>
+                  <th className="px-5 py-3 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E2E8F0] dark:divide-slate-800">
@@ -643,11 +814,20 @@ export function AdminDivisionsPage() {
                     <td className="px-5 py-3 font-medium">{b.name}</td>
                     <td className="px-5 py-3 text-[#64748B]">{b.division?.name}</td>
                     <td className="px-5 py-3">{b.capacity}</td>
+                    <td className="px-5 py-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => setDeleteBatchTarget(b)}
+                        className="p-1.5 rounded-lg text-[#EF4444] hover:bg-red-50 dark:hover:bg-red-950/40"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </td>
                   </tr>
                 ))}
                 {batches.length === 0 && (
                   <tr>
-                    <td colSpan={3} className="px-5 py-6 text-center text-xs text-[#64748B]">No practical batches defined yet.</td>
+                    <td colSpan={4} className="px-5 py-6 text-center text-xs text-[#64748B]">No practical batches defined yet.</td>
                   </tr>
                 )}
               </tbody>
@@ -685,6 +865,23 @@ export function AdminDivisionsPage() {
           </div>
         </form>
       </Modal>
+
+      <StructureDeleteModal
+        target={deleteDivisionTarget}
+        entityTitle="Division"
+        tableName="divisions"
+        rpcEntity="division"
+        onClose={() => setDeleteDivisionTarget(null)}
+        onDeleted={() => void load()}
+      />
+      <StructureDeleteModal
+        target={deleteBatchTarget}
+        entityTitle="Practical Batch"
+        tableName="batches"
+        rpcEntity="batch"
+        onClose={() => setDeleteBatchTarget(null)}
+        onDeleted={() => void load()}
+      />
     </div>
   );
 }
@@ -697,6 +894,7 @@ export function AdminSubjectsPage() {
   const [semesters, setSemesters] = useState<Semester[]>([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Subject | null>(null);
   const [form, setForm] = useState({
     department_id: '',
     course_id: '',
@@ -782,6 +980,7 @@ export function AdminSubjectsPage() {
                 <th className="px-5 py-3">Course / Sem</th>
                 <th className="px-5 py-3">Type</th>
                 <th className="px-5 py-3">Planned Lectures</th>
+                <th className="px-5 py-3 text-right">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E2E8F0] dark:divide-slate-800">
@@ -792,12 +991,30 @@ export function AdminSubjectsPage() {
                   <td className="px-5 py-3 text-xs text-[#64748B]">{sub.course?.code} &middot; {sub.semester?.name}</td>
                   <td className="px-5 py-3"><StatusBadge status={sub.lecture_type} /></td>
                   <td className="px-5 py-3">{sub.total_planned_lectures ?? 'Not set'}</td>
+                  <td className="px-5 py-3 text-right">
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(sub)}
+                      className="p-1.5 rounded-lg text-[#EF4444] hover:bg-red-50 dark:hover:bg-red-950/40"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
+
+      <StructureDeleteModal
+        target={deleteTarget}
+        entityTitle="Subject"
+        tableName="subjects"
+        rpcEntity="subject"
+        onClose={() => setDeleteTarget(null)}
+        onDeleted={() => void load()}
+      />
 
       <Modal isOpen={modalOpen} onClose={() => setModalOpen(false)} title="Add Subject">
         <form onSubmit={handleSave} className="space-y-4">
@@ -852,6 +1069,7 @@ export function AdminTimeSlotsPage() {
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState({ label: '', start_time: '09:00', end_time: '10:00', sort_order: 1 });
+  const [deleteTarget, setDeleteTarget] = useState<TimeSlot | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -915,9 +1133,16 @@ export function AdminTimeSlotsPage() {
                   <td className="px-5 py-3 font-mono text-xs">{s.start_time}</td>
                   <td className="px-5 py-3 font-mono text-xs">{s.end_time}</td>
                   <td className="px-5 py-3"><StatusBadge status={s.is_active ? 'active' : 'inactive'} /></td>
-                  <td className="px-5 py-3 text-right">
+                  <td className="px-5 py-3 text-right space-x-2">
                     <button type="button" onClick={() => void toggleSlot(s)} className="text-xs font-semibold text-[#4F46E5] hover:underline">
                       {s.is_active ? 'Disable' : 'Enable'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(s)}
+                      className="p-1.5 rounded-lg text-[#EF4444] hover:bg-red-50 dark:hover:bg-red-950/40 inline-flex"
+                    >
+                      <Trash2 className="w-4 h-4" />
                     </button>
                   </td>
                 </tr>
@@ -926,6 +1151,15 @@ export function AdminTimeSlotsPage() {
           </table>
         </div>
       )}
+
+      <StructureDeleteModal
+        target={deleteTarget ? { id: deleteTarget.id, name: deleteTarget.label } : null}
+        entityTitle="Time Slot"
+        tableName="time_slots"
+        rpcEntity="time_slot"
+        onClose={() => setDeleteTarget(null)}
+        onDeleted={() => void load()}
+      />
 
       <Modal isOpen={modalOpen} onClose={() => setModalOpen(false)} title="Add Time Slot">
         <form onSubmit={handleSave} className="space-y-4">
