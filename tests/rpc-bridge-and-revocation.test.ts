@@ -1,8 +1,18 @@
-import type { ServerResponse } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { Readable } from 'node:stream';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { hashPasswordArgon2id } from '../server/lib/crypto';
 import { redisCacheGetOrSet } from '../server/lib/redis';
+import { handleAuthRoute } from '../server/routes/authRoutes';
 import { handleGatewayRpc } from '../server/services/rpcBridge';
 import type { ActiveSessionContext } from '../server/services/sessions';
+
+const sendTransactionalEmailMock = vi.fn().mockResolvedValue({ status: 'accepted' });
+
+vi.mock('../server/services/brevo', () => ({
+  sendTransactionalEmail: (...args: unknown[]) => sendTransactionalEmailMock(...args),
+  getBrevoQuotaStats: vi.fn(),
+}));
 
 const mockDb = {
   from: vi.fn(),
@@ -15,6 +25,9 @@ vi.mock('../server/lib/env', async () => {
     ...actual,
     getServerConfig: () => ({
       ...actual.getServerConfig(),
+      brevoApiKey: 'test-brevo-key',
+      brevoSenderEmail: 'no-reply@attendify.app',
+      brevoSenderName: 'Attendify',
       upstashRedisUrl: '',
       upstashRedisToken: '',
       statusReport: {
@@ -22,8 +35,8 @@ vi.mock('../server/lib/env', async () => {
         hasSupabaseSecretKey: true,
         supabaseConfigured: true,
         redisConfigured: false,
-        brevoConfigured: false,
-        brevoSenderConfigured: false,
+        brevoConfigured: true,
+        brevoSenderConfigured: true,
         turnstileConfigured: false,
         explicitOtpSecret: true,
         explicitSessionSecret: true,
@@ -31,6 +44,11 @@ vi.mock('../server/lib/env', async () => {
       },
     }),
     getServerDb: () => mockDb,
+    getCachedInstitutionSettings: vi.fn().mockResolvedValue({
+      require_login_email_verification_policy: 'every_login',
+      auth_session_idle_minutes: 120,
+      auth_session_max_hours: 24,
+    }),
   };
 });
 
@@ -217,5 +235,61 @@ describe('RPC Bridge & Concurrency Coalescing Integration', () => {
     for (const r of results) {
       expect(r.data).toEqual({ ok: true, seq: 1 });
     }
+  });
+
+  it('logs active teachers straight in without email OTP verification even when every_login policy is active', async () => {
+    const pw = 'TeacherDirectLogin#2026!';
+    const pwHash = await hashPasswordArgon2id(pw);
+    const trustedDevicesQueries = vi.fn();
+
+    mockDb.from.mockImplementation((table: string) => {
+      if (table === 'auth_rate_limits') {
+        return makeQueryBuilder({ data: [], error: null });
+      }
+      if (table === 'profiles') {
+        return makeQueryBuilder({
+          data: {
+            id: 'prof-t1',
+            email: 'teacher@college.edu',
+            full_name: 'Prof. Direct Teacher',
+            role: 'teacher',
+            status: 'active',
+            login_email_verification_enabled: true,
+            auth_credentials: { password_hash: pwHash, hash_algorithm: 'argon2id' },
+            mfa_totp_factors: [],
+          },
+          error: null,
+        });
+      }
+      if (table === 'teachers') {
+        return makeQueryBuilder({ data: { id: 'teach-1', approval_status: 'approved', is_active: true }, error: null });
+      }
+      if (table === 'trusted_devices') {
+        trustedDevicesQueries();
+        return makeQueryBuilder({ data: null, error: null });
+      }
+      if (table === 'auth_sessions') {
+        return {
+          insert: () => makeQueryBuilder({ data: { id: 'sess-t-direct' }, error: null }),
+        };
+      }
+      return makeQueryBuilder({ data: null, error: null });
+    });
+
+    const req = Readable.from([JSON.stringify({ email: 'teacher@college.edu', password: pw })]) as unknown as IncomingMessage;
+    req.method = 'POST';
+    req.headers = { 'content-type': 'application/json', 'user-agent': 'Vitest-Browser/1.0' };
+    req.socket = { remoteAddress: '127.0.0.1' } as IncomingMessage['socket'];
+
+    const { res, getResult } = createMockRes();
+    const handled = await handleAuthRoute('/login', req, res);
+
+    expect(handled).toBe(true);
+    const out = getResult();
+    expect(out.status).toBe(200);
+    expect(out.json?.role).toBe('teacher');
+    expect(out.json?.emailChallengeRequired).toBeUndefined();
+    expect(sendTransactionalEmailMock).not.toHaveBeenCalled();
+    expect(trustedDevicesQueries).not.toHaveBeenCalled();
   });
 });

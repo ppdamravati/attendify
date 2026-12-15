@@ -2865,16 +2865,16 @@ async function handleAuthRoute(subPath, req, res) {
         csrfToken: restricted.csrfToken
       }), true;
     }
-    const isAdmin = profile.role === "admin";
+    const skipLoginEmailChallenge = profile.role === "admin" || profile.role === "teacher";
     const deviceHash = sha256Hex(`dev:${profile.id}:${parsed.data.deviceFingerprint || ua}`);
     const emailPolicy = String(settings?.require_login_email_verification_policy ?? "new_device");
-    const shouldCheckDeviceForOtp = !isAdmin && Boolean(cfg.brevoApiKey && cfg.brevoSenderEmail) && (emailPolicy === "every_login" || emailPolicy === "new_device" || Boolean(profile.login_email_verification_enabled));
+    const shouldCheckDeviceForOtp = !skipLoginEmailChallenge && Boolean(cfg.brevoApiKey && cfg.brevoSenderEmail) && (emailPolicy === "every_login" || emailPolicy === "new_device" || Boolean(profile.login_email_verification_enabled));
     const [trustedRes, roleSubRes] = await Promise.all([
       shouldCheckDeviceForOtp ? db.from("trusted_devices").select("id").eq("user_id", profile.id).eq("device_hash", deviceHash).maybeSingle() : Promise.resolve({ data: { id: "skipped" } }),
       profile.role === "teacher" ? db.from("teachers").select("*, department:departments(*)").eq("profile_id", profile.id).maybeSingle() : profile.role === "student" ? db.from("students").select("*, course:courses(*), academic_year:academic_years(*), semester:semesters(*), division:divisions(*), batch:batches(*)").eq("profile_id", profile.id).maybeSingle() : profile.role === "hod" ? db.from("hod_departments").select("*, department:departments(*)").eq("profile_id", profile.id) : profile.role === "parent" ? db.from("parent_student_links").select("*, student:students(*, course:courses(*), semester:semesters(*), division:divisions(*))").eq("parent_profile_id", profile.id).eq("verification_status", "verified") : Promise.resolve({ data: null })
     ]);
     const isNewDevice = !trustedRes.data;
-    const requireEmailChallenge = !isAdmin && Boolean(cfg.brevoApiKey && cfg.brevoSenderEmail) && (emailPolicy === "every_login" || Boolean(profile.login_email_verification_enabled) || emailPolicy === "new_device" && isNewDevice);
+    const requireEmailChallenge = !skipLoginEmailChallenge && Boolean(cfg.brevoApiKey && cfg.brevoSenderEmail) && (emailPolicy === "every_login" || Boolean(profile.login_email_verification_enabled) || emailPolicy === "new_device" && isNewDevice);
     if (requireEmailChallenge) {
       const otpRes = await createOtpChallenge({
         purpose: "login",
@@ -2962,7 +2962,7 @@ async function handleAuthRoute(subPath, req, res) {
           userAgent: ua,
           aalLevel: "aal1"
         }),
-        !isAdmin && isNewDevice && cfg.brevoApiKey ? sendTransactionalEmail({
+        !skipLoginEmailChallenge && isNewDevice && cfg.brevoApiKey ? sendTransactionalEmail({
           recipientEmail: email,
           recipientName: profile.full_name,
           templateKey: "new_device_login",

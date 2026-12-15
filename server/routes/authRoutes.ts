@@ -830,12 +830,12 @@ export async function handleAuthRoute(
       }), true;
     }
 
-    // Admin direct sign-in: never send email verification codes or login alerts
-    const isAdmin = profile.role === 'admin';
+    // Admin & Teacher direct sign-in: never send email verification codes or block on login alerts
+    const skipLoginEmailChallenge = profile.role === 'admin' || profile.role === 'teacher';
     const deviceHash = sha256Hex(`dev:${profile.id}:${parsed.data.deviceFingerprint || ua}`);
     const emailPolicy = String(settings?.require_login_email_verification_policy ?? 'new_device');
     const shouldCheckDeviceForOtp =
-      !isAdmin &&
+      !skipLoginEmailChallenge &&
       Boolean(cfg.brevoApiKey && cfg.brevoSenderEmail) &&
       (emailPolicy === 'every_login' || emailPolicy === 'new_device' || Boolean(profile.login_email_verification_enabled));
 
@@ -856,7 +856,7 @@ export async function handleAuthRoute(
 
     const isNewDevice = !trustedRes.data;
     const requireEmailChallenge =
-      !isAdmin &&
+      !skipLoginEmailChallenge &&
       Boolean(cfg.brevoApiKey && cfg.brevoSenderEmail) &&
       (emailPolicy === 'every_login' ||
         Boolean(profile.login_email_verification_enabled) ||
@@ -955,7 +955,7 @@ export async function handleAuthRoute(
           userAgent: ua,
           aalLevel: 'aal1',
         }),
-        !isAdmin && isNewDevice && cfg.brevoApiKey
+        !skipLoginEmailChallenge && isNewDevice && cfg.brevoApiKey
           ? sendTransactionalEmail({
               recipientEmail: email,
               recipientName: profile.full_name,
@@ -1237,7 +1237,7 @@ export async function handleAuthRoute(
     }
 
     const { data: prof } = await db.from('profiles').select('id, full_name').eq('email', email).maybeSingle();
-    let challengeId = crypto.randomUUID(); // decoy ID when email doesn't exist to avoid leaking account existence
+    let challengeId: string = crypto.randomUUID(); // decoy ID when email doesn't exist to avoid leaking account existence
 
     if (prof) {
       const otpRes = await createOtpChallenge({
