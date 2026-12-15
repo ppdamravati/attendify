@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getCachedInstitutionSettings, getServerDb } from '../lib/env';
 import { constantTimeEqualHex, generateOpaqueToken, hashToken, sha256Hex } from '../lib/crypto';
+import { redisDeleteKeys, redisGetJson, redisSetJson } from '../lib/redis';
 import {
   buildSessionCookie,
   clearSessionCookie,
@@ -9,6 +10,19 @@ import {
   parseCookies,
   SESSION_COOKIE_NAME,
 } from '../lib/http';
+
+const SESSION_CACHE_TTL_SEC = 60;
+const inflightSessionLookups = new Map<string, Promise<ActiveSessionContext | null>>();
+
+function sessionCacheKey(tokenHash: string): string {
+  return `attendify:v1:sess:${tokenHash}`;
+}
+
+interface CachedSessionPayload {
+  context: ActiveSessionContext;
+  idleExpiresAtMs: number;
+  absoluteExpiresAtMs: number;
+}
 
 export interface ActiveSessionContext {
   sessionId: string;
@@ -23,6 +37,12 @@ export interface ActiveSessionContext {
   csrfToken: string;
   deviceHash: string;
   createdAt: string;
+  teacherId?: string | null;
+  studentId?: string | null;
+  studentDivisionId?: string | null;
+  studentAcademicYearId?: string | null;
+  studentSemesterId?: string | null;
+  studentCourseId?: string | null;
 }
 
 export async function createServerSession(params: {
@@ -98,97 +118,173 @@ export async function getSessionFromRequest(
   const rawToken = cookies[SESSION_COOKIE_NAME];
   if (!rawToken) return null;
 
-  const db = getServerDb();
   const tokenHash = hashToken(rawToken);
+  const cacheKey = sessionCacheKey(tokenHash);
 
-  const { data: sessionRow } = await db
-    .from('auth_sessions')
-    .select('*, profile:profiles(id, email, role, status, mfa_totp_factors(verified_at))')
-    .eq('token_hash', tokenHash)
-    .maybeSingle();
+  if (!options?.allowRestricted) {
+    const cached = await redisGetJson<CachedSessionPayload>(cacheKey);
+    const nowMs = Date.now();
+    if (
+      cached?.context &&
+      !cached.context.isRestricted &&
+      cached.idleExpiresAtMs > nowMs &&
+      cached.absoluteExpiresAtMs > nowMs &&
+      !['suspended', 'inactive', 'disabled'].includes(cached.context.profileStatus)
+    ) {
+      return cached.context;
+    }
 
-  if (!sessionRow) return null;
-  if (sessionRow.revoked_at) return null;
-
-  const now = new Date();
-  if (new Date(sessionRow.idle_expires_at) <= now || new Date(sessionRow.absolute_expires_at) <= now) {
-    await db
-      .from('auth_sessions')
-      .update({ revoked_at: now.toISOString(), revoked_reason: 'Expired' })
-      .eq('id', sessionRow.id);
-    return null;
-  }
-
-  if (sessionRow.is_restricted && !options?.allowRestricted) {
-    return null;
-  }
-
-  const embedded = (sessionRow as unknown as {
-    profile?:
-      | {
-          id: string;
-          email: string;
-          role: ActiveSessionContext['role'];
-          status: string;
-          mfa_totp_factors?: { verified_at: string | null } | Array<{ verified_at: string | null }> | null;
-        }
-      | Array<{
-          id: string;
-          email: string;
-          role: ActiveSessionContext['role'];
-          status: string;
-          mfa_totp_factors?: { verified_at: string | null } | Array<{ verified_at: string | null }> | null;
-        }>
-      | null;
-  }).profile;
-  const profile = Array.isArray(embedded) ? embedded[0] : embedded;
-
-  if (!profile) return null;
-
-  // Immediately reject sessions belonging to suspended/disabled users
-  if (['suspended', 'inactive', 'disabled'].includes(profile.status)) {
-    await db
-      .from('auth_sessions')
-      .update({ revoked_at: now.toISOString(), revoked_reason: 'Account suspended/disabled' })
-      .eq('id', sessionRow.id);
-    return null;
-  }
-
-  if (options?.touchActivity !== false) {
-    const lastActiveMs = new Date(sessionRow.last_activity_at).getTime();
-    // Skip redundant DB write when session activity was updated within the last 5 minutes
-    if (now.getTime() - lastActiveMs > 5 * 60_000) {
-      const settings = await getCachedInstitutionSettings();
-      const idleMinutes = Number(settings?.auth_session_idle_minutes ?? 120);
-      await db
-        .from('auth_sessions')
-        .update({
-          last_activity_at: now.toISOString(),
-          idle_expires_at: new Date(now.getTime() + idleMinutes * 60_000).toISOString(),
-        })
-        .eq('id', sessionRow.id);
+    const existing = inflightSessionLookups.get(tokenHash);
+    if (existing) {
+      return existing;
     }
   }
 
-  const mfaNode = profile.mfa_totp_factors;
-  const hasVerifiedMfa = Array.isArray(mfaNode)
-    ? Boolean(mfaNode[0]?.verified_at)
-    : Boolean(mfaNode?.verified_at);
+  const resolveFromDb = async (): Promise<ActiveSessionContext | null> => {
+    const db = getServerDb();
 
-  return {
-    sessionId: sessionRow.id,
-    userId: profile.id,
-    email: profile.email,
-    role: profile.role,
-    profileStatus: profile.status,
-    aalLevel: sessionRow.aal_level === 'aal2' ? 'aal2' : 'aal1',
-    hasVerifiedMfa,
-    isRestricted: Boolean(sessionRow.is_restricted),
-    pendingChallengeId: sessionRow.pending_challenge_id ?? null,
-    csrfToken: sessionRow.csrf_token,
-    deviceHash: sessionRow.device_hash,
-    createdAt: sessionRow.created_at,
+    const { data: sessionRow } = await db
+      .from('auth_sessions')
+      .select('*, profile:profiles(id, email, role, status, mfa_totp_factors(verified_at))')
+      .eq('token_hash', tokenHash)
+      .maybeSingle();
+
+    if (!sessionRow) return null;
+    if (sessionRow.revoked_at) return null;
+
+    const now = new Date();
+    if (new Date(sessionRow.idle_expires_at) <= now || new Date(sessionRow.absolute_expires_at) <= now) {
+      await db
+        .from('auth_sessions')
+        .update({ revoked_at: now.toISOString(), revoked_reason: 'Expired' })
+        .eq('id', sessionRow.id);
+      return null;
+    }
+
+    if (sessionRow.is_restricted && !options?.allowRestricted) {
+      return null;
+    }
+
+    const embedded = (sessionRow as unknown as {
+      profile?:
+        | {
+            id: string;
+            email: string;
+            role: ActiveSessionContext['role'];
+            status: string;
+            mfa_totp_factors?: { verified_at: string | null } | Array<{ verified_at: string | null }> | null;
+          }
+        | Array<{
+            id: string;
+            email: string;
+            role: ActiveSessionContext['role'];
+            status: string;
+            mfa_totp_factors?: { verified_at: string | null } | Array<{ verified_at: string | null }> | null;
+          }>
+        | null;
+    }).profile;
+    const profile = Array.isArray(embedded) ? embedded[0] : embedded;
+
+    if (!profile) return null;
+
+    // Immediately reject sessions belonging to suspended/disabled users
+    if (['suspended', 'inactive', 'disabled'].includes(profile.status)) {
+      await db
+        .from('auth_sessions')
+        .update({ revoked_at: now.toISOString(), revoked_reason: 'Account suspended/disabled' })
+        .eq('id', sessionRow.id);
+      return null;
+    }
+
+    const [roleEntityRes] = await Promise.all([
+      profile.role === 'teacher'
+        ? db
+            .from('teachers')
+            .select('id')
+            .eq('profile_id', profile.id)
+            .eq('approval_status', 'approved')
+            .eq('is_active', true)
+            .maybeSingle()
+        : profile.role === 'student'
+          ? db
+              .from('students')
+              .select('id, division_id, academic_year_id, semester_id, course_id')
+              .eq('profile_id', profile.id)
+              .eq('verification_status', 'verified')
+              .eq('is_active', true)
+              .maybeSingle()
+          : Promise.resolve({ data: null }),
+      options?.touchActivity !== false &&
+      now.getTime() - new Date(sessionRow.last_activity_at).getTime() > 5 * 60_000
+        ? (async () => {
+            const settings = await getCachedInstitutionSettings();
+            const idleMinutes = Number(settings?.auth_session_idle_minutes ?? 120);
+            await db
+              .from('auth_sessions')
+              .update({
+                last_activity_at: now.toISOString(),
+                idle_expires_at: new Date(now.getTime() + idleMinutes * 60_000).toISOString(),
+              })
+              .eq('id', sessionRow.id);
+          })()
+        : Promise.resolve(),
+    ]);
+
+    const mfaNode = profile.mfa_totp_factors;
+    const hasVerifiedMfa = Array.isArray(mfaNode)
+      ? Boolean(mfaNode[0]?.verified_at)
+      : Boolean(mfaNode?.verified_at);
+
+    const roleData = roleEntityRes?.data as
+      | { id?: string; division_id?: string; academic_year_id?: string; semester_id?: string; course_id?: string }
+      | null
+      | undefined;
+
+    const context: ActiveSessionContext = {
+      sessionId: sessionRow.id,
+      userId: profile.id,
+      email: profile.email,
+      role: profile.role,
+      profileStatus: profile.status,
+      aalLevel: sessionRow.aal_level === 'aal2' ? 'aal2' : 'aal1',
+      hasVerifiedMfa,
+      isRestricted: Boolean(sessionRow.is_restricted),
+      pendingChallengeId: sessionRow.pending_challenge_id ?? null,
+      csrfToken: sessionRow.csrf_token,
+      deviceHash: sessionRow.device_hash,
+      createdAt: sessionRow.created_at,
+      teacherId: profile.role === 'teacher' ? (roleData?.id ?? null) : null,
+      studentId: profile.role === 'student' ? (roleData?.id ?? null) : null,
+      studentDivisionId: profile.role === 'student' ? (roleData?.division_id ?? null) : null,
+      studentAcademicYearId: profile.role === 'student' ? (roleData?.academic_year_id ?? null) : null,
+      studentSemesterId: profile.role === 'student' ? (roleData?.semester_id ?? null) : null,
+      studentCourseId: profile.role === 'student' ? (roleData?.course_id ?? null) : null,
+    };
+
+    if (!context.isRestricted) {
+      await redisSetJson(
+        cacheKey,
+        {
+          context,
+          idleExpiresAtMs: new Date(sessionRow.idle_expires_at).getTime(),
+          absoluteExpiresAtMs: new Date(sessionRow.absolute_expires_at).getTime(),
+        } satisfies CachedSessionPayload,
+        SESSION_CACHE_TTL_SEC
+      );
+    }
+
+    return context;
   };
+
+  if (options?.allowRestricted) {
+    return resolveFromDb();
+  }
+
+  const lookupPromise = resolveFromDb().finally(() => {
+    inflightSessionLookups.delete(tokenHash);
+  });
+  inflightSessionLookups.set(tokenHash, lookupPromise);
+  return lookupPromise;
 }
 
 export function verifyCsrfHeader(req: IncomingMessage, session: ActiveSessionContext): boolean {
@@ -229,11 +325,15 @@ export async function revokeCurrentSession(req: IncomingMessage, res: ServerResp
   const cookies = parseCookies(req);
   const rawToken = cookies[SESSION_COOKIE_NAME];
   if (rawToken) {
+    const tokenHash = hashToken(rawToken);
     const db = getServerDb();
-    await db
-      .from('auth_sessions')
-      .update({ revoked_at: new Date().toISOString(), revoked_reason: 'User sign-out' })
-      .eq('token_hash', hashToken(rawToken));
+    await Promise.all([
+      db
+        .from('auth_sessions')
+        .update({ revoked_at: new Date().toISOString(), revoked_reason: 'User sign-out' })
+        .eq('token_hash', tokenHash),
+      redisDeleteKeys([sessionCacheKey(tokenHash)]),
+    ]);
   }
   res.setHeader('Set-Cookie', clearSessionCookie(req));
 }
@@ -244,10 +344,26 @@ export async function revokeUserSessions(
   reason: string
 ): Promise<number> {
   const db = getServerDb();
-  const { data } = await db.rpc('revoke_user_auth_sessions', {
-    p_user_id: userId,
-    p_except_session_id: exceptSessionId,
-    p_reason: reason,
-  });
+  let hashQuery = db
+    .from('auth_sessions')
+    .select('id, token_hash')
+    .eq('user_id', userId)
+    .is('revoked_at', null);
+  if (exceptSessionId) {
+    hashQuery = hashQuery.neq('id', exceptSessionId);
+  }
+  const { data: activeRows } = await hashQuery;
+  const cacheKeys = ((activeRows ?? []) as Array<{ token_hash: string }>).map((row) =>
+    sessionCacheKey(row.token_hash)
+  );
+
+  const [{ data }] = await Promise.all([
+    db.rpc('revoke_user_auth_sessions', {
+      p_user_id: userId,
+      p_except_session_id: exceptSessionId,
+      p_reason: reason,
+    }),
+    cacheKeys.length > 0 ? redisDeleteKeys(cacheKeys) : Promise.resolve(0),
+  ]);
   return Number(data ?? 0);
 }

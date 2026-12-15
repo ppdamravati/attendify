@@ -296,8 +296,9 @@ function generateRecoveryCodes(count = 8) {
 
 // server/lib/redis.ts
 import { Redis } from "@upstash/redis";
-var REDIS_TIMEOUT_MS = 1200;
+var REDIS_TIMEOUT_MS = 2500;
 var CIRCUIT_OPEN_MS = 15e3;
+var CIRCUIT_ERROR_THRESHOLD = 3;
 var CACHE_TTL = {
   DASHBOARD_SUMMARY: 30,
   SUBJECT_ATTENDANCE: 60,
@@ -309,6 +310,8 @@ var CACHE_TTL = {
 var cachedClient = null;
 var cachedClientKey = "";
 var circuitOpenUntil = 0;
+var consecutiveRedisErrors = 0;
+var inflightRedisGets = /* @__PURE__ */ new Map();
 var telemetry = {
   hits: 0,
   misses: 0,
@@ -360,15 +363,19 @@ async function withRedisGuard(operation, cmdWeight = 1) {
     ]);
     if (timer) clearTimeout(timer);
     const durationMs = Number((performance.now() - started).toFixed(1));
+    consecutiveRedisErrors = 0;
     telemetry.lastLatencyMs = durationMs;
     telemetry.commandsEstimated += cmdWeight;
     return { ok: true, value, durationMs };
   } catch (err) {
     if (timer) clearTimeout(timer);
     telemetry.errors += 1;
+    consecutiveRedisErrors += 1;
     telemetry.lastErrorMessage = err instanceof Error ? err.message : "Redis error";
     telemetry.lastErrorAt = (/* @__PURE__ */ new Date()).toISOString();
-    circuitOpenUntil = Date.now() + CIRCUIT_OPEN_MS;
+    if (consecutiveRedisErrors >= CIRCUIT_ERROR_THRESHOLD) {
+      circuitOpenUntil = Date.now() + CIRCUIT_OPEN_MS;
+    }
     return { ok: false, reason: telemetry.lastErrorMessage };
   }
 }
@@ -377,16 +384,36 @@ function buildCacheKey(institutionId, ...parts) {
   return `attendify:v1:inst:${safeInst}:${parts.map((p) => String(p).replace(/[^a-zA-Z0-9_-]/g, "_")).join(":")}`;
 }
 async function redisGetJson(key) {
-  const res = await withRedisGuard((r) => r.get(key), 1);
-  if (!res.ok) return null;
-  if (res.value !== null && res.value !== void 0) {
+  const existing = inflightRedisGets.get(key);
+  if (existing) {
+    const val = await existing;
+    if (val !== null && val !== void 0) {
+      telemetry.hits += 1;
+      return val;
+    }
+    return null;
+  }
+  const getPromise = (async () => {
+    const res = await withRedisGuard((r) => r.get(key), 1);
+    if (!res.ok) return null;
+    return res.value ?? null;
+  })();
+  inflightRedisGets.set(key, getPromise);
+  let value = null;
+  try {
+    value = await getPromise;
+  } finally {
+    inflightRedisGets.delete(key);
+  }
+  if (value !== null && value !== void 0) {
     telemetry.hits += 1;
-    return res.value;
+    return value;
   }
   telemetry.misses += 1;
   return null;
 }
 async function redisSetJson(key, value, ttlSeconds) {
+  inflightRedisGets.delete(key);
   const res = await withRedisGuard((r) => r.set(key, value, { ex: Math.max(1, Math.floor(ttlSeconds)) }), 1);
   if (res.ok) {
     telemetry.sets += 1;
@@ -397,6 +424,7 @@ async function redisSetJson(key, value, ttlSeconds) {
 async function redisDeleteKeys(keys) {
   const unique = [...new Set(keys.filter(Boolean))];
   if (unique.length === 0) return 0;
+  for (const k of unique) inflightRedisGets.delete(k);
   const res = await withRedisGuard((r) => r.del(...unique), 1);
   if (res.ok) {
     telemetry.invalidations += unique.length;
@@ -404,28 +432,50 @@ async function redisDeleteKeys(keys) {
   }
   return 0;
 }
+var inflightCacheFetches = /* @__PURE__ */ new Map();
 async function redisCacheGetOrSet(params) {
   const cached = await redisGetJson(params.key);
   if (cached !== null) {
     return { data: cached, cacheStatus: "hit" };
   }
-  const fetchStartMs = Date.now();
-  const freshData = await params.fetcher();
-  let skipWrite = false;
-  if (params.fenceKey) {
-    const fenceRes = await withRedisGuard((r) => r.get(params.fenceKey), 1);
-    if (fenceRes.ok && typeof fenceRes.value === "number" && fenceRes.value >= fetchStartMs - 50) {
-      skipWrite = true;
+  const existingInflight = inflightCacheFetches.get(params.key);
+  if (existingInflight) {
+    return await existingInflight;
+  }
+  const runFetch = (async () => {
+    const fetchStartMs = Date.now();
+    const freshData = await params.fetcher();
+    let skipWrite = false;
+    if (params.fenceKey) {
+      const fenceRes = await withRedisGuard((r) => r.get(params.fenceKey), 1);
+      if (fenceRes.ok && typeof fenceRes.value === "number" && fenceRes.value >= fetchStartMs - 50) {
+        skipWrite = true;
+      }
     }
+    if (!skipWrite) {
+      await redisSetJson(params.key, freshData, params.ttlSeconds);
+    }
+    return { data: freshData, cacheStatus: getRedisClient() ? "miss" : "bypass" };
+  })();
+  inflightCacheFetches.set(params.key, runFetch);
+  try {
+    return await runFetch;
+  } finally {
+    inflightCacheFetches.delete(params.key);
   }
-  if (!skipWrite) {
-    await redisSetJson(params.key, freshData, params.ttlSeconds);
-  }
-  return { data: freshData, cacheStatus: getRedisClient() ? "miss" : "bypass" };
 }
 async function invalidateAttendanceMutationCaches(params) {
   const inst = params.institutionId || "default";
-  const keysToDelete = [buildCacheKey(inst, "admin", "overview")];
+  const todayStr = params.sessionDate || new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(/* @__PURE__ */ new Date());
+  const keysToDelete = [
+    buildCacheKey(inst, "admin", "overview"),
+    buildCacheKey(inst, "sessions", "today", todayStr)
+  ];
   if (params.teacherId) {
     keysToDelete.push(buildCacheKey(inst, "teacher", params.teacherId, "overview"));
   }
@@ -478,13 +528,29 @@ async function getInstitutionSettingsWithRedis(institutionId = "default") {
   }
   return fresh;
 }
+var ttEpochL1 = /* @__PURE__ */ new Map();
+var ttEpochInflight = /* @__PURE__ */ new Map();
 async function getTimetableEpoch(institutionId = "default") {
+  const cached = ttEpochL1.get(institutionId);
+  if (cached && Date.now() - cached.fetchedAt < 3e3) {
+    return cached.epoch;
+  }
+  const existing = ttEpochInflight.get(institutionId);
+  if (existing) return existing;
   const key = buildCacheKey(institutionId, "tt", "epoch");
-  const res = await withRedisGuard((r) => r.get(key), 1);
-  if (res.ok && typeof res.value === "number") return res.value;
-  return 1;
+  const p = (async () => {
+    const res = await withRedisGuard((r) => r.get(key), 1);
+    const epoch = res.ok && typeof res.value === "number" ? res.value : 1;
+    ttEpochL1.set(institutionId, { epoch, fetchedAt: Date.now() });
+    return epoch;
+  })().finally(() => {
+    ttEpochInflight.delete(institutionId);
+  });
+  ttEpochInflight.set(institutionId, p);
+  return p;
 }
 async function invalidateTimetableCaches(institutionId = "default") {
+  ttEpochL1.delete(institutionId);
   const key = buildCacheKey(institutionId, "tt", "epoch");
   await withRedisGuard((r) => r.incr(key), 1);
 }
@@ -1956,6 +2022,11 @@ async function sendTransactionalEmail(params) {
 }
 
 // server/services/sessions.ts
+var SESSION_CACHE_TTL_SEC = 60;
+var inflightSessionLookups = /* @__PURE__ */ new Map();
+function sessionCacheKey(tokenHash) {
+  return `attendify:v1:sess:${tokenHash}`;
+}
 async function createServerSession(params) {
   const db = getServerDb();
   let idleMinutes = params.idleMinutes;
@@ -2002,53 +2073,94 @@ async function getSessionFromRequest(req, options) {
   const cookies = parseCookies(req);
   const rawToken = cookies[SESSION_COOKIE_NAME];
   if (!rawToken) return null;
-  const db = getServerDb();
   const tokenHash = hashToken(rawToken);
-  const { data: sessionRow } = await db.from("auth_sessions").select("*, profile:profiles(id, email, role, status, mfa_totp_factors(verified_at))").eq("token_hash", tokenHash).maybeSingle();
-  if (!sessionRow) return null;
-  if (sessionRow.revoked_at) return null;
-  const now = /* @__PURE__ */ new Date();
-  if (new Date(sessionRow.idle_expires_at) <= now || new Date(sessionRow.absolute_expires_at) <= now) {
-    await db.from("auth_sessions").update({ revoked_at: now.toISOString(), revoked_reason: "Expired" }).eq("id", sessionRow.id);
-    return null;
-  }
-  if (sessionRow.is_restricted && !options?.allowRestricted) {
-    return null;
-  }
-  const embedded = sessionRow.profile;
-  const profile = Array.isArray(embedded) ? embedded[0] : embedded;
-  if (!profile) return null;
-  if (["suspended", "inactive", "disabled"].includes(profile.status)) {
-    await db.from("auth_sessions").update({ revoked_at: now.toISOString(), revoked_reason: "Account suspended/disabled" }).eq("id", sessionRow.id);
-    return null;
-  }
-  if (options?.touchActivity !== false) {
-    const lastActiveMs = new Date(sessionRow.last_activity_at).getTime();
-    if (now.getTime() - lastActiveMs > 5 * 6e4) {
-      const settings = await getCachedInstitutionSettings();
-      const idleMinutes = Number(settings?.auth_session_idle_minutes ?? 120);
-      await db.from("auth_sessions").update({
-        last_activity_at: now.toISOString(),
-        idle_expires_at: new Date(now.getTime() + idleMinutes * 6e4).toISOString()
-      }).eq("id", sessionRow.id);
+  const cacheKey = sessionCacheKey(tokenHash);
+  if (!options?.allowRestricted) {
+    const cached = await redisGetJson(cacheKey);
+    const nowMs = Date.now();
+    if (cached?.context && !cached.context.isRestricted && cached.idleExpiresAtMs > nowMs && cached.absoluteExpiresAtMs > nowMs && !["suspended", "inactive", "disabled"].includes(cached.context.profileStatus)) {
+      return cached.context;
+    }
+    const existing = inflightSessionLookups.get(tokenHash);
+    if (existing) {
+      return existing;
     }
   }
-  const mfaNode = profile.mfa_totp_factors;
-  const hasVerifiedMfa = Array.isArray(mfaNode) ? Boolean(mfaNode[0]?.verified_at) : Boolean(mfaNode?.verified_at);
-  return {
-    sessionId: sessionRow.id,
-    userId: profile.id,
-    email: profile.email,
-    role: profile.role,
-    profileStatus: profile.status,
-    aalLevel: sessionRow.aal_level === "aal2" ? "aal2" : "aal1",
-    hasVerifiedMfa,
-    isRestricted: Boolean(sessionRow.is_restricted),
-    pendingChallengeId: sessionRow.pending_challenge_id ?? null,
-    csrfToken: sessionRow.csrf_token,
-    deviceHash: sessionRow.device_hash,
-    createdAt: sessionRow.created_at
+  const resolveFromDb = async () => {
+    const db = getServerDb();
+    const { data: sessionRow } = await db.from("auth_sessions").select("*, profile:profiles(id, email, role, status, mfa_totp_factors(verified_at))").eq("token_hash", tokenHash).maybeSingle();
+    if (!sessionRow) return null;
+    if (sessionRow.revoked_at) return null;
+    const now = /* @__PURE__ */ new Date();
+    if (new Date(sessionRow.idle_expires_at) <= now || new Date(sessionRow.absolute_expires_at) <= now) {
+      await db.from("auth_sessions").update({ revoked_at: now.toISOString(), revoked_reason: "Expired" }).eq("id", sessionRow.id);
+      return null;
+    }
+    if (sessionRow.is_restricted && !options?.allowRestricted) {
+      return null;
+    }
+    const embedded = sessionRow.profile;
+    const profile = Array.isArray(embedded) ? embedded[0] : embedded;
+    if (!profile) return null;
+    if (["suspended", "inactive", "disabled"].includes(profile.status)) {
+      await db.from("auth_sessions").update({ revoked_at: now.toISOString(), revoked_reason: "Account suspended/disabled" }).eq("id", sessionRow.id);
+      return null;
+    }
+    const [roleEntityRes] = await Promise.all([
+      profile.role === "teacher" ? db.from("teachers").select("id").eq("profile_id", profile.id).eq("approval_status", "approved").eq("is_active", true).maybeSingle() : profile.role === "student" ? db.from("students").select("id, division_id, academic_year_id, semester_id, course_id").eq("profile_id", profile.id).eq("verification_status", "verified").eq("is_active", true).maybeSingle() : Promise.resolve({ data: null }),
+      options?.touchActivity !== false && now.getTime() - new Date(sessionRow.last_activity_at).getTime() > 5 * 6e4 ? (async () => {
+        const settings = await getCachedInstitutionSettings();
+        const idleMinutes = Number(settings?.auth_session_idle_minutes ?? 120);
+        await db.from("auth_sessions").update({
+          last_activity_at: now.toISOString(),
+          idle_expires_at: new Date(now.getTime() + idleMinutes * 6e4).toISOString()
+        }).eq("id", sessionRow.id);
+      })() : Promise.resolve()
+    ]);
+    const mfaNode = profile.mfa_totp_factors;
+    const hasVerifiedMfa = Array.isArray(mfaNode) ? Boolean(mfaNode[0]?.verified_at) : Boolean(mfaNode?.verified_at);
+    const roleData = roleEntityRes?.data;
+    const context = {
+      sessionId: sessionRow.id,
+      userId: profile.id,
+      email: profile.email,
+      role: profile.role,
+      profileStatus: profile.status,
+      aalLevel: sessionRow.aal_level === "aal2" ? "aal2" : "aal1",
+      hasVerifiedMfa,
+      isRestricted: Boolean(sessionRow.is_restricted),
+      pendingChallengeId: sessionRow.pending_challenge_id ?? null,
+      csrfToken: sessionRow.csrf_token,
+      deviceHash: sessionRow.device_hash,
+      createdAt: sessionRow.created_at,
+      teacherId: profile.role === "teacher" ? roleData?.id ?? null : null,
+      studentId: profile.role === "student" ? roleData?.id ?? null : null,
+      studentDivisionId: profile.role === "student" ? roleData?.division_id ?? null : null,
+      studentAcademicYearId: profile.role === "student" ? roleData?.academic_year_id ?? null : null,
+      studentSemesterId: profile.role === "student" ? roleData?.semester_id ?? null : null,
+      studentCourseId: profile.role === "student" ? roleData?.course_id ?? null : null
+    };
+    if (!context.isRestricted) {
+      await redisSetJson(
+        cacheKey,
+        {
+          context,
+          idleExpiresAtMs: new Date(sessionRow.idle_expires_at).getTime(),
+          absoluteExpiresAtMs: new Date(sessionRow.absolute_expires_at).getTime()
+        },
+        SESSION_CACHE_TTL_SEC
+      );
+    }
+    return context;
   };
+  if (options?.allowRestricted) {
+    return resolveFromDb();
+  }
+  const lookupPromise = resolveFromDb().finally(() => {
+    inflightSessionLookups.delete(tokenHash);
+  });
+  inflightSessionLookups.set(tokenHash, lookupPromise);
+  return lookupPromise;
 }
 function verifyCsrfHeader(req, session) {
   const headerVal = req.headers["x-attendify-csrf"];
@@ -2074,18 +2186,33 @@ async function revokeCurrentSession(req, res) {
   const cookies = parseCookies(req);
   const rawToken = cookies[SESSION_COOKIE_NAME];
   if (rawToken) {
+    const tokenHash = hashToken(rawToken);
     const db = getServerDb();
-    await db.from("auth_sessions").update({ revoked_at: (/* @__PURE__ */ new Date()).toISOString(), revoked_reason: "User sign-out" }).eq("token_hash", hashToken(rawToken));
+    await Promise.all([
+      db.from("auth_sessions").update({ revoked_at: (/* @__PURE__ */ new Date()).toISOString(), revoked_reason: "User sign-out" }).eq("token_hash", tokenHash),
+      redisDeleteKeys([sessionCacheKey(tokenHash)])
+    ]);
   }
   res.setHeader("Set-Cookie", clearSessionCookie(req));
 }
 async function revokeUserSessions(userId, exceptSessionId, reason) {
   const db = getServerDb();
-  const { data } = await db.rpc("revoke_user_auth_sessions", {
-    p_user_id: userId,
-    p_except_session_id: exceptSessionId,
-    p_reason: reason
-  });
+  let hashQuery = db.from("auth_sessions").select("id, token_hash").eq("user_id", userId).is("revoked_at", null);
+  if (exceptSessionId) {
+    hashQuery = hashQuery.neq("id", exceptSessionId);
+  }
+  const { data: activeRows } = await hashQuery;
+  const cacheKeys = (activeRows ?? []).map(
+    (row) => sessionCacheKey(row.token_hash)
+  );
+  const [{ data }] = await Promise.all([
+    db.rpc("revoke_user_auth_sessions", {
+      p_user_id: userId,
+      p_except_session_id: exceptSessionId,
+      p_reason: reason
+    }),
+    cacheKeys.length > 0 ? redisDeleteKeys(cacheKeys) : Promise.resolve(0)
+  ]);
   return Number(data ?? 0);
 }
 
@@ -3724,18 +3851,22 @@ async function handleDashboardRoute(subPath, req, res) {
     if (session.role !== "teacher") {
       return sendJson(res, 403, { error: "Teacher privileges required." }), true;
     }
-    const { data: teacherRow } = await db.from("teachers").select("id").eq("profile_id", session.userId).eq("approval_status", "approved").eq("is_active", true).maybeSingle();
-    if (!teacherRow) {
+    let resolvedTeacherId = session.teacherId;
+    if (resolvedTeacherId === void 0) {
+      const { data: teacherRow } = await db.from("teachers").select("id").eq("profile_id", session.userId).eq("approval_status", "approved").eq("is_active", true).maybeSingle();
+      resolvedTeacherId = teacherRow?.id ?? null;
+    }
+    if (!resolvedTeacherId) {
       return sendJson(res, 403, { error: "Verified active teacher record required." }), true;
     }
-    const cacheKey = buildCacheKey(instId, "teacher", teacherRow.id, "overview");
+    const cacheKey = buildCacheKey(instId, "teacher", resolvedTeacherId, "overview");
     const { data, cacheStatus } = await redisCacheGetOrSet({
       key: cacheKey,
       ttlSeconds: CACHE_TTL.DASHBOARD_SUMMARY,
       fenceKey,
       fetcher: async () => {
         const { data: rpcData, error: rpcErr } = await db.rpc("get_teacher_dashboard_overview", {
-          p_teacher_id: teacherRow.id,
+          p_teacher_id: resolvedTeacherId,
           p_today: today,
           p_dow: dow
         });
@@ -3743,12 +3874,12 @@ async function handleDashboardRoute(subPath, req, res) {
           return { ok: true, source: "rpc", ...rpcData };
         }
         const [assignRes, ttRes, sessTodayRes, sessRecentRes, draftRes, corrRes] = await Promise.all([
-          db.from("teacher_subject_assignments").select("*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*)))").eq("teacher_id", teacherRow.id),
-          db.from("timetable_entries").select("*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*))), time_slot:time_slots(*)").eq("teacher_id", teacherRow.id).eq("day_of_week", dow),
-          db.from("attendance_sessions").select("*").eq("teacher_id", teacherRow.id).eq("session_date", today),
-          db.from("attendance_sessions").select("*, subject:subjects(code, name), division:divisions(name)").eq("teacher_id", teacherRow.id).order("session_date", { ascending: false }).limit(7),
-          db.from("attendance_drafts").select("*, subject:subjects(code, name), division:divisions(name), time_slot:time_slots(label)").eq("teacher_id", teacherRow.id).order("updated_at", { ascending: false }),
-          db.from("attendance_corrections").select("id", { count: "exact", head: true }).eq("teacher_id", teacherRow.id).in("approval_status", ["pending", "under_review"])
+          db.from("teacher_subject_assignments").select("*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*)))").eq("teacher_id", resolvedTeacherId),
+          db.from("timetable_entries").select("*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*))), time_slot:time_slots(*)").eq("teacher_id", resolvedTeacherId).eq("day_of_week", dow),
+          db.from("attendance_sessions").select("*").eq("teacher_id", resolvedTeacherId).eq("session_date", today),
+          db.from("attendance_sessions").select("*, subject:subjects(code, name), division:divisions(name)").eq("teacher_id", resolvedTeacherId).order("session_date", { ascending: false }).limit(7),
+          db.from("attendance_drafts").select("*, subject:subjects(code, name), division:divisions(name), time_slot:time_slots(label)").eq("teacher_id", resolvedTeacherId).order("updated_at", { ascending: false }),
+          db.from("attendance_corrections").select("id", { count: "exact", head: true }).eq("teacher_id", resolvedTeacherId).in("approval_status", ["pending", "under_review"])
         ]);
         const sortedLectures = (ttRes.data ?? []).sort(
           (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
@@ -3772,7 +3903,19 @@ async function handleDashboardRoute(subPath, req, res) {
     if (session.role !== "student") {
       return sendJson(res, 403, { error: "Student privileges required." }), true;
     }
-    const { data: studentRow } = await db.from("students").select("id, division_id, academic_year_id, semester_id, course_id").eq("profile_id", session.userId).eq("verification_status", "verified").eq("is_active", true).maybeSingle();
+    let studentRow = null;
+    if (session.studentId !== void 0) {
+      studentRow = session.studentId ? {
+        id: session.studentId,
+        division_id: session.studentDivisionId,
+        academic_year_id: session.studentAcademicYearId,
+        semester_id: session.studentSemesterId,
+        course_id: session.studentCourseId
+      } : null;
+    } else {
+      const { data: fetchedStudent } = await db.from("students").select("id, division_id, academic_year_id, semester_id, course_id").eq("profile_id", session.userId).eq("verification_status", "verified").eq("is_active", true).maybeSingle();
+      studentRow = fetchedStudent;
+    }
     if (!studentRow) {
       return sendJson(res, 403, { error: "Verified active student record required." }), true;
     }
@@ -3795,8 +3938,8 @@ async function handleDashboardRoute(subPath, req, res) {
           db.from("attendance_records").select(
             "id, session_id, student_id, status, remarks, marked_at, session:attendance_sessions(session_date, lecture_type, subject_id, subject:subjects(code, name), time_slot:time_slots(start_time, end_time), teacher:teachers(profile:profiles!teachers_profile_id_fkey(full_name)))"
           ).eq("student_id", studentRow.id).order("marked_at", { ascending: false }).limit(200),
-          db.from("timetable_entries").select("*, subject:subjects(id, code, name), time_slot:time_slots(*), teacher:teachers(profile:profiles!teachers_profile_id_fkey(full_name))").eq("division_id", studentRow.division_id).eq("day_of_week", dow).neq("status", "cancelled"),
-          db.from("academic_calendar").select("*").eq("academic_year_id", studentRow.academic_year_id).gte("event_date", today).order("event_date").limit(4),
+          db.from("timetable_entries").select("*, subject:subjects(id, code, name), time_slot:time_slots(*), teacher:teachers(profile:profiles!teachers_profile_id_fkey(full_name))").eq("division_id", studentRow.division_id ?? "").eq("day_of_week", dow).neq("status", "cancelled"),
+          db.from("academic_calendar").select("*").eq("academic_year_id", studentRow.academic_year_id ?? "").gte("event_date", today).order("event_date").limit(4),
           db.from("announcements").select("*").order("publish_at", { ascending: false }).limit(5)
         ]);
         const allRecs = recRes.data ?? [];
@@ -3839,17 +3982,23 @@ async function handleDashboardRoute(subPath, req, res) {
     if (session.role !== "student") {
       return sendJson(res, 403, { error: "Student privileges required." }), true;
     }
-    const { data: studentRow } = await db.from("students").select("id").eq("profile_id", session.userId).eq("verification_status", "verified").eq("is_active", true).maybeSingle();
-    if (!studentRow) {
+    let resolvedStudentId = session.studentId;
+    if (resolvedStudentId === void 0) {
+      const { data: studentRow } = await db.from("students").select("id").eq("profile_id", session.userId).eq("verification_status", "verified").eq("is_active", true).maybeSingle();
+      resolvedStudentId = studentRow?.id ?? null;
+    }
+    if (!resolvedStudentId) {
       return sendJson(res, 403, { error: "Verified active student record required." }), true;
     }
-    const cacheKey = buildCacheKey(instId, "student", studentRow.id, "subjects");
+    const cacheKey = buildCacheKey(instId, "student", resolvedStudentId, "subjects");
     const { data, cacheStatus } = await redisCacheGetOrSet({
       key: cacheKey,
       ttlSeconds: CACHE_TTL.SUBJECT_ATTENDANCE,
       fenceKey,
       fetcher: async () => {
-        const { data: statsData, error } = await db.rpc("get_student_subject_stats", { p_student_id: studentRow.id });
+        const { data: statsData, error } = await db.rpc("get_student_subject_stats", {
+          p_student_id: resolvedStudentId
+        });
         if (error) throw new Error(error.message);
         return { ok: true, subjects: statsData ?? [] };
       }
@@ -3863,16 +4012,24 @@ async function handleDashboardRoute(subPath, req, res) {
     let teacherId = null;
     let studentDivisionId = null;
     if (session.role === "teacher") {
-      const { data: tRow } = await db.from("teachers").select("id").eq("profile_id", session.userId).maybeSingle();
-      if (!tRow) return sendJson(res, 403, { error: "Teacher profile not found." }), true;
-      teacherId = tRow.id;
-      scopeId = tRow.id;
+      if (session.teacherId !== void 0) {
+        teacherId = session.teacherId;
+      } else {
+        const { data: tRow } = await db.from("teachers").select("id").eq("profile_id", session.userId).maybeSingle();
+        teacherId = tRow?.id ?? null;
+      }
+      if (!teacherId) return sendJson(res, 403, { error: "Teacher profile not found." }), true;
+      scopeId = teacherId;
     } else if (session.role === "student") {
-      const { data: sRow } = await db.from("students").select("division_id").eq("profile_id", session.userId).maybeSingle();
-      if (!sRow) return sendJson(res, 403, { error: "Student profile not found." }), true;
-      studentDivisionId = sRow.division_id;
+      if (session.studentDivisionId !== void 0) {
+        studentDivisionId = session.studentDivisionId;
+      } else {
+        const { data: sRow } = await db.from("students").select("division_id").eq("profile_id", session.userId).maybeSingle();
+        studentDivisionId = sRow?.division_id ?? null;
+      }
+      if (!studentDivisionId) return sendJson(res, 403, { error: "Student profile not found." }), true;
       scopeKey = "student_div";
-      scopeId = sRow.division_id;
+      scopeId = studentDivisionId;
     } else if (session.role === "admin") {
       scopeKey = "admin";
       scopeId = "all";
@@ -3881,6 +4038,7 @@ async function handleDashboardRoute(subPath, req, res) {
     }
     const ttEpoch = await getTimetableEpoch(instId);
     const cacheKey = buildCacheKey(instId, "timetable", `v${ttEpoch}`, scopeKey, scopeId);
+    const todaySessKey = buildCacheKey(instId, "sessions", "today", today);
     const [{ data: cachedSchedule, cacheStatus }, { data: todaySessions }] = await Promise.all([
       redisCacheGetOrSet({
         key: cacheKey,
@@ -3914,7 +4072,15 @@ async function handleDashboardRoute(subPath, req, res) {
           };
         }
       }),
-      db.from("attendance_sessions").select("*").eq("session_date", today)
+      redisCacheGetOrSet({
+        key: todaySessKey,
+        ttlSeconds: CACHE_TTL.DASHBOARD_SUMMARY,
+        fenceKey,
+        fetcher: async () => {
+          const { data } = await db.from("attendance_sessions").select("*").eq("session_date", today);
+          return data ?? [];
+        }
+      })
     ]);
     sendJson(
       res,
@@ -4129,6 +4295,477 @@ async function handleDataRoute(subPath, req, res) {
   return sendJson(res, 403, { error: "Operation requires specialized authorized endpoint." }), true;
 }
 
+// server/services/rpcBridge.ts
+import crypto5 from "node:crypto";
+function sendRpcError(res, status, message, code = "P0001") {
+  sendJson(res, status, { message, error: message, code });
+  return true;
+}
+async function handleGatewayRpc(rpcName, payload, session, res) {
+  const db = getServerDb();
+  if (rpcName === "submit_attendance_atomic") {
+    const pSubjectId = String(payload.p_subject_id ?? "");
+    const pDivisionId = String(payload.p_division_id ?? "");
+    const pAcademicYearId = String(payload.p_academic_year_id ?? "");
+    const pSemesterId = String(payload.p_semester_id ?? "");
+    const pSessionDate = String(payload.p_session_date ?? "");
+    const pTimeSlotId = String(payload.p_time_slot_id ?? "");
+    const pLectureType = String(payload.p_lecture_type ?? "Theory");
+    const pTopicCovered = payload.p_topic_covered ? String(payload.p_topic_covered).trim() : null;
+    const pBatchId = payload.p_batch_id ? String(payload.p_batch_id) : null;
+    const pRecords = Array.isArray(payload.p_records) ? payload.p_records : [];
+    if (!pSubjectId || !pDivisionId || !pAcademicYearId || !pSemesterId || !pSessionDate || !pTimeSlotId) {
+      return sendRpcError(res, 400, "Missing required session details.");
+    }
+    if (pRecords.length === 0) {
+      return sendRpcError(res, 400, "Attendance records cannot be empty");
+    }
+    let teacherId = null;
+    if (session.role === "teacher") {
+      const { data: tRow } = await db.from("teachers").select("id, approval_status, is_active").eq("profile_id", session.userId).maybeSingle();
+      if (!tRow || tRow.approval_status !== "approved" || !tRow.is_active) {
+        return sendRpcError(res, 403, "Only approved active teachers can submit attendance");
+      }
+      teacherId = tRow.id;
+      const { data: assign } = await db.from("teacher_subject_assignments").select("id").eq("teacher_id", teacherId).eq("subject_id", pSubjectId).eq("division_id", pDivisionId).eq("academic_year_id", pAcademicYearId).eq("semester_id", pSemesterId).maybeSingle();
+      if (!assign) {
+        return sendRpcError(res, 403, "You are not assigned to this subject and division");
+      }
+    } else if (session.role !== "admin") {
+      return sendRpcError(res, 403, "Only approved active teachers can submit attendance");
+    } else {
+      const { data: tRow } = await db.from("teacher_subject_assignments").select("teacher_id").eq("subject_id", pSubjectId).eq("division_id", pDivisionId).limit(1).maybeSingle();
+      teacherId = tRow?.teacher_id ?? null;
+      if (!teacherId) {
+        return sendRpcError(res, 400, "No teacher assignment found for target subject and division");
+      }
+    }
+    const studentIds = pRecords.map((r) => String(r.student_id ?? "")).filter(Boolean);
+    const { data: approvedLeaves } = await db.from("leave_applications").select("student_id").in("student_id", studentIds).eq("status", "approved").lte("start_date", pSessionDate).gte("end_date", pSessionDate);
+    const approvedLeaveSet = new Set((approvedLeaves ?? []).map((l) => l.student_id));
+    for (const r of pRecords) {
+      const st = String(r.status ?? "");
+      if (!["present", "absent", "late", "approved_leave"].includes(st)) {
+        return sendRpcError(res, 400, `Invalid attendance status: ${st}`);
+      }
+    }
+    const { data: sessRow, error: sessErr } = await db.from("attendance_sessions").insert({
+      teacher_id: teacherId,
+      subject_id: pSubjectId,
+      division_id: pDivisionId,
+      batch_id: pBatchId || null,
+      academic_year_id: pAcademicYearId,
+      semester_id: pSemesterId,
+      session_date: pSessionDate,
+      time_slot_id: pTimeSlotId,
+      lecture_type: pLectureType,
+      topic_covered: pTopicCovered || null,
+      submission_status: "submitted"
+    }).select("id").single();
+    if (sessErr || !sessRow) {
+      const code = sessErr?.code === "23505" ? "23505" : "P0001";
+      return sendRpcError(res, code === "23505" ? 409 : 400, sessErr?.message ?? "Failed to create attendance session.", code);
+    }
+    const insertRows = pRecords.map((r) => {
+      const sid = String(r.student_id);
+      const hasApprovedLeave = approvedLeaveSet.has(sid);
+      const rawStatus = String(r.status);
+      const rawRemark = r.remarks ? String(r.remarks).trim() : null;
+      return {
+        session_id: sessRow.id,
+        student_id: sid,
+        status: hasApprovedLeave ? "approved_leave" : rawStatus,
+        remarks: hasApprovedLeave ? rawRemark || "Auto-marked from approved leave" : rawRemark
+      };
+    });
+    const { error: recErr } = await db.from("attendance_records").insert(insertRows);
+    if (recErr) {
+      await db.from("attendance_sessions").delete().eq("id", sessRow.id);
+      return sendRpcError(res, recErr.code === "23505" ? 409 : 400, recErr.message, recErr.code ?? "P0001");
+    }
+    const [subRes, stuRes] = await Promise.all([
+      db.from("subjects").select("name").eq("id", pSubjectId).maybeSingle(),
+      db.from("students").select("id, profile_id").in("id", studentIds),
+      teacherId ? db.from("attendance_drafts").delete().eq("teacher_id", teacherId).eq("subject_id", pSubjectId).eq("division_id", pDivisionId).eq("session_date", pSessionDate).eq("time_slot_id", pTimeSlotId) : Promise.resolve()
+    ]);
+    const subjectName = subRes.data?.name ?? "Subject";
+    const stuProfileMap = new Map((stuRes.data ?? []).map((s) => [s.id, s.profile_id]));
+    const notifRows = insertRows.filter((r) => Boolean(stuProfileMap.get(r.student_id))).map((r) => ({
+      user_id: stuProfileMap.get(r.student_id),
+      title: r.status === "absent" ? `Marked Absent \u2014 ${subjectName}` : `Attendance Recorded \u2014 ${subjectName}`,
+      message: `Your attendance on ${pSessionDate} was marked as ${r.status.replace("_", " ").toUpperCase()}.`,
+      category: r.status === "absent" ? "shortage" : "attendance",
+      link: "/student/history"
+    }));
+    await Promise.all([
+      notifRows.length > 0 ? db.from("notifications").insert(notifRows) : Promise.resolve(),
+      db.from("activity_logs").insert({
+        actor_id: session.userId,
+        actor_role: session.role,
+        action: "ATTENDANCE_SUBMITTED",
+        entity_type: "attendance_session",
+        entity_id: sessRow.id,
+        metadata: { subject_id: pSubjectId, division_id: pDivisionId, batch_id: pBatchId, session_date: pSessionDate }
+      }),
+      invalidateAttendanceMutationCaches({ studentIds, teacherId }),
+      ...notifRows.map((n) => invalidateNotificationUnreadCache(n.user_id))
+    ]);
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json");
+    res.setHeader("Cache-Control", "no-store");
+    res.end(JSON.stringify(sessRow.id));
+    return true;
+  }
+  if (rpcName === "update_session_attendance_within_window") {
+    const pRecordId = String(payload.p_record_id ?? "");
+    const pNewStatus = String(payload.p_new_status ?? "");
+    const pReason = String(payload.p_reason ?? "").trim();
+    if (pReason.length < 5) return sendRpcError(res, 400, "Modification reason must be at least 5 characters");
+    if (!["present", "absent", "late", "approved_leave"].includes(pNewStatus)) {
+      return sendRpcError(res, 400, "Invalid status");
+    }
+    const { data: rec } = await db.from("attendance_records").select("*").eq("id", pRecordId).maybeSingle();
+    if (!rec) return sendRpcError(res, 404, "Record not found");
+    const { data: sess } = await db.from("attendance_sessions").select("*").eq("id", rec.session_id).maybeSingle();
+    if (!sess) return sendRpcError(res, 404, "Session not found");
+    let teacherId = null;
+    if (session.role === "teacher") {
+      const { data: tRow } = await db.from("teachers").select("id").eq("profile_id", session.userId).maybeSingle();
+      teacherId = tRow?.id ?? null;
+      if (!teacherId || sess.teacher_id !== teacherId) {
+        return sendRpcError(res, 403, "You can only edit your own session records");
+      }
+      if (sess.submission_status === "locked") {
+        return sendRpcError(res, 403, "Session is locked; submit a correction request instead");
+      }
+      const { data: setRow } = await db.from("institution_settings").select("attendance_edit_window_minutes").limit(1).maybeSingle();
+      const windowMins = Number(setRow?.attendance_edit_window_minutes ?? 60);
+      if (Date.now() > new Date(sess.submitted_at).getTime() + windowMins * 6e4) {
+        return sendRpcError(res, 403, `Direct edit window (${windowMins} minutes) has expired; submit a correction request instead`);
+      }
+    } else if (session.role !== "admin") {
+      return sendRpcError(res, 403, "Unauthorized");
+    }
+    if (rec.status === pNewStatus) {
+      res.statusCode = 204;
+      res.end();
+      return true;
+    }
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    await Promise.all([
+      db.from("attendance_records").update({ status: pNewStatus, updated_at: nowIso }).eq("id", rec.id),
+      db.from("attendance_sessions").update({ last_edited_at: nowIso, last_edited_by: session.userId }).eq("id", sess.id),
+      db.from("attendance_corrections").insert({
+        record_id: rec.id,
+        session_id: sess.id,
+        student_id: rec.student_id,
+        teacher_id: sess.teacher_id,
+        requested_by: session.userId,
+        original_status: rec.status,
+        updated_status: pNewStatus,
+        reason: pReason,
+        approval_status: "approved",
+        reviewed_by: session.userId,
+        reviewed_at: nowIso,
+        review_notes: "Edited within allowed window"
+      }),
+      db.from("activity_logs").insert({
+        actor_id: session.userId,
+        actor_role: session.role,
+        action: "ATTENDANCE_EDITED_IN_WINDOW",
+        entity_type: "attendance_record",
+        entity_id: rec.id,
+        metadata: { old_status: rec.status, new_status: pNewStatus, reason: pReason }
+      }),
+      invalidateAttendanceMutationCaches({ studentIds: [rec.student_id], teacherId: sess.teacher_id })
+    ]);
+    res.statusCode = 204;
+    res.end();
+    return true;
+  }
+  if (rpcName === "submit_teacher_correction") {
+    const pRecordId = String(payload.p_record_id ?? "");
+    const pUpdatedStatus = String(payload.p_updated_status ?? "");
+    const pReason = String(payload.p_reason ?? "").trim();
+    if (pReason.length < 5) return sendRpcError(res, 400, "Correction reason must be at least 5 characters");
+    if (!["present", "absent", "late", "approved_leave"].includes(pUpdatedStatus)) {
+      return sendRpcError(res, 400, "Invalid status");
+    }
+    const { data: rec } = await db.from("attendance_records").select("*").eq("id", pRecordId).maybeSingle();
+    if (!rec) return sendRpcError(res, 404, "Attendance record not found");
+    const { data: sess } = await db.from("attendance_sessions").select("*").eq("id", rec.session_id).maybeSingle();
+    if (!sess) return sendRpcError(res, 404, "Session not found");
+    if (session.role === "teacher") {
+      const { data: tRow } = await db.from("teachers").select("id").eq("profile_id", session.userId).maybeSingle();
+      if (!tRow || sess.teacher_id !== tRow.id) {
+        return sendRpcError(res, 403, "You can only request corrections for your own sessions");
+      }
+    } else if (session.role !== "admin") {
+      return sendRpcError(res, 403, "Only approved teachers can modify or request corrections");
+    }
+    if (rec.status === pUpdatedStatus) {
+      return sendRpcError(res, 400, "Updated status must differ from original status");
+    }
+    const { data: setRow } = await db.from("institution_settings").select("require_correction_approval").limit(1).maybeSingle();
+    const requireApproval = setRow?.require_correction_approval ?? true;
+    const autoApproved = !requireApproval || session.role === "admin";
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const { data: corrRow, error: corrErr } = await db.from("attendance_corrections").insert({
+      record_id: rec.id,
+      session_id: rec.session_id,
+      student_id: rec.student_id,
+      teacher_id: sess.teacher_id,
+      requested_by: session.userId,
+      original_status: rec.status,
+      updated_status: pUpdatedStatus,
+      reason: pReason,
+      approval_status: autoApproved ? "approved" : "pending",
+      reviewed_by: autoApproved ? session.userId : null,
+      reviewed_at: autoApproved ? nowIso : null
+    }).select("id").single();
+    if (corrErr || !corrRow) {
+      return sendRpcError(res, 400, corrErr?.message ?? "Failed to submit correction.");
+    }
+    if (autoApproved) {
+      const { data: stRow } = await db.from("students").select("profile_id").eq("id", rec.student_id).maybeSingle();
+      await Promise.all([
+        db.from("attendance_records").update({ status: pUpdatedStatus, updated_at: nowIso }).eq("id", rec.id),
+        stRow?.profile_id ? db.from("notifications").insert({
+          user_id: stRow.profile_id,
+          title: "Attendance Updated",
+          message: `Attendance changed from ${rec.status.toUpperCase()} to ${pUpdatedStatus.toUpperCase()} (${pReason}).`,
+          category: "correction",
+          link: "/student/history"
+        }) : Promise.resolve(),
+        invalidateAttendanceMutationCaches({ studentIds: [rec.student_id], teacherId: sess.teacher_id }),
+        stRow?.profile_id ? invalidateNotificationUnreadCache(stRow.profile_id) : Promise.resolve()
+      ]);
+    } else {
+      const { data: admins } = await db.from("profiles").select("id").eq("role", "admin").eq("status", "active");
+      if (admins && admins.length > 0) {
+        await db.from("notifications").insert(
+          admins.map((a) => ({
+            user_id: a.id,
+            title: "Attendance Correction Approval Required",
+            message: `A teacher requested changing attendance from ${rec.status.toUpperCase()} to ${pUpdatedStatus.toUpperCase()}.`,
+            category: "correction",
+            link: "/admin/corrections"
+          }))
+        );
+      }
+      await invalidateAttendanceMutationCaches({ studentIds: [], teacherId: sess.teacher_id });
+    }
+    await db.from("activity_logs").insert({
+      actor_id: session.userId,
+      actor_role: session.role,
+      action: "CORRECTION_SUBMITTED",
+      entity_type: "attendance_correction",
+      entity_id: corrRow.id,
+      metadata: { original: rec.status, updated: pUpdatedStatus, auto_approved: autoApproved }
+    });
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify(corrRow.id));
+    return true;
+  }
+  if (rpcName === "review_attendance_correction") {
+    if (!["admin", "teacher", "hod"].includes(session.role)) {
+      return sendRpcError(res, 403, "Unauthorized to review correction requests");
+    }
+    const pCorrectionId = String(payload.p_correction_id ?? "");
+    const pDecision = String(payload.p_decision ?? "");
+    const pReviewNotes = payload.p_review_notes ? String(payload.p_review_notes).trim() : null;
+    if (!["approved", "rejected"].includes(pDecision)) {
+      return sendRpcError(res, 400, "Invalid decision");
+    }
+    const { data: corr } = await db.from("attendance_corrections").select("*").eq("id", pCorrectionId).maybeSingle();
+    if (!corr) return sendRpcError(res, 404, "Correction request not found");
+    if (corr.approval_status !== "pending") {
+      return sendRpcError(res, 400, "Correction request has already been reviewed");
+    }
+    if (session.role === "teacher") {
+      const { data: tRow } = await db.from("teachers").select("id").eq("profile_id", session.userId).maybeSingle();
+      if (!tRow || corr.teacher_id !== tRow.id) {
+        return sendRpcError(res, 403, "Only administrators or the owning teacher can review this correction request");
+      }
+    }
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    await db.from("attendance_corrections").update({
+      approval_status: pDecision,
+      reviewed_by: session.userId,
+      reviewed_at: nowIso,
+      review_notes: pReviewNotes || null
+    }).eq("id", pCorrectionId);
+    if (pDecision === "approved") {
+      await db.from("attendance_records").update({ status: corr.updated_status, updated_at: nowIso }).eq("id", corr.record_id);
+    }
+    const { data: stRow } = await db.from("students").select("profile_id").eq("id", corr.student_id).maybeSingle();
+    await Promise.all([
+      stRow?.profile_id ? db.from("notifications").insert({
+        user_id: stRow.profile_id,
+        title: `Attendance Correction ${pDecision === "approved" ? "Approved" : "Rejected"}`,
+        message: `Your correction request (${String(corr.original_status).toUpperCase()} -> ${String(corr.updated_status).toUpperCase()}) was ${pDecision}.`,
+        category: "correction",
+        link: "/student/corrections"
+      }) : Promise.resolve(),
+      db.from("activity_logs").insert({
+        actor_id: session.userId,
+        actor_role: session.role,
+        action: `CORRECTION_${pDecision.toUpperCase()}`,
+        entity_type: "attendance_correction",
+        entity_id: pCorrectionId,
+        metadata: { record_id: corr.record_id, new_status: corr.updated_status }
+      }),
+      invalidateAttendanceMutationCaches({ studentIds: [corr.student_id], teacherId: corr.teacher_id }),
+      stRow?.profile_id ? invalidateNotificationUnreadCache(stRow.profile_id) : Promise.resolve()
+    ]);
+    res.statusCode = 204;
+    res.end();
+    return true;
+  }
+  if (rpcName === "review_leave_application") {
+    if (!["admin", "hod", "teacher"].includes(session.role)) {
+      return sendRpcError(res, 403, "Unauthorized to review leave requests");
+    }
+    const pLeaveId = String(payload.p_leave_id ?? "");
+    const pDecision = String(payload.p_decision ?? "");
+    const pRemarks = payload.p_remarks ? String(payload.p_remarks).trim() : null;
+    if (!["under_review", "approved", "rejected"].includes(pDecision)) {
+      return sendRpcError(res, 400, "Invalid decision");
+    }
+    const { data: leave } = await db.from("leave_applications").select("*").eq("id", pLeaveId).maybeSingle();
+    if (!leave) return sendRpcError(res, 404, "Leave application not found");
+    const startMs = (/* @__PURE__ */ new Date(`${leave.start_date}T00:00:00Z`)).getTime();
+    const endMs = (/* @__PURE__ */ new Date(`${leave.end_date}T00:00:00Z`)).getTime();
+    const durationDays = Math.max(1, Math.round((endMs - startMs) / 864e5) + 1);
+    const requiresHod = durationDays > 5;
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    let finalStatus = pDecision;
+    if (session.role === "teacher" && pDecision === "approved" && requiresHod && leave.status !== "awaiting_hod") {
+      finalStatus = "awaiting_hod";
+    }
+    const patch = {
+      status: finalStatus,
+      reviewed_by: session.userId,
+      reviewer_remarks: pRemarks || null,
+      reviewed_at: nowIso
+    };
+    if (session.role === "teacher") {
+      patch.teacher_reviewed_by = session.userId;
+      patch.teacher_remarks = pRemarks || null;
+      patch.teacher_reviewed_at = nowIso;
+    } else if (session.role === "hod" || session.role === "admin") {
+      patch.hod_reviewed_by = session.userId;
+      patch.hod_remarks = pRemarks || null;
+      patch.hod_reviewed_at = nowIso;
+    }
+    await db.from("leave_applications").update(patch).eq("id", pLeaveId);
+    let updatedCount = 0;
+    if (finalStatus === "approved") {
+      const { data: sessInRange } = await db.from("attendance_sessions").select("id").gte("session_date", leave.start_date).lte("session_date", leave.end_date);
+      const sessIds = (sessInRange ?? []).map((s) => s.id);
+      if (sessIds.length > 0) {
+        const { data: updatedRows } = await db.from("attendance_records").update({ status: "approved_leave", updated_at: nowIso }).eq("student_id", leave.student_id).in("session_id", sessIds).neq("status", "approved_leave").select("id");
+        updatedCount = (updatedRows ?? []).length;
+      }
+    }
+    const { data: stRow } = await db.from("students").select("profile_id").eq("id", leave.student_id).maybeSingle();
+    await Promise.all([
+      stRow?.profile_id ? db.from("notifications").insert({
+        user_id: stRow.profile_id,
+        title: `Leave Request ${finalStatus.replace("_", " ").toUpperCase()}`,
+        message: finalStatus === "approved" && updatedCount > 0 ? `Your leave (${leave.start_date} to ${leave.end_date}) was approved and ${updatedCount} recorded lecture(s) were automatically marked Approved Leave.` : `Your leave (${leave.start_date} to ${leave.end_date}) is now ${finalStatus.replace("_", " ")}.`,
+        category: "system",
+        link: "/student/leaves"
+      }) : Promise.resolve(),
+      db.from("activity_logs").insert({
+        actor_id: session.userId,
+        actor_role: session.role,
+        action: `LEAVE_${finalStatus.toUpperCase()}`,
+        entity_type: "leave_application",
+        entity_id: pLeaveId,
+        metadata: { student_id: leave.student_id, auto_updated_records: updatedCount }
+      }),
+      invalidateAttendanceMutationCaches({ studentIds: [leave.student_id], teacherId: null }),
+      stRow?.profile_id ? invalidateNotificationUnreadCache(stRow.profile_id) : Promise.resolve()
+    ]);
+    res.statusCode = 204;
+    res.end();
+    return true;
+  }
+  if (rpcName === "student_qr_checkin") {
+    if (session.role !== "student") {
+      return sendRpcError(res, 403, "Only verified active students can check in via QR");
+    }
+    const cleanCode = String(payload.p_token_or_pin ?? "").trim();
+    const { data: st } = await db.from("students").select("id, division_id").eq("profile_id", session.userId).eq("verification_status", "verified").eq("is_active", true).maybeSingle();
+    if (!st) return sendRpcError(res, 403, "Only verified active students can check in via QR");
+    const { data: qr } = await db.from("qr_attendance_tokens").select("*").or(`token_code.eq.${cleanCode},short_pin.eq.${cleanCode}`).eq("is_active", true).gt("expires_at", (/* @__PURE__ */ new Date()).toISOString()).order("created_at", { ascending: false }).limit(1).maybeSingle();
+    if (!qr) return sendRpcError(res, 400, "QR code or PIN is invalid or has expired");
+    if (qr.division_id !== st.division_id) {
+      return sendRpcError(res, 403, "You are not enrolled in the target division for this lecture");
+    }
+    const { error: chkErr } = await db.from("qr_checkins").insert({ qr_token_id: qr.id, student_id: st.id });
+    if (chkErr) {
+      return sendRpcError(
+        res,
+        chkErr.code === "23505" ? 409 : 400,
+        chkErr.code === "23505" ? "You have already checked in for this lecture session" : chkErr.message
+      );
+    }
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ ok: true, qr_token_id: qr.id, subject_id: qr.subject_id, session_date: qr.session_date }));
+    return true;
+  }
+  if (rpcName === "record_fine_payment") {
+    if (session.role !== "admin") {
+      return sendRpcError(res, 403, "Only administrators can record fine payments");
+    }
+    const pAssessmentId = String(payload.p_assessment_id ?? "");
+    const pAmount = Number(payload.p_amount ?? 0);
+    const pMethod = String(payload.p_method ?? "cash");
+    const pNotes = payload.p_notes ? String(payload.p_notes).trim() : null;
+    const { data: assess } = await db.from("fine_assessments").select("*").eq("id", pAssessmentId).maybeSingle();
+    if (!assess) return sendRpcError(res, 404, "Fine assessment not found");
+    const due = Math.max(0, Number(assess.assessed_amount) - Number(assess.waived_amount) - Number(assess.paid_amount));
+    if (!(pAmount > 0 && pAmount <= due)) {
+      return sendRpcError(res, 400, `Payment amount must be between 0.01 and outstanding balance (${due})`);
+    }
+    const ymd = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10).replace(/-/g, "");
+    const receipt = `RCPT-${ymd}-${crypto5.randomBytes(3).toString("hex").toUpperCase()}`;
+    const { data: payRow, error: payErr } = await db.from("fine_payments").insert({
+      assessment_id: pAssessmentId,
+      student_id: assess.student_id,
+      amount: pAmount,
+      payment_method: pMethod,
+      receipt_number: receipt,
+      recorded_by: session.userId,
+      notes: pNotes || null
+    }).select("id").single();
+    if (payErr || !payRow) return sendRpcError(res, 400, payErr?.message ?? "Failed to record payment");
+    const newPaid = Number(assess.paid_amount) + pAmount;
+    const newStatus = Number(assess.assessed_amount) - Number(assess.waived_amount) - newPaid <= 0 ? "paid" : "partially_paid";
+    await db.from("fine_assessments").update({ paid_amount: newPaid, status: newStatus }).eq("id", pAssessmentId);
+    const { data: stRow } = await db.from("students").select("profile_id").eq("id", assess.student_id).maybeSingle();
+    await Promise.all([
+      stRow?.profile_id ? db.from("notifications").insert({
+        user_id: stRow.profile_id,
+        title: "Fine Payment Recorded",
+        message: `Payment of INR ${pAmount} recorded (Receipt ${receipt}).`,
+        category: "system",
+        link: "/student/fines"
+      }) : Promise.resolve(),
+      invalidateAttendanceMutationCaches({ studentIds: [assess.student_id], teacherId: null })
+    ]);
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify(payRow.id));
+    return true;
+  }
+  return null;
+}
+
 // server/routes/dbGateway.ts
 var HARD_BLOCKED_TABLES = /* @__PURE__ */ new Set([
   "auth_credentials",
@@ -4192,10 +4829,19 @@ async function handleRestGateway(req, res) {
   if (method !== "GET" && ["security_audit_logs", "email_delivery_logs", "notification_outbox"].includes(targetName)) {
     return sendJson(res, 403, { error: "Audit logs are immutable." }), true;
   }
+  if (session.role === "admin" && session.hasVerifiedMfa && session.aalLevel !== "aal2") {
+    return sendJson(res, 403, { error: "Administrator MFA (AAL2) step-up required." }), true;
+  }
+  if (isRpc) {
+    const rpcHandled = await handleGatewayRpc(
+      targetName,
+      payload && typeof payload === "object" ? payload : {},
+      session,
+      res
+    );
+    if (rpcHandled) return true;
+  }
   if (session.role === "admin") {
-    if (session.hasVerifiedMfa && session.aalLevel !== "aal2") {
-      return sendJson(res, 403, { error: "Administrator MFA (AAL2) step-up required." }), true;
-    }
     if (targetName === "institution_settings" && method !== "GET") {
       invalidateInstitutionSettingsCache();
     }

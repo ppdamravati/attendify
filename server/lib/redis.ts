@@ -1,8 +1,9 @@
 import { Redis } from '@upstash/redis';
 import { getCachedInstitutionSettings, getServerConfig, invalidateInstitutionSettingsCache } from './env';
 
-const REDIS_TIMEOUT_MS = 1200;
+const REDIS_TIMEOUT_MS = 2500;
 const CIRCUIT_OPEN_MS = 15_000;
+const CIRCUIT_ERROR_THRESHOLD = 3;
 
 export const CACHE_TTL = {
   DASHBOARD_SUMMARY: 30,
@@ -16,6 +17,8 @@ export const CACHE_TTL = {
 let cachedClient: Redis | null = null;
 let cachedClientKey = '';
 let circuitOpenUntil = 0;
+let consecutiveRedisErrors = 0;
+const inflightRedisGets = new Map<string, Promise<unknown>>();
 
 interface RedisTelemetry {
   hits: number;
@@ -89,15 +92,19 @@ export async function withRedisGuard<T>(
     ]);
     if (timer) clearTimeout(timer);
     const durationMs = Number((performance.now() - started).toFixed(1));
+    consecutiveRedisErrors = 0;
     telemetry.lastLatencyMs = durationMs;
     telemetry.commandsEstimated += cmdWeight;
     return { ok: true, value, durationMs };
   } catch (err) {
     if (timer) clearTimeout(timer);
     telemetry.errors += 1;
+    consecutiveRedisErrors += 1;
     telemetry.lastErrorMessage = err instanceof Error ? err.message : 'Redis error';
     telemetry.lastErrorAt = new Date().toISOString();
-    circuitOpenUntil = Date.now() + CIRCUIT_OPEN_MS;
+    if (consecutiveRedisErrors >= CIRCUIT_ERROR_THRESHOLD) {
+      circuitOpenUntil = Date.now() + CIRCUIT_OPEN_MS;
+    }
     return { ok: false, reason: telemetry.lastErrorMessage };
   }
 }
@@ -108,17 +115,40 @@ export function buildCacheKey(institutionId: string, ...parts: Array<string | nu
 }
 
 export async function redisGetJson<T>(key: string): Promise<T | null> {
-  const res = await withRedisGuard((r) => r.get<T>(key), 1);
-  if (!res.ok) return null;
-  if (res.value !== null && res.value !== undefined) {
+  const existing = inflightRedisGets.get(key);
+  if (existing) {
+    const val = (await existing) as T | null;
+    if (val !== null && val !== undefined) {
+      telemetry.hits += 1;
+      return val;
+    }
+    return null;
+  }
+
+  const getPromise = (async () => {
+    const res = await withRedisGuard((r) => r.get<T>(key), 1);
+    if (!res.ok) return null;
+    return res.value ?? null;
+  })();
+
+  inflightRedisGets.set(key, getPromise);
+  let value: T | null = null;
+  try {
+    value = (await getPromise) as T | null;
+  } finally {
+    inflightRedisGets.delete(key);
+  }
+
+  if (value !== null && value !== undefined) {
     telemetry.hits += 1;
-    return res.value;
+    return value;
   }
   telemetry.misses += 1;
   return null;
 }
 
 export async function redisSetJson(key: string, value: unknown, ttlSeconds: number): Promise<boolean> {
+  inflightRedisGets.delete(key);
   const res = await withRedisGuard((r) => r.set(key, value, { ex: Math.max(1, Math.floor(ttlSeconds)) }), 1);
   if (res.ok) {
     telemetry.sets += 1;
@@ -130,6 +160,7 @@ export async function redisSetJson(key: string, value: unknown, ttlSeconds: numb
 export async function redisDeleteKeys(keys: string[]): Promise<number> {
   const unique = [...new Set(keys.filter(Boolean))];
   if (unique.length === 0) return 0;
+  for (const k of unique) inflightRedisGets.delete(k);
   const res = await withRedisGuard((r) => r.del(...unique), 1);
   if (res.ok) {
     telemetry.invalidations += unique.length;
@@ -138,11 +169,14 @@ export async function redisDeleteKeys(keys: string[]): Promise<number> {
   return 0;
 }
 
+const inflightCacheFetches = new Map<string, Promise<{ data: unknown; cacheStatus: 'hit' | 'miss' | 'bypass' }>>();
+
 /**
- * Concurrency-safe cache-aside wrapper:
+ * Concurrency-safe cache-aside wrapper with single-flight coalescing:
  * - On cache HIT: 1 Redis GET command.
- * - On cache MISS with optional `fenceKey`: records fetchStartMs and checks the fence key
- *   before writing to Redis so concurrent PostgreSQL updates cannot repopulate stale snapshots.
+ * - On cache MISS: coalesces concurrent fetches for the same key so 500 concurrent requests
+ *   execute PostgreSQL fetcher ONCE instead of stampeding the DB.
+ * - With optional `fenceKey`: checks mutation timestamp before writing to prevent stale snapshots.
  */
 export async function redisCacheGetOrSet<T>(params: {
   key: string;
@@ -155,22 +189,36 @@ export async function redisCacheGetOrSet<T>(params: {
     return { data: cached, cacheStatus: 'hit' };
   }
 
-  const fetchStartMs = Date.now();
-  const freshData = await params.fetcher();
+  const existingInflight = inflightCacheFetches.get(params.key);
+  if (existingInflight) {
+    return (await existingInflight) as { data: T; cacheStatus: 'hit' | 'miss' | 'bypass' };
+  }
 
-  let skipWrite = false;
-  if (params.fenceKey) {
-    const fenceRes = await withRedisGuard((r) => r.get<number>(params.fenceKey!), 1);
-    if (fenceRes.ok && typeof fenceRes.value === 'number' && fenceRes.value >= fetchStartMs - 50) {
-      skipWrite = true;
+  const runFetch = (async (): Promise<{ data: T; cacheStatus: 'hit' | 'miss' | 'bypass' }> => {
+    const fetchStartMs = Date.now();
+    const freshData = await params.fetcher();
+
+    let skipWrite = false;
+    if (params.fenceKey) {
+      const fenceRes = await withRedisGuard((r) => r.get<number>(params.fenceKey!), 1);
+      if (fenceRes.ok && typeof fenceRes.value === 'number' && fenceRes.value >= fetchStartMs - 50) {
+        skipWrite = true;
+      }
     }
-  }
 
-  if (!skipWrite) {
-    await redisSetJson(params.key, freshData, params.ttlSeconds);
-  }
+    if (!skipWrite) {
+      await redisSetJson(params.key, freshData, params.ttlSeconds);
+    }
 
-  return { data: freshData, cacheStatus: getRedisClient() ? 'miss' : 'bypass' };
+    return { data: freshData, cacheStatus: getRedisClient() ? 'miss' : 'bypass' };
+  })();
+
+  inflightCacheFetches.set(params.key, runFetch as Promise<{ data: unknown; cacheStatus: 'hit' | 'miss' | 'bypass' }>);
+  try {
+    return await runFetch;
+  } finally {
+    inflightCacheFetches.delete(params.key);
+  }
 }
 
 /**
@@ -182,9 +230,21 @@ export async function invalidateAttendanceMutationCaches(params: {
   institutionId?: string;
   studentIds: string[];
   teacherId?: string | null;
+  sessionDate?: string | null;
 }): Promise<{ keysInvalidated: number }> {
   const inst = params.institutionId || 'default';
-  const keysToDelete: string[] = [buildCacheKey(inst, 'admin', 'overview')];
+  const todayStr =
+    params.sessionDate ||
+    new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  const keysToDelete: string[] = [
+    buildCacheKey(inst, 'admin', 'overview'),
+    buildCacheKey(inst, 'sessions', 'today', todayStr),
+  ];
   if (params.teacherId) {
     keysToDelete.push(buildCacheKey(inst, 'teacher', params.teacherId, 'overview'));
   }
@@ -246,14 +306,33 @@ export async function getInstitutionSettingsWithRedis(institutionId = 'default')
   return fresh;
 }
 
+const ttEpochL1 = new Map<string, { epoch: number; fetchedAt: number }>();
+const ttEpochInflight = new Map<string, Promise<number>>();
+
 export async function getTimetableEpoch(institutionId = 'default'): Promise<number> {
+  const cached = ttEpochL1.get(institutionId);
+  if (cached && Date.now() - cached.fetchedAt < 3_000) {
+    return cached.epoch;
+  }
+  const existing = ttEpochInflight.get(institutionId);
+  if (existing) return existing;
+
   const key = buildCacheKey(institutionId, 'tt', 'epoch');
-  const res = await withRedisGuard((r) => r.get<number>(key), 1);
-  if (res.ok && typeof res.value === 'number') return res.value;
-  return 1;
+  const p = (async () => {
+    const res = await withRedisGuard((r) => r.get<number>(key), 1);
+    const epoch = res.ok && typeof res.value === 'number' ? res.value : 1;
+    ttEpochL1.set(institutionId, { epoch, fetchedAt: Date.now() });
+    return epoch;
+  })().finally(() => {
+    ttEpochInflight.delete(institutionId);
+  });
+
+  ttEpochInflight.set(institutionId, p);
+  return p;
 }
 
 export async function invalidateTimetableCaches(institutionId = 'default'): Promise<void> {
+  ttEpochL1.delete(institutionId);
   const key = buildCacheKey(institutionId, 'tt', 'epoch');
   await withRedisGuard((r) => r.incr(key), 1);
 }

@@ -7,6 +7,7 @@ import {
   invalidateNotificationUnreadCache,
   invalidateTimetableCaches,
 } from '../lib/redis';
+import { handleGatewayRpc } from '../services/rpcBridge';
 import { getSessionFromRequest, verifyCsrfHeader } from '../services/sessions';
 
 const HARD_BLOCKED_TABLES = new Set([
@@ -90,12 +91,23 @@ export async function handleRestGateway(
     return sendJson(res, 403, { error: 'Audit logs are immutable.' }), true;
   }
 
-  // Admin: check AAL2 only when admin explicitly enrolled TOTP
-  if (session.role === 'admin') {
-    if (session.hasVerifiedMfa && session.aalLevel !== 'aal2') {
-      return sendJson(res, 403, { error: 'Administrator MFA (AAL2) step-up required.' }), true;
-    }
+  if (session.role === 'admin' && session.hasVerifiedMfa && session.aalLevel !== 'aal2') {
+    return sendJson(res, 403, { error: 'Administrator MFA (AAL2) step-up required.' }), true;
+  }
 
+  // Handle SQL RPCs server-side via rpcBridge using the verified server session identity
+  if (isRpc) {
+    const rpcHandled = await handleGatewayRpc(
+      targetName,
+      (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>,
+      session,
+      res
+    );
+    if (rpcHandled) return true;
+  }
+
+  // Admin: already AAL2 verified above when TOTP enrolled
+  if (session.role === 'admin') {
     if (targetName === 'institution_settings' && method !== 'GET') {
       invalidateInstitutionSettingsCache();
     }

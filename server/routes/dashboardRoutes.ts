@@ -186,26 +186,30 @@ export async function handleDashboardRoute(
       return sendJson(res, 403, { error: 'Teacher privileges required.' }), true;
     }
 
-    const { data: teacherRow } = await db
-      .from('teachers')
-      .select('id')
-      .eq('profile_id', session.userId)
-      .eq('approval_status', 'approved')
-      .eq('is_active', true)
-      .maybeSingle();
+    let resolvedTeacherId = session.teacherId;
+    if (resolvedTeacherId === undefined) {
+      const { data: teacherRow } = await db
+        .from('teachers')
+        .select('id')
+        .eq('profile_id', session.userId)
+        .eq('approval_status', 'approved')
+        .eq('is_active', true)
+        .maybeSingle();
+      resolvedTeacherId = teacherRow?.id ?? null;
+    }
 
-    if (!teacherRow) {
+    if (!resolvedTeacherId) {
       return sendJson(res, 403, { error: 'Verified active teacher record required.' }), true;
     }
 
-    const cacheKey = buildCacheKey(instId, 'teacher', teacherRow.id, 'overview');
+    const cacheKey = buildCacheKey(instId, 'teacher', resolvedTeacherId, 'overview');
     const { data, cacheStatus } = await redisCacheGetOrSet({
       key: cacheKey,
       ttlSeconds: CACHE_TTL.DASHBOARD_SUMMARY,
       fenceKey,
       fetcher: async () => {
         const { data: rpcData, error: rpcErr } = await db.rpc('get_teacher_dashboard_overview', {
-          p_teacher_id: teacherRow.id,
+          p_teacher_id: resolvedTeacherId,
           p_today: today,
           p_dow: dow,
         });
@@ -218,28 +222,28 @@ export async function handleDashboardRoute(
           db
             .from('teacher_subject_assignments')
             .select('*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*)))')
-            .eq('teacher_id', teacherRow.id),
+            .eq('teacher_id', resolvedTeacherId),
           db
             .from('timetable_entries')
             .select('*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*))), time_slot:time_slots(*)')
-            .eq('teacher_id', teacherRow.id)
+            .eq('teacher_id', resolvedTeacherId)
             .eq('day_of_week', dow),
-          db.from('attendance_sessions').select('*').eq('teacher_id', teacherRow.id).eq('session_date', today),
+          db.from('attendance_sessions').select('*').eq('teacher_id', resolvedTeacherId).eq('session_date', today),
           db
             .from('attendance_sessions')
             .select('*, subject:subjects(code, name), division:divisions(name)')
-            .eq('teacher_id', teacherRow.id)
+            .eq('teacher_id', resolvedTeacherId)
             .order('session_date', { ascending: false })
             .limit(7),
           db
             .from('attendance_drafts')
             .select('*, subject:subjects(code, name), division:divisions(name), time_slot:time_slots(label)')
-            .eq('teacher_id', teacherRow.id)
+            .eq('teacher_id', resolvedTeacherId)
             .order('updated_at', { ascending: false }),
           db
             .from('attendance_corrections')
             .select('id', { count: 'exact', head: true })
-            .eq('teacher_id', teacherRow.id)
+            .eq('teacher_id', resolvedTeacherId)
             .in('approval_status', ['pending', 'under_review']),
         ]);
 
@@ -270,13 +274,34 @@ export async function handleDashboardRoute(
       return sendJson(res, 403, { error: 'Student privileges required.' }), true;
     }
 
-    const { data: studentRow } = await db
-      .from('students')
-      .select('id, division_id, academic_year_id, semester_id, course_id')
-      .eq('profile_id', session.userId)
-      .eq('verification_status', 'verified')
-      .eq('is_active', true)
-      .maybeSingle();
+    let studentRow: {
+      id: string;
+      division_id?: string | null;
+      academic_year_id?: string | null;
+      semester_id?: string | null;
+      course_id?: string | null;
+    } | null = null;
+
+    if (session.studentId !== undefined) {
+      studentRow = session.studentId
+        ? {
+            id: session.studentId,
+            division_id: session.studentDivisionId,
+            academic_year_id: session.studentAcademicYearId,
+            semester_id: session.studentSemesterId,
+            course_id: session.studentCourseId,
+          }
+        : null;
+    } else {
+      const { data: fetchedStudent } = await db
+        .from('students')
+        .select('id, division_id, academic_year_id, semester_id, course_id')
+        .eq('profile_id', session.userId)
+        .eq('verification_status', 'verified')
+        .eq('is_active', true)
+        .maybeSingle();
+      studentRow = fetchedStudent;
+    }
 
     if (!studentRow) {
       return sendJson(res, 403, { error: 'Verified active student record required.' }), true;
@@ -311,13 +336,13 @@ export async function handleDashboardRoute(
           db
             .from('timetable_entries')
             .select('*, subject:subjects(id, code, name), time_slot:time_slots(*), teacher:teachers(profile:profiles!teachers_profile_id_fkey(full_name))')
-            .eq('division_id', studentRow.division_id)
+            .eq('division_id', studentRow.division_id ?? '')
             .eq('day_of_week', dow)
             .neq('status', 'cancelled'),
           db
             .from('academic_calendar')
             .select('*')
-            .eq('academic_year_id', studentRow.academic_year_id)
+            .eq('academic_year_id', studentRow.academic_year_id ?? '')
             .gte('event_date', today)
             .order('event_date')
             .limit(4),
@@ -382,25 +407,31 @@ export async function handleDashboardRoute(
     if (session.role !== 'student') {
       return sendJson(res, 403, { error: 'Student privileges required.' }), true;
     }
-    const { data: studentRow } = await db
-      .from('students')
-      .select('id')
-      .eq('profile_id', session.userId)
-      .eq('verification_status', 'verified')
-      .eq('is_active', true)
-      .maybeSingle();
+    let resolvedStudentId = session.studentId;
+    if (resolvedStudentId === undefined) {
+      const { data: studentRow } = await db
+        .from('students')
+        .select('id')
+        .eq('profile_id', session.userId)
+        .eq('verification_status', 'verified')
+        .eq('is_active', true)
+        .maybeSingle();
+      resolvedStudentId = studentRow?.id ?? null;
+    }
 
-    if (!studentRow) {
+    if (!resolvedStudentId) {
       return sendJson(res, 403, { error: 'Verified active student record required.' }), true;
     }
 
-    const cacheKey = buildCacheKey(instId, 'student', studentRow.id, 'subjects');
+    const cacheKey = buildCacheKey(instId, 'student', resolvedStudentId, 'subjects');
     const { data, cacheStatus } = await redisCacheGetOrSet({
       key: cacheKey,
       ttlSeconds: CACHE_TTL.SUBJECT_ATTENDANCE,
       fenceKey,
       fetcher: async () => {
-        const { data: statsData, error } = await db.rpc('get_student_subject_stats', { p_student_id: studentRow.id });
+        const { data: statsData, error } = await db.rpc('get_student_subject_stats', {
+          p_student_id: resolvedStudentId,
+        });
         if (error) throw new Error(error.message);
         return { ok: true, subjects: statsData ?? [] };
       },
@@ -410,7 +441,7 @@ export async function handleDashboardRoute(
     return true;
   }
 
-  // 5. GET /api/dashboard/timetable (Redis TTL: 300s weekly schedule + fresh today sessions)
+  // 5. GET /api/dashboard/timetable (Redis TTL: 300s weekly schedule + 30s fenced today sessions)
   if (subPath === '/timetable') {
     let scopeKey: string = session.role;
     let scopeId = session.userId;
@@ -418,16 +449,24 @@ export async function handleDashboardRoute(
     let studentDivisionId: string | null = null;
 
     if (session.role === 'teacher') {
-      const { data: tRow } = await db.from('teachers').select('id').eq('profile_id', session.userId).maybeSingle();
-      if (!tRow) return sendJson(res, 403, { error: 'Teacher profile not found.' }), true;
-      teacherId = tRow.id;
-      scopeId = tRow.id;
+      if (session.teacherId !== undefined) {
+        teacherId = session.teacherId;
+      } else {
+        const { data: tRow } = await db.from('teachers').select('id').eq('profile_id', session.userId).maybeSingle();
+        teacherId = tRow?.id ?? null;
+      }
+      if (!teacherId) return sendJson(res, 403, { error: 'Teacher profile not found.' }), true;
+      scopeId = teacherId;
     } else if (session.role === 'student') {
-      const { data: sRow } = await db.from('students').select('division_id').eq('profile_id', session.userId).maybeSingle();
-      if (!sRow) return sendJson(res, 403, { error: 'Student profile not found.' }), true;
-      studentDivisionId = sRow.division_id;
+      if (session.studentDivisionId !== undefined) {
+        studentDivisionId = session.studentDivisionId;
+      } else {
+        const { data: sRow } = await db.from('students').select('division_id').eq('profile_id', session.userId).maybeSingle();
+        studentDivisionId = sRow?.division_id ?? null;
+      }
+      if (!studentDivisionId) return sendJson(res, 403, { error: 'Student profile not found.' }), true;
       scopeKey = 'student_div';
-      scopeId = sRow.division_id;
+      scopeId = studentDivisionId;
     } else if (session.role === 'admin') {
       scopeKey = 'admin';
       scopeId = 'all';
@@ -437,6 +476,7 @@ export async function handleDashboardRoute(
 
     const ttEpoch = await getTimetableEpoch(instId);
     const cacheKey = buildCacheKey(instId, 'timetable', `v${ttEpoch}`, scopeKey, scopeId);
+    const todaySessKey = buildCacheKey(instId, 'sessions', 'today', today);
 
     const [{ data: cachedSchedule, cacheStatus }, { data: todaySessions }] = await Promise.all([
       redisCacheGetOrSet({
@@ -473,7 +513,15 @@ export async function handleDashboardRoute(
           };
         },
       }),
-      db.from('attendance_sessions').select('*').eq('session_date', today),
+      redisCacheGetOrSet({
+        key: todaySessKey,
+        ttlSeconds: CACHE_TTL.DASHBOARD_SUMMARY,
+        fenceKey,
+        fetcher: async () => {
+          const { data } = await db.from('attendance_sessions').select('*').eq('session_date', today);
+          return data ?? [];
+        },
+      }),
     ]);
 
     sendJson(
