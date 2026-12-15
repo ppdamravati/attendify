@@ -164,20 +164,46 @@ export async function invokeEdgeFunction<T = Record<string, unknown>>(
   }
 }
 
-export function clearSensitiveBrowserState(): void {
+export const TAB_SESSION_STORAGE_KEY = 'attendify-tab-session-active';
+export const PERSIST_SESSION_STORAGE_KEY = 'attendify-persist-across-close';
+
+/**
+ * Deletes browser CacheStorage caches created by runtime/API/app layers.
+ * Preserves nothing sensitive when closing or logging out.
+ */
+export function clearApplicationRuntimeCaches(): void {
   if (typeof window === 'undefined') return;
-  try {
-    sessionStorage.clear();
-  } catch {
-    // Ignore storage restriction errors
-  }
   if (typeof caches !== 'undefined') {
     void caches.keys().then((keys) => {
       for (const key of keys) {
-        if (key.includes('supabase') || key.includes('api') || key.includes('runtime')) {
-          void caches.delete(key);
-        }
+        void caches.delete(key);
       }
     });
   }
+}
+
+export function clearSensitiveBrowserState(options?: { preserveTabFlag?: boolean }): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (options?.preserveTabFlag) {
+      const tabActive = sessionStorage.getItem(TAB_SESSION_STORAGE_KEY);
+      sessionStorage.clear();
+      if (tabActive) {
+        sessionStorage.setItem(TAB_SESSION_STORAGE_KEY, tabActive);
+      }
+    } else {
+      sessionStorage.clear();
+    }
+  } catch {
+    // Ignore storage restriction errors
+  }
+  try {
+    localStorage.removeItem('attendify-manual-signout');
+    if (!options?.preserveTabFlag) {
+      localStorage.removeItem(PERSIST_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage restriction errors
+  }
+  clearApplicationRuntimeCaches();
 }

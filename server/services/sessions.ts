@@ -105,7 +105,9 @@ export async function createServerSession(params: {
     throw new Error('Failed to persist session');
   }
 
-  const maxAgeSeconds = params.isRestricted ? 600 : effectiveMax * 3600;
+  // Session-only cookie (omits Max-Age) unless user explicitly opted into persistent login,
+  // ensuring closing the browser clears the session cookie automatically.
+  const maxAgeSeconds = params.isRestricted ? 600 : params.rememberMe === true ? effectiveMax * 3600 : null;
   params.res.setHeader('Set-Cookie', buildSessionCookie(rawToken, maxAgeSeconds, params.req));
   return { sessionId: data.id, csrfToken };
 }

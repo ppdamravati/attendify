@@ -66,7 +66,7 @@ export function parseCookies(req: IncomingMessage): Record<string, string> {
 
 export function buildSessionCookie(
   rawToken: string,
-  maxAgeSeconds: number,
+  maxAgeSeconds: number | null,
   req: IncomingMessage
 ): string {
   const isProd =
@@ -79,8 +79,10 @@ export function buildSessionCookie(
     'HttpOnly',
     'Path=/',
     'SameSite=Lax',
-    `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
   ];
+  if (maxAgeSeconds !== null) {
+    parts.push(`Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`);
+  }
   if (isProd) {
     parts.push('Secure');
   }

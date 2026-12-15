@@ -2,7 +2,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { hashPasswordArgon2id } from '../server/lib/crypto';
+import { buildSessionCookie } from '../server/lib/http';
 import { redisCacheGetOrSet } from '../server/lib/redis';
+import { clearSensitiveBrowserState, TAB_SESSION_STORAGE_KEY } from '../src/utils/security';
 import { handleAuthRoute } from '../server/routes/authRoutes';
 import { handleGatewayRpc } from '../server/services/rpcBridge';
 import type { ActiveSessionContext } from '../server/services/sessions';
@@ -265,8 +267,13 @@ describe('RPC Bridge & Concurrency Coalescing Integration', () => {
         return makeQueryBuilder({ data: { id: 'teach-1', approval_status: 'approved', is_active: true }, error: null });
       }
       if (table === 'trusted_devices') {
-        trustedDevicesQueries();
-        return makeQueryBuilder({ data: null, error: null });
+        return {
+          select: () => {
+            trustedDevicesQueries();
+            return makeQueryBuilder({ data: null, error: null });
+          },
+          upsert: () => Promise.resolve({ data: null, error: null }),
+        };
       }
       if (table === 'auth_sessions') {
         return {
@@ -291,5 +298,24 @@ describe('RPC Bridge & Concurrency Coalescing Integration', () => {
     expect(out.json?.emailChallengeRequired).toBeUndefined();
     expect(sendTransactionalEmailMock).not.toHaveBeenCalled();
     expect(trustedDevicesQueries).not.toHaveBeenCalled();
+  });
+
+  it('issues session-only cookie without Max-Age on browser close policy and clears caches cleanly', () => {
+    const fakeReq = { headers: { 'x-forwarded-proto': 'https' } } as unknown as IncomingMessage;
+    const sessionOnlyCookie = buildSessionCookie('raw-tok-1', null, fakeReq);
+    expect(sessionOnlyCookie).toContain('HttpOnly');
+    expect(sessionOnlyCookie).not.toContain('Max-Age=');
+
+    const persistentCookie = buildSessionCookie('raw-tok-2', 3600, fakeReq);
+    expect(persistentCookie).toContain('Max-Age=3600');
+
+    sessionStorage.setItem(TAB_SESSION_STORAGE_KEY, '1');
+    sessionStorage.setItem('other-temp-key', 'secret');
+    clearSensitiveBrowserState({ preserveTabFlag: true });
+    expect(sessionStorage.getItem(TAB_SESSION_STORAGE_KEY)).toBe('1');
+    expect(sessionStorage.getItem('other-temp-key')).toBeNull();
+
+    clearSensitiveBrowserState();
+    expect(sessionStorage.getItem(TAB_SESSION_STORAGE_KEY)).toBeNull();
   });
 });

@@ -4,10 +4,72 @@ import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { clearPrivateQueryCache } from '../lib/queryClient';
 import { apiRequest, setCsrfToken } from '../utils/apiClient';
 import {
+  clearApplicationRuntimeCaches,
   clearSensitiveBrowserState,
   evaluatePasswordStrength,
   getDeviceFingerprint,
+  PERSIST_SESSION_STORAGE_KEY,
+  TAB_SESSION_STORAGE_KEY,
 } from '../utils/security';
+
+const TAB_LIFECYCLE_CHANNEL = 'attendify-tab-lifecycle';
+
+function markCurrentTabSessionActive(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    sessionStorage.setItem(TAB_SESSION_STORAGE_KEY, '1');
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
+async function detectAllPreviousTabsClosed(): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (sessionStorage.getItem(TAB_SESSION_STORAGE_KEY) === '1') {
+      return false; // Same tab reload (F5 / SPA refresh)
+    }
+    if (localStorage.getItem(PERSIST_SESSION_STORAGE_KEY) === '1') {
+      return false; // User explicitly opted into keeping session across browser restarts
+    }
+  } catch {
+    return false;
+  }
+
+  // Ask any already-open Attendify tabs if the application is still open in another tab
+  if (typeof BroadcastChannel === 'undefined') {
+    return false;
+  }
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let channel: BroadcastChannel | null = null;
+    try {
+      channel = new BroadcastChannel(TAB_LIFECYCLE_CHANNEL);
+      channel.onmessage = (event: MessageEvent<{ type?: string }>) => {
+        if (!settled && event.data?.type === 'pong') {
+          settled = true;
+          if (timer) clearTimeout(timer);
+          channel?.close();
+          resolve(false);
+        }
+      };
+      channel.postMessage({ type: 'ping' });
+      timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          channel?.close();
+          resolve(true);
+        }
+      }, 65);
+    } catch {
+      if (timer) clearTimeout(timer);
+      channel?.close();
+      resolve(false);
+    }
+  });
+}
 import type {
   HodDepartmentLink,
   InstitutionSettings,
@@ -173,6 +235,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!payload || !payload.profile) {
       return false;
     }
+    markCurrentTabSessionActive();
     if (payload.csrfToken) {
       setCsrfToken(payload.csrfToken);
     }
@@ -246,6 +309,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setSettings(res.data.settings);
       }
       if (res.ok && res.data && (res.data.authenticated || res.data.restricted) && res.data.profile) {
+        const closedPreviously = await detectAllPreviousTabsClosed();
+        if (closedPreviously) {
+          setCsrfToken(res.data.csrfToken ?? null);
+          await apiRequest('/api/auth/logout', { method: 'POST', body: {} }).catch(() => undefined);
+          if (isSupabaseConfigured) {
+            await supabase.auth.signOut().catch(() => undefined);
+          }
+          setCsrfToken(null);
+          clearSensitiveBrowserState();
+          clearPrivateQueryCache();
+          setSession(null);
+          setUser(null);
+          setProfile(null);
+          setTeacher(null);
+          setStudent(null);
+          setApplication(null);
+          setHodDepartments([]);
+          setParentLinks([]);
+          setLoading(false);
+          return;
+        }
         applyServerSession(res.data);
         setLoading(false);
         return;
@@ -282,10 +366,45 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     void refreshAuthData();
   }, [refreshAuthData]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel(TAB_LIFECYCLE_CHANNEL);
+        channel.onmessage = (event: MessageEvent<{ type?: string }>) => {
+          if (event.data?.type === 'ping') {
+            channel?.postMessage({ type: 'pong' });
+          }
+        };
+      } catch {
+        channel = null;
+      }
+    }
+
+    // Automatically purge in-memory & runtime browser caches when the page closes or unloads,
+    // preserving only the in-tab sessionStorage flag so normal F5 refreshes stay signed in.
+    const handleUnloadCleanup = () => {
+      clearPrivateQueryCache();
+      clearApplicationRuntimeCaches();
+      clearSensitiveBrowserState({ preserveTabFlag: true });
+    };
+
+    window.addEventListener('pagehide', handleUnloadCleanup);
+    window.addEventListener('beforeunload', handleUnloadCleanup);
+
+    return () => {
+      window.removeEventListener('pagehide', handleUnloadCleanup);
+      window.removeEventListener('beforeunload', handleUnloadCleanup);
+      channel?.close();
+    };
+  }, []);
+
   const signIn = async (
     email: string,
     password: string,
-    rememberMe = true,
+    rememberMe = false,
     turnstileToken?: string
   ) => {
     setSessionExpired(false);
@@ -329,6 +448,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     setLoginCaptchaRequired(false);
+
+    try {
+      if (rememberMe) {
+        localStorage.setItem(PERSIST_SESSION_STORAGE_KEY, '1');
+      } else {
+        localStorage.removeItem(PERSIST_SESSION_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage restriction
+    }
+    markCurrentTabSessionActive();
 
     if (res.data?.mfaRequired) {
       setMfaFactorIdRequired('totp-server');

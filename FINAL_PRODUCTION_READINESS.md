@@ -101,7 +101,7 @@ Executed with mixed traffic across `GET /api/dashboard/student/overview`, `/stud
 
 - **ESLint (`npm run lint`)**: `0` errors (`8` pre-existing React Fast Refresh warnings in context/route helper files).
 - **TypeScript + Vite + API Bundle (`npm run build`)**: Clean compilation (`build:api`, `tsc -b`, `vite build` producing `dist/sw.js` with `82` PWA precache entries).
-- **Vitest Suite (`npm test`)**: **6 test files, 42 tests passed** (`38` existing unit/security/UI/cache tests + `4` new RPC bridge & single-flight coalescing integration tests in `tests/rpc-bridge-and-revocation.test.ts`).
+- **Vitest Suite (`npm test`)**: **6 test files, 43 tests passed** (`38` existing unit/security/UI/cache tests + `5` new integration tests in `tests/rpc-bridge-and-revocation.test.ts`, including direct teacher login bypassing email OTP verification even under `every_login` policy).
 
 ---
 

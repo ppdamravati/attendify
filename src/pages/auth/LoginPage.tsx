@@ -29,7 +29,7 @@ export function LoginPage() {
   const [password, setPassword] = useState('');
   const [mfaCode, setMfaCode] = useState('');
   const [emailOtpCode, setEmailOtpCode] = useState('');
-  const [rememberMe, setRememberMe] = useState(true);
+  const [rememberMe, setRememberMe] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState<string | undefined>(undefined);
   const [turnstileResetSignal, setTurnstileResetSignal] = useState(0);

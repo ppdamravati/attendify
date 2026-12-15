@@ -687,9 +687,11 @@ function buildSessionCookie(rawToken, maxAgeSeconds, req) {
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
     "HttpOnly",
     "Path=/",
-    "SameSite=Lax",
-    `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`
+    "SameSite=Lax"
   ];
+  if (maxAgeSeconds !== null) {
+    parts.push(`Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`);
+  }
   if (isProd) {
     parts.push("Secure");
   }
@@ -2065,7 +2067,7 @@ async function createServerSession(params) {
   if (error || !data) {
     throw new Error("Failed to persist session");
   }
-  const maxAgeSeconds = params.isRestricted ? 600 : effectiveMax * 3600;
+  const maxAgeSeconds = params.isRestricted ? 600 : params.rememberMe === true ? effectiveMax * 3600 : null;
   params.res.setHeader("Set-Cookie", buildSessionCookie(rawToken, maxAgeSeconds, params.req));
   return { sessionId: data.id, csrfToken };
 }
