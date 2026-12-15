@@ -125,27 +125,92 @@ export function StudentEligibilityPage() {
   );
 }
 
+function extractQrToken(rawInput: string): string {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('token=')) {
+    try {
+      const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://attendify.local/?${trimmed.split('?').pop()}`);
+      const tok = parsed.searchParams.get('token');
+      if (tok) return tok.trim();
+    } catch {
+      const match = trimmed.match(/[?&]?token=([^&#\s]+)/i);
+      if (match?.[1]) return decodeURIComponent(match[1]).trim();
+    }
+  }
+  return trimmed;
+}
+
 export function StudentQrCheckinPage() {
-  const { settings } = useAuth();
+  const { student, settings } = useAuth();
   const { showToast } = useToast();
   const [params] = useSearchParams();
-  const [code, setCode] = useState(params.get('token') ?? '');
+  const [code, setCode] = useState(() => extractQrToken(params.get('token') ?? ''));
   const [submitting, setSubmitting] = useState(false);
-  const [checkedInInfo, setCheckedInInfo] = useState<{ session_date: string } | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [checkedInInfo, setCheckedInInfo] = useState<{
+    session_date: string;
+    subject_code?: string | null;
+    subject_name?: string | null;
+  } | null>(null);
+  const [recentCheckins, setRecentCheckins] = useState<
+    Array<{
+      id: string;
+      checked_in_at: string;
+      qr_token?: { session_date?: string; lecture_type?: string; subject?: { code?: string; name?: string } | null } | null;
+    }>
+  >([]);
+
+  useEffect(() => {
+    const tokenFromUrl = extractQrToken(params.get('token') ?? '');
+    if (tokenFromUrl) {
+      setCode(tokenFromUrl);
+    }
+  }, [params]);
+
+  useEffect(() => {
+    if (!student) return;
+    void supabase
+      .from('qr_checkins')
+      .select('id, checked_in_at, qr_token:qr_attendance_tokens(session_date, lecture_type, subject:subjects(code, name))')
+      .eq('student_id', student.id)
+      .order('checked_in_at', { ascending: false })
+      .limit(5)
+      .then(({ data }) => {
+        if (data) {
+          setRecentCheckins(
+            data as Array<{
+              id: string;
+              checked_in_at: string;
+              qr_token?: { session_date?: string; lecture_type?: string; subject?: { code?: string; name?: string } | null } | null;
+            }>
+          );
+        }
+      });
+  }, [student, checkedInInfo]);
 
   const handleCheckIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!code.trim()) return;
+    setErrorMsg(null);
+    const cleaned = extractQrToken(code);
+    if (!cleaned) {
+      setErrorMsg('Please enter the 6-digit PIN or paste the QR check-in link.');
+      return;
+    }
     setSubmitting(true);
-    const { data, error } = await supabase.rpc('student_qr_checkin', { p_token_or_pin: code.trim() });
+    const { data, error } = await supabase.rpc('student_qr_checkin', { p_token_or_pin: cleaned });
     setSubmitting(false);
 
     if (error) {
-      showToast('Check-in failed', { message: error.message, variant: 'error' });
+      const msg = error.message || 'Unable to verify QR check-in. Ask your teacher to check if the session is still active.';
+      setErrorMsg(msg);
+      showToast('Check-in failed', { message: msg, variant: 'error' });
       return;
     }
 
-    setCheckedInInfo(data as { session_date: string });
+    setCheckedInInfo(
+      data as { session_date: string; subject_code?: string | null; subject_name?: string | null }
+    );
     showToast('QR Check-in recorded!', { variant: 'success' });
   };
 
@@ -159,7 +224,7 @@ export function StudentQrCheckinPage() {
   }
 
   return (
-    <div className="space-y-6 max-w-lg">
+    <div className="space-y-6 max-w-lg pb-20 lg:pb-6">
       <div>
         <h1 className="font-display text-2xl font-bold flex items-center gap-2">
           <QrCode className="w-6 h-6 text-[#4F46E5]" />
@@ -171,13 +236,38 @@ export function StudentQrCheckinPage() {
       </div>
 
       <div className="card-surface p-6 space-y-4">
+        {errorMsg && (
+          <div
+            role="alert"
+            className="p-3 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 text-xs text-[#DC2626] dark:text-red-300"
+          >
+            {errorMsg}
+          </div>
+        )}
+
         {checkedInInfo ? (
           <div className="text-center space-y-3 py-4">
             <CheckCircle2 className="w-12 h-12 text-[#059669] mx-auto" />
             <h2 className="text-lg font-bold">Check-In Verified</h2>
-            <p className="text-xs text-[#64748B]">
+            {checkedInInfo.subject_code && (
+              <p className="text-sm font-medium text-[#0F172A] dark:text-[#FAFAFA]">
+                {checkedInInfo.subject_code} &mdash; {checkedInInfo.subject_name}
+              </p>
+            )}
+            <p className="text-xs text-[#64748B] dark:text-[#A1A1AA]">
               Recorded for {checkedInInfo.session_date}. Your teacher will finalize the session roster shortly.
             </p>
+            <button
+              type="button"
+              onClick={() => {
+                setCheckedInInfo(null);
+                setCode('');
+                setErrorMsg(null);
+              }}
+              className="btn-secondary text-xs"
+            >
+              Check In to Another Lecture
+            </button>
           </div>
         ) : (
           <form onSubmit={handleCheckIn} className="space-y-4">
@@ -188,7 +278,7 @@ export function StudentQrCheckinPage() {
                 required
                 value={code}
                 onChange={(e) => setCode(e.target.value)}
-                placeholder="Enter PIN (e.g. 482910) or scan QR URL"
+                placeholder="Enter 6-digit PIN (e.g. 482910) or paste QR URL"
                 className="input-field font-mono text-center text-base"
               />
             </div>
@@ -198,6 +288,29 @@ export function StudentQrCheckinPage() {
           </form>
         )}
       </div>
+
+      {recentCheckins.length > 0 && (
+        <div className="card-surface p-5 space-y-3">
+          <h2 className="text-sm font-semibold">Recent QR Check-Ins</h2>
+          <div className="divide-y divide-[#E2E8F0] dark:divide-[#3F3F46]">
+            {recentCheckins.map((item) => (
+              <div key={item.id} className="py-2.5 flex items-center justify-between text-xs">
+                <div>
+                  <p className="font-medium text-sm">
+                    {item.qr_token?.subject?.code ?? 'Lecture'} &mdash; {item.qr_token?.subject?.name ?? 'Verified Session'}
+                  </p>
+                  <p className="text-[#64748B] dark:text-[#A1A1AA]">
+                    {item.qr_token?.session_date ?? ''} &middot; {item.qr_token?.lecture_type ?? 'Session'}
+                  </p>
+                </div>
+                <span className="px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-[#059669] font-semibold">
+                  Checked In
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

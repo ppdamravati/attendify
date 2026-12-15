@@ -4,6 +4,7 @@ import {
   BarChart3,
   CheckCircle2,
   Clock,
+  Copy,
   QrCode,
   RefreshCw,
   ShieldAlert,
@@ -592,48 +593,42 @@ export function TeacherQrAttendancePage() {
     void loadInit();
   }, [loadInit]);
 
-  // Render QR image + subscribe to checkins when activeToken changes
+  // Render QR image + poll check-ins reliably over API gateway (Realtime anon lacks cookie auth)
+  const loadCheckins = useCallback(async (tokenId: string) => {
+    const { data } = await supabase
+      .from('qr_checkins')
+      .select('*, student:students(id, full_name, roll_number, prn_number)')
+      .eq('qr_token_id', tokenId)
+      .order('checked_in_at', { ascending: false });
+    if (data) setCheckins(data as QrCheckin[]);
+  }, []);
+
   useEffect(() => {
     if (!activeToken) {
       setQrDataUrl('');
       setCheckins([]);
+      setSecondsLeft(0);
       return;
     }
 
     const checkinUrl = `${window.location.origin}/student/qr-checkin?token=${encodeURIComponent(activeToken.token_code)}`;
     void QRCode.toDataURL(checkinUrl, { width: 260, margin: 2 }).then(setQrDataUrl);
+    setSecondsLeft(Math.max(0, Math.floor((new Date(activeToken.expires_at).getTime() - Date.now()) / 1000)));
+    void loadCheckins(activeToken.id);
 
-    const loadCheckins = async () => {
-      const { data } = await supabase
-        .from('qr_checkins')
-        .select('*, student:students(id, full_name, roll_number, prn_number)')
-        .eq('qr_token_id', activeToken.id)
-        .order('checked_in_at', { ascending: false });
-      if (data) setCheckins(data as QrCheckin[]);
-    };
-    void loadCheckins();
-
-    const channel = supabase
-      .channel(`qr-checkins-${activeToken.id}`)
-      .on(
-        'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'qr_checkins', filter: `qr_token_id=eq.${activeToken.id}` },
-        () => void loadCheckins()
-      )
-      .subscribe();
-
+    const pollTimer = window.setInterval(() => void loadCheckins(activeToken.id), 3000);
     const timer = window.setInterval(() => {
       const diff = Math.max(0, Math.floor((new Date(activeToken.expires_at).getTime() - Date.now()) / 1000));
       setSecondsLeft(diff);
     }, 1000);
 
     return () => {
+      window.clearInterval(pollTimer);
       window.clearInterval(timer);
-      void supabase.removeChannel(channel);
     };
-  }, [activeToken]);
+  }, [activeToken, loadCheckins]);
 
-  if (settings && !settings.enable_qr_attendance) {
+  if (settings && settings.enable_qr_attendance === false) {
     return (
       <EmptyState
         title="QR Attendance Module Disabled"
@@ -716,6 +711,7 @@ export function TeacherQrAttendancePage() {
         .from('students')
         .select('*')
         .eq('division_id', activeToken.division_id)
+        .eq('verification_status', 'verified')
         .eq('is_active', true);
       roster = (divSt as Student[] | null) ?? [];
     }
@@ -860,7 +856,20 @@ export function TeacherQrAttendancePage() {
 
             <div className="space-y-1">
               <p className="text-xs text-[#64748B] uppercase tracking-wider font-semibold">Manual Check-In PIN</p>
-              <p className="font-mono text-3xl font-bold tracking-widest text-[#4F46E5]">{activeToken.short_pin}</p>
+              <div className="flex items-center justify-center gap-2">
+                <p className="font-mono text-3xl font-bold tracking-widest text-[#4F46E5]">{activeToken.short_pin}</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(activeToken.short_pin);
+                    showToast('PIN copied to clipboard', { variant: 'info' });
+                  }}
+                  aria-label="Copy PIN"
+                  className="p-2 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] hover:bg-slate-50 dark:hover:bg-zinc-800"
+                >
+                  <Copy className="w-4 h-4 text-[#4F46E5]" />
+                </button>
+              </div>
             </div>
 
             <div className="text-xs font-semibold tabular-metrics">
@@ -894,6 +903,14 @@ export function TeacherQrAttendancePage() {
               <h3 className="font-semibold text-sm flex items-center gap-2">
                 <RefreshCw className="w-4 h-4 text-[#4F46E5]" /> Live Student Check-Ins ({checkins.length})
               </h3>
+              <button
+                type="button"
+                onClick={() => activeToken && void loadCheckins(activeToken.id)}
+                className="btn-secondary text-xs py-1.5 px-2.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Refresh
+              </button>
             </div>
             {checkins.length === 0 ? (
               <EmptyState

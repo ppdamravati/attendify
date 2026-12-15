@@ -542,10 +542,34 @@ export async function handleGatewayRpc(
     if (session.role !== 'student') {
       return sendRpcError(res, 403, 'Only verified active students can check in via QR');
     }
-    const cleanCode = String(payload.p_token_or_pin ?? '').trim();
+
+    let rawCode = String(payload.p_token_or_pin ?? '').trim();
+    if (rawCode.includes('token=')) {
+      try {
+        const parsedUrl = new URL(rawCode.startsWith('http') ? rawCode : `https://attendify.local/?${rawCode.split('?').pop()}`);
+        rawCode = parsedUrl.searchParams.get('token') ?? rawCode;
+      } catch {
+        const match = rawCode.match(/[?&]?token=([^&#\s]+)/i);
+        if (match?.[1]) rawCode = decodeURIComponent(match[1]);
+      }
+    }
+    const cleanCode = rawCode.replace(/[^a-zA-Z0-9_-]/g, '').trim();
+    if (!cleanCode) {
+      return sendRpcError(res, 400, 'Enter a valid 6-digit PIN or QR token');
+    }
+
+    const { data: setRow } = await db
+      .from('institution_settings')
+      .select('enable_qr_attendance')
+      .limit(1)
+      .maybeSingle();
+    if (setRow?.enable_qr_attendance === false) {
+      return sendRpcError(res, 403, 'QR attendance check-in is disabled by your institution');
+    }
+
     const { data: st } = await db
       .from('students')
-      .select('id, division_id')
+      .select('id, division_id, batch_id')
       .eq('profile_id', session.userId)
       .eq('verification_status', 'verified')
       .eq('is_active', true)
@@ -555,9 +579,10 @@ export async function handleGatewayRpc(
 
     const { data: qr } = await db
       .from('qr_attendance_tokens')
-      .select('*')
+      .select('*, subject:subjects(code, name)')
       .or(`token_code.eq.${cleanCode},short_pin.eq.${cleanCode}`)
       .eq('is_active', true)
+      .is('finalized_session_id', null)
       .gt('expires_at', new Date().toISOString())
       .order('created_at', { ascending: false })
       .limit(1)
@@ -566,6 +591,9 @@ export async function handleGatewayRpc(
     if (!qr) return sendRpcError(res, 400, 'QR code or PIN is invalid or has expired');
     if (qr.division_id !== st.division_id) {
       return sendRpcError(res, 403, 'You are not enrolled in the target division for this lecture');
+    }
+    if (qr.batch_id && st.batch_id !== qr.batch_id) {
+      return sendRpcError(res, 403, 'You are not assigned to the target practical batch for this lecture');
     }
 
     const { error: chkErr } = await db.from('qr_checkins').insert({ qr_token_id: qr.id, student_id: st.id });
@@ -577,9 +605,19 @@ export async function handleGatewayRpc(
       );
     }
 
+    const sub = (qr as unknown as { subject?: { code?: string; name?: string } | null }).subject;
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({ ok: true, qr_token_id: qr.id, subject_id: qr.subject_id, session_date: qr.session_date }));
+    res.end(
+      JSON.stringify({
+        ok: true,
+        qr_token_id: qr.id,
+        subject_id: qr.subject_id,
+        subject_code: sub?.code ?? null,
+        subject_name: sub?.name ?? null,
+        session_date: qr.session_date,
+      })
+    );
     return true;
   }
 

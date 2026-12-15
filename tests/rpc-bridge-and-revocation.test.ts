@@ -83,6 +83,10 @@ function makeQueryBuilder(resolved: unknown) {
     eq: () => builder,
     neq: () => builder,
     in: () => builder,
+    or: () => builder,
+    gt: () => builder,
+    is: () => builder,
+    order: () => builder,
     lte: () => builder,
     gte: () => builder,
     limit: () => builder,
@@ -317,5 +321,93 @@ describe('RPC Bridge & Concurrency Coalescing Integration', () => {
 
     clearSensitiveBrowserState();
     expect(sessionStorage.getItem(TAB_SESSION_STORAGE_KEY)).toBeNull();
+  });
+
+  it('extracts QR token from full scanned URL and records student_qr_checkin', async () => {
+    const inserted: Array<Record<string, unknown>> = [];
+    mockDb.from.mockImplementation((table: string) => {
+      if (table === 'institution_settings') {
+        return makeQueryBuilder({ data: { enable_qr_attendance: true }, error: null });
+      }
+      if (table === 'students') {
+        return makeQueryBuilder({ data: { id: 'stud-1', division_id: 'div-1', batch_id: null }, error: null });
+      }
+      if (table === 'qr_attendance_tokens') {
+        return {
+          ...makeQueryBuilder({
+            data: {
+              id: 'qr-tok-1',
+              subject_id: 'sub-1',
+              division_id: 'div-1',
+              batch_id: null,
+              session_date: '2026-12-15',
+              subject: { code: 'BCA501', name: 'Cloud Computing' },
+            },
+            error: null,
+          }),
+          or: function () { return this; },
+          gt: function () { return this; },
+          is: function () { return this; },
+          order: function () { return this; },
+        };
+      }
+      if (table === 'qr_checkins') {
+        return {
+          insert: (row: Record<string, unknown>) => {
+            inserted.push(row);
+            return Promise.resolve({ data: null, error: null });
+          },
+        };
+      }
+      return makeQueryBuilder({ data: null, error: null });
+    });
+
+    const { res, getResult } = createMockRes();
+    const handled = await handleGatewayRpc(
+      'student_qr_checkin',
+      { p_token_or_pin: 'https://attendify-olive-eta.vercel.app/student/qr-checkin?token=abc123def456' },
+      studentSession,
+      res
+    );
+
+    expect(handled).toBe(true);
+    const out = getResult();
+    expect(out.status).toBe(200);
+    expect(out.json?.ok).toBe(true);
+    expect(out.json?.subject_code).toBe('BCA501');
+    expect(inserted).toEqual([{ qr_token_id: 'qr-tok-1', student_id: 'stud-1' }]);
+  });
+
+  it('returns 409 Conflict when student tries duplicate QR check-in', async () => {
+    mockDb.from.mockImplementation((table: string) => {
+      if (table === 'institution_settings') {
+        return makeQueryBuilder({ data: { enable_qr_attendance: true }, error: null });
+      }
+      if (table === 'students') {
+        return makeQueryBuilder({ data: { id: 'stud-1', division_id: 'div-1', batch_id: null }, error: null });
+      }
+      if (table === 'qr_attendance_tokens') {
+        return {
+          ...makeQueryBuilder({
+            data: { id: 'qr-tok-1', subject_id: 'sub-1', division_id: 'div-1', batch_id: null, session_date: '2026-12-15' },
+            error: null,
+          }),
+          or: function () { return this; },
+          gt: function () { return this; },
+          is: function () { return this; },
+          order: function () { return this; },
+        };
+      }
+      if (table === 'qr_checkins') {
+        return {
+          insert: () => Promise.resolve({ data: null, error: { code: '23505', message: 'duplicate key value' } }),
+        };
+      }
+      return makeQueryBuilder({ data: null, error: null });
+    });
+
+    const { res, getResult } = createMockRes();
+    await handleGatewayRpc('student_qr_checkin', { p_token_or_pin: '482910' }, studentSession, res);
+    expect(getResult().status).toBe(409);
   });
 });
