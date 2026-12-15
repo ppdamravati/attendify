@@ -15,6 +15,24 @@ export interface ApiResponse<T> {
   error: string | null;
 }
 
+export function normalizeErrorText(raw: unknown, fallbackStatus?: number): string {
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw;
+  }
+  if (raw && typeof raw === 'object') {
+    const obj = raw as { message?: unknown; error?: unknown; code?: unknown };
+    if (typeof obj.message === 'string' && obj.message.trim()) {
+      return typeof obj.code === 'string' && obj.code.trim()
+        ? `${obj.message} (${obj.code})`
+        : obj.message;
+    }
+    if (obj.error) {
+      return normalizeErrorText(obj.error, fallbackStatus);
+    }
+  }
+  return fallbackStatus ? `Request failed (${fallbackStatus})` : 'An unexpected error occurred.';
+}
+
 export async function apiRequest<T = Record<string, unknown>>(
   path: string,
   options?: {
@@ -49,9 +67,9 @@ export async function apiRequest<T = Record<string, unknown>>(
     clearTimeout(timeout);
 
     const text = await response.text();
-    let parsed: (T & { error?: string; csrfToken?: string }) | null = null;
+    let parsed: (T & { error?: unknown; message?: unknown; csrfToken?: string }) | null = null;
     try {
-      parsed = text ? (JSON.parse(text) as T & { error?: string; csrfToken?: string }) : null;
+      parsed = text ? (JSON.parse(text) as T & { error?: unknown; message?: unknown; csrfToken?: string }) : null;
     } catch {
       parsed = null;
     }
@@ -61,11 +79,12 @@ export async function apiRequest<T = Record<string, unknown>>(
     }
 
     if (!response.ok) {
+      const errorSource = parsed?.error ?? parsed?.message;
       return {
         ok: false,
         status: response.status,
         data: parsed,
-        error: parsed?.error ?? `Request failed (${response.status})`,
+        error: normalizeErrorText(errorSource, response.status),
       };
     }
 
