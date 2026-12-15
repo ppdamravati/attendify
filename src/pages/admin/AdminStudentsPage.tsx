@@ -172,7 +172,10 @@ export function AdminStudentsPage() {
       showToast('Action failed', { message: error.message, variant: 'error' });
       return;
     }
-    showToast(nextActive ? 'Student reactivated' : 'Student deactivated', { variant: 'info' });
+    showToast(nextActive ? 'Student reactivated' : 'Student deactivated', {
+      message: nextActive ? undefined : `Warning: ${student.full_name} will no longer appear in active attendance sheets.`,
+      variant: nextActive ? 'success' : 'warning',
+    });
     setConfirmDeactivate(null);
     void loadData();
   };

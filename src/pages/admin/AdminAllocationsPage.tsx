@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Edit3, Plus, Trash2, Users } from 'lucide-react';
+import { AlertTriangle, Edit3, Plus, Trash2, Users } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { useToast } from '../../contexts/ToastContext';
 import { Modal } from '../../components/ui/Modal';
@@ -129,7 +129,10 @@ export function AdminAllocationsPage() {
       showToast('Remove failed', { message: error.message, variant: 'error' });
       return;
     }
-    showToast('Allocation removed', { variant: 'info' });
+    showToast('Subject Allocation Removed', {
+      message: `Warning: ${deleteTarget.teacher?.profile?.full_name ?? 'Faculty'} was unassigned from ${deleteTarget.subject?.code ?? 'subject'}.`,
+      variant: 'warning',
+    });
     setDeleteTarget(null);
     void load();
   };
@@ -309,9 +312,12 @@ export function AdminAllocationsPage() {
           </>
         }
       >
-        <p className="text-sm text-[#64748B]">
-          Remove assignment of <strong>{deleteTarget?.teacher?.profile?.full_name}</strong> from <strong>{deleteTarget?.subject?.name}</strong>?
-        </p>
+        <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-[#D97706] flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>
+            <strong>Warning:</strong> Removing <strong>{deleteTarget?.teacher?.profile?.full_name}</strong> from <strong>{deleteTarget?.subject?.name}</strong> ({deleteTarget?.division?.name}) revokes their ability to mark new attendance for this class.
+          </span>
+        </div>
       </Modal>
     </div>
   );

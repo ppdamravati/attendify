@@ -36,18 +36,54 @@ function StructureDeleteModal({
   const [forceCascade, setForceCascade] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [fkError, setFkError] = useState<string | null>(null);
+  const [sessionCount, setSessionCount] = useState<number | null>(null);
 
   useEffect(() => {
-    if (target) {
-      setForceCascade(false);
-      setFkError(null);
+    if (!target) return;
+    setForceCascade(false);
+    setFkError(null);
+    setSessionCount(null);
+
+    if (rpcEntity === 'subject') {
+      supabase
+        .from('attendance_sessions')
+        .select('id', { count: 'exact', head: true })
+        .eq('subject_id', target.id)
+        .then(({ count }) => {
+          setSessionCount(count ?? 0);
+        });
     }
-  }, [target]);
+  }, [target, rpcEntity]);
 
   const handleConfirmDelete = async () => {
     if (!target) return;
     setDeleting(true);
     setFkError(null);
+
+    if (rpcEntity === 'subject' && forceCascade) {
+      const { error } = await supabase.rpc('delete_subject_and_analytics', {
+        p_subject_id: target.id,
+      });
+      setDeleting(false);
+      if (error) {
+        const needsMigration =
+          error.message.toLowerCase().includes('could not find the function') ||
+          error.message.toLowerCase().includes('does not exist');
+        setFkError(
+          needsMigration
+            ? 'Please run migration supabase/migrations/009_subject_delete_analytics_cleanup.sql in Supabase SQL Editor first.'
+            : error.message
+        );
+        return;
+      }
+      showToast(`Subject "${target.name}" & Attendance Analytics Deleted`, {
+        message: 'Warning: All sessions, student marks, corrections, enrollments, and subject analytics were permanently removed.',
+        variant: 'warning',
+      });
+      onClose();
+      onDeleted();
+      return;
+    }
 
     if (forceCascade) {
       const { error } = await supabase.rpc('admin_cascade_delete_structure', {
@@ -61,12 +97,15 @@ function StructureDeleteModal({
           error.message.toLowerCase().includes('does not exist');
         setFkError(
           needsMigration
-            ? 'Please run migration supabase/migrations/006_admin_structure_delete.sql in Supabase SQL Editor first to enable Force Cascade Delete.'
+            ? 'Please run migration supabase/migrations/009_subject_delete_analytics_cleanup.sql in Supabase SQL Editor first to enable Force Cascade Delete.'
             : error.message
         );
         return;
       }
-      showToast(`${entityTitle} and linked records deleted`, { variant: 'info' });
+      showToast(`${entityTitle} "${target.name}" & Linked Data Deleted`, {
+        message: 'Warning: All dependent institutional records and attendance analytics under this item were permanently deleted.',
+        variant: 'warning',
+      });
       onClose();
       onDeleted();
       return;
@@ -78,13 +117,18 @@ function StructureDeleteModal({
       const isFk = error.code === '23503' || error.message.toLowerCase().includes('foreign key');
       setFkError(
         isFk
-          ? 'Blocked because other records (courses, subjects, students, or attendance sessions) reference this item. Delete child items first or check "Force delete linked records" below.'
+          ? rpcEntity === 'subject'
+            ? `This subject has ${sessionCount ?? 'existing'} recorded attendance session(s) or student enrollments. Check "Delete subject & all attendance analytics" below to permanently wipe them.`
+            : 'Blocked because other records (courses, subjects, students, or attendance sessions) reference this item. Delete child items first or check "Force delete linked child records" below.'
           : error.message
       );
       return;
     }
 
-    showToast(`${entityTitle} deleted`, { variant: 'info' });
+    showToast(`${entityTitle} "${target.name}" Deleted`, {
+      message: 'Warning: This record has been permanently removed from the institution database.',
+      variant: 'warning',
+    });
     onClose();
     onDeleted();
   };
@@ -105,15 +149,21 @@ function StructureDeleteModal({
             onClick={() => void handleConfirmDelete()}
             className="btn-primary bg-[#EF4444] hover:bg-red-700"
           >
-            {deleting ? 'Deleting...' : forceCascade ? 'Force Delete All' : 'Delete'}
+            {deleting ? 'Deleting...' : forceCascade ? 'Permanently Delete All' : 'Confirm Delete'}
           </button>
         </>
       }
     >
       <div className="space-y-4 text-sm">
-        <p className="text-[#64748B] dark:text-[#A1A1AA]">
-          Delete <strong>{target?.name}</strong>? Safe deletion succeeds automatically when no dependent records exist.
-        </p>
+        <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-[#D97706] flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>
+            <strong>Important Deletion Warning:</strong> Removing <strong>{target?.name}</strong> is irreversible.
+            {rpcEntity === 'subject' && sessionCount !== null
+              ? ` This subject currently has ${sessionCount} recorded lecture session(s).`
+              : ''}
+          </span>
+        </div>
 
         {fkError && (
           <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-[#DC2626] flex items-start gap-2">
@@ -130,7 +180,15 @@ function StructureDeleteModal({
             className="mt-0.5 accent-[#EF4444]"
           />
           <span>
-            <strong className="text-[#DC2626]">Force delete linked child records</strong> — also permanently removes any dependent courses, semesters, subjects, students, teachers, timetables, and attendance sessions under this {entityTitle.toLowerCase()}.
+            {rpcEntity === 'subject' ? (
+              <>
+                <strong className="text-[#DC2626]">Also delete all attendance analytics for this subject</strong> — permanently wipes all attendance sessions, student attendance marks, correction logs, timetable slots, enrollments, and subject fine records.
+              </>
+            ) : (
+              <>
+                <strong className="text-[#DC2626]">Force delete linked child records</strong> — permanently deletes all dependent courses, semesters, subjects, students, teachers, timetables, fines, and attendance analytics under this {entityTitle.toLowerCase()}.
+              </>
+            )}
           </span>
         </label>
       </div>

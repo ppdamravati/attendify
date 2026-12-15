@@ -182,7 +182,10 @@ export function AdminTeachersPage() {
       showToast('Action failed', { message: error.message, variant: 'error' });
       return;
     }
-    showToast(teacher.is_active ? 'Teacher deactivated' : 'Teacher reactivated', { variant: 'info' });
+    showToast(teacher.is_active ? 'Teacher deactivated' : 'Teacher reactivated', {
+      message: teacher.is_active ? 'Warning: Faculty access and attendance submission have been suspended.' : undefined,
+      variant: teacher.is_active ? 'warning' : 'success',
+    });
     setConfirmToggle(null);
     void load();
   };

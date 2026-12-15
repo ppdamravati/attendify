@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { BookOpen, CheckCircle2, ClipboardCheck, Clock, Edit3, Plus, Trash2, Users, XCircle } from 'lucide-react';
+import { AlertTriangle, BookOpen, CheckCircle2, ClipboardCheck, Clock, Edit3, Plus, Trash2, Users, XCircle } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
@@ -40,6 +40,8 @@ export function TeacherSubjectsPage() {
   const [mode, setMode] = useState<'existing' | 'create'>('existing');
   const [saving, setSaving] = useState(false);
   const [removeTarget, setRemoveTarget] = useState<TeacherSubjectAssignment | null>(null);
+  const [deleteSubjectAlso, setDeleteSubjectAlso] = useState(false);
+  const [removeSessionCount, setRemoveSessionCount] = useState<number | null>(null);
   const [form, setForm] = useState({
     subject_id: '',
     course_id: '',
@@ -155,14 +157,54 @@ export function TeacherSubjectsPage() {
     void load();
   };
 
+  useEffect(() => {
+    if (!removeTarget) return;
+    setDeleteSubjectAlso(false);
+    setRemoveSessionCount(null);
+    supabase
+      .from('attendance_sessions')
+      .select('id', { count: 'exact', head: true })
+      .eq('subject_id', removeTarget.subject_id)
+      .then(({ count }) => {
+        setRemoveSessionCount(count ?? 0);
+      });
+  }, [removeTarget]);
+
   const handleRemoveAllocation = async () => {
     if (!removeTarget) return;
+
+    if (deleteSubjectAlso) {
+      const { error } = await supabase.rpc('delete_subject_and_analytics', {
+        p_subject_id: removeTarget.subject_id,
+      });
+      if (error) {
+        const needsMigration = error.message.toLowerCase().includes('could not find the function');
+        showToast('Delete failed', {
+          message: needsMigration
+            ? 'Please run migration 009_subject_delete_analytics_cleanup.sql in Supabase SQL Editor first.'
+            : error.message,
+          variant: 'error',
+        });
+        return;
+      }
+      showToast(`Subject "${removeTarget.subject?.code}" & Attendance Analytics Deleted`, {
+        message: 'Warning: Subject and all recorded attendance sessions, student marks, and analytics were permanently erased.',
+        variant: 'warning',
+      });
+      setRemoveTarget(null);
+      void load();
+      return;
+    }
+
     const { error } = await supabase.from('teacher_subject_assignments').delete().eq('id', removeTarget.id);
     if (error) {
       showToast('Remove failed', { message: error.message, variant: 'error' });
       return;
     }
-    showToast('Subject removed from your list', { variant: 'info' });
+    showToast(`Allocation Removed: ${removeTarget.subject?.code ?? ''}`, {
+      message: 'Warning: This subject/class allocation was removed from your active list (historical records preserved).',
+      variant: 'warning',
+    });
     setRemoveTarget(null);
     void load();
   };
@@ -443,25 +485,45 @@ export function TeacherSubjectsPage() {
         </form>
       </Modal>
 
-      {/* Remove Allocation Modal */}
+      {/* Remove Allocation / Delete Subject Warning Modal */}
       <Modal
         isOpen={Boolean(removeTarget)}
         onClose={() => setRemoveTarget(null)}
-        title="Remove Subject Allocation"
+        title="Remove Subject or Delete Analytics"
         footer={
           <>
             <button type="button" onClick={() => setRemoveTarget(null)} className="btn-secondary">
               Cancel
             </button>
             <button type="button" onClick={() => void handleRemoveAllocation()} className="btn-primary bg-[#DC2626] hover:bg-red-700">
-              Remove
+              {deleteSubjectAlso ? 'Delete Subject & Analytics' : 'Remove Allocation'}
             </button>
           </>
         }
       >
-        <p className="text-sm text-[#64748B]">
-          Remove <strong>{removeTarget?.subject?.code} — {removeTarget?.subject?.name}</strong> ({removeTarget?.division?.name}) from your teaching list?
-        </p>
+        <div className="space-y-4 text-sm">
+          <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-[#D97706] flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              <strong>Warning:</strong> Removing <strong>{removeTarget?.subject?.code} — {removeTarget?.subject?.name}</strong> ({removeTarget?.division?.name}) revokes quick attendance marking for this class.
+              {removeSessionCount !== null ? ` (${removeSessionCount} recorded session(s) currently exist for this subject.)` : ''}
+            </span>
+          </div>
+
+          {removeTarget?.subject?.created_by_teacher_id === teacher?.id && (
+            <label className="flex items-start gap-2.5 p-3 rounded-xl bg-red-50/70 dark:bg-red-950/30 border border-red-200 dark:border-red-900 cursor-pointer text-xs">
+              <input
+                type="checkbox"
+                checked={deleteSubjectAlso}
+                onChange={(e) => setDeleteSubjectAlso(e.target.checked)}
+                className="mt-0.5 accent-[#DC2626]"
+              />
+              <span>
+                <strong className="text-[#DC2626]">Permanently delete this subject AND all its attendance analytics</strong> — wipes the subject itself plus all attendance sessions, student attendance marks, correction history, and enrollments.
+              </span>
+            </label>
+          )}
+        </div>
       </Modal>
     </div>
   );

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Calendar, Plus, Trash2 } from 'lucide-react';
+import { AlertTriangle, Calendar, Plus, Trash2 } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { useToast } from '../../contexts/ToastContext';
 import { Modal } from '../../components/ui/Modal';
@@ -15,6 +15,7 @@ export function AdminCalendarPage() {
   const [years, setYears] = useState<AcademicYear[]>([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<AcademicCalendarEvent | null>(null);
   const [form, setForm] = useState({
     academic_year_id: '',
     event_date: '',
@@ -53,9 +54,18 @@ export function AdminCalendarPage() {
     void load();
   };
 
-  const handleDelete = async (id: string) => {
-    await supabase.from('academic_calendar').delete().eq('id', id);
-    showToast('Event removed', { variant: 'info' });
+  const handleDelete = async () => {
+    if (!deleteTarget) return;
+    const { error } = await supabase.from('academic_calendar').delete().eq('id', deleteTarget.id);
+    if (error) {
+      showToast('Delete failed', { message: error.message, variant: 'error' });
+      return;
+    }
+    showToast(`Calendar Event "${deleteTarget.title}" Deleted`, {
+      message: 'Warning: Academic calendar schedules and holiday indicators have been updated.',
+      variant: 'warning',
+    });
+    setDeleteTarget(null);
     void load();
   };
 
@@ -111,7 +121,7 @@ export function AdminCalendarPage() {
                   <td className="px-5 py-3"><StatusBadge status={ev.event_type} /></td>
                   <td className="px-5 py-3 text-xs">{ev.affects_attendance ? 'Yes' : 'No'}</td>
                   <td className="px-5 py-3 text-right">
-                    <button type="button" onClick={() => void handleDelete(ev.id)} className="p-1.5 rounded text-[#DC2626] hover:bg-red-50">
+                    <button type="button" onClick={() => setDeleteTarget(ev)} className="p-1.5 rounded text-[#DC2626] hover:bg-red-50">
                       <Trash2 className="w-4 h-4" />
                     </button>
                   </td>
@@ -145,6 +155,25 @@ export function AdminCalendarPage() {
             <button type="submit" className="btn-primary">Save Event</button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        title="Delete Calendar Event"
+        footer={
+          <>
+            <button type="button" onClick={() => setDeleteTarget(null)} className="btn-secondary">Cancel</button>
+            <button type="button" onClick={() => void handleDelete()} className="btn-primary bg-[#DC2626] hover:bg-red-700">Delete Event</button>
+          </>
+        }
+      >
+        <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-[#D97706] flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>
+            <strong>Warning:</strong> Permanently remove <strong>{deleteTarget?.title}</strong> ({deleteTarget ? formatDateDisplay(deleteTarget.event_date) : ''}) from the institutional calendar?
+          </span>
+        </div>
       </Modal>
     </div>
   );

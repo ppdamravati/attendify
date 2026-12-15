@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   CheckCircle2,
   CreditCard,
@@ -567,6 +568,7 @@ export function AdminAnnouncementsPage() {
   const [divisions, setDivisions] = useState<Division[]>([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
+  const [deleteAnnouncementTarget, setDeleteAnnouncementTarget] = useState<Announcement | null>(null);
 
   const [form, setForm] = useState({
     title: '',
@@ -658,11 +660,7 @@ export function AdminAnnouncementsPage() {
               </div>
               <button
                 type="button"
-                onClick={async () => {
-                  await supabase.from('announcements').delete().eq('id', a.id);
-                  showToast('Announcement deleted', { variant: 'info' });
-                  void load();
-                }}
+                onClick={() => setDeleteAnnouncementTarget(a)}
                 className="p-2 rounded-lg text-[#DC2626] hover:bg-red-50"
               >
                 <Trash2 className="w-4 h-4" />
@@ -726,6 +724,40 @@ export function AdminAnnouncementsPage() {
             <button type="submit" className="btn-primary">Publish Now</button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(deleteAnnouncementTarget)}
+        onClose={() => setDeleteAnnouncementTarget(null)}
+        title="Delete Announcement"
+        footer={
+          <>
+            <button type="button" onClick={() => setDeleteAnnouncementTarget(null)} className="btn-secondary">Cancel</button>
+            <button
+              type="button"
+              onClick={async () => {
+                if (!deleteAnnouncementTarget) return;
+                await supabase.from('announcements').delete().eq('id', deleteAnnouncementTarget.id);
+                showToast(`Announcement "${deleteAnnouncementTarget.title}" Deleted`, {
+                  message: 'Warning: This notice has been permanently removed from all portals.',
+                  variant: 'warning',
+                });
+                setDeleteAnnouncementTarget(null);
+                void load();
+              }}
+              className="btn-primary bg-[#DC2626] hover:bg-red-700"
+            >
+              Delete Announcement
+            </button>
+          </>
+        }
+      >
+        <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-[#D97706] flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>
+            <strong>Warning:</strong> Permanently delete announcement <strong>{deleteAnnouncementTarget?.title}</strong>? Users will no longer see it.
+          </span>
+        </div>
       </Modal>
     </div>
   );
@@ -1013,6 +1045,7 @@ export function AdminPortalsPage() {
 
   const [hodForm, setHodForm] = useState({ profile_id: '', department_id: '' });
   const [parentForm, setParentForm] = useState({ parent_profile_id: '', student_id: '', relationship: 'Guardian' });
+  const [deleteHodTarget, setDeleteHodTarget] = useState<HodDepartmentLink | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -1118,10 +1151,7 @@ export function AdminPortalsPage() {
                   </div>
                   <button
                     type="button"
-                    onClick={async () => {
-                      await supabase.from('hod_departments').delete().eq('id', h.id);
-                      void load();
-                    }}
+                    onClick={() => setDeleteHodTarget(h)}
                     className="p-1.5 text-[#DC2626] hover:bg-red-50 rounded"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -1186,6 +1216,40 @@ export function AdminPortalsPage() {
           </div>
         </div>
       )}
+
+      <Modal
+        isOpen={Boolean(deleteHodTarget)}
+        onClose={() => setDeleteHodTarget(null)}
+        title="Revoke HOD Department Access"
+        footer={
+          <>
+            <button type="button" onClick={() => setDeleteHodTarget(null)} className="btn-secondary">Cancel</button>
+            <button
+              type="button"
+              onClick={async () => {
+                if (!deleteHodTarget) return;
+                await supabase.from('hod_departments').delete().eq('id', deleteHodTarget.id);
+                showToast(`HOD Scope Removed: ${deleteHodTarget.department?.name ?? ''}`, {
+                  message: `Warning: ${deleteHodTarget.profile?.full_name ?? 'User'} no longer has coordinator access to this department.`,
+                  variant: 'warning',
+                });
+                setDeleteHodTarget(null);
+                void load();
+              }}
+              className="btn-primary bg-[#DC2626] hover:bg-red-700"
+            >
+              Remove Access
+            </button>
+          </>
+        }
+      >
+        <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-[#D97706] flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>
+            <strong>Warning:</strong> Remove department coordinator access for <strong>{deleteHodTarget?.profile?.full_name}</strong> from <strong>{deleteHodTarget?.department?.name}</strong>?
+          </span>
+        </div>
+      </Modal>
     </div>
   );
 }
