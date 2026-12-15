@@ -1,27 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import {
-  ArrowUpDown,
-  CheckCircle2,
-  ClipboardCheck,
-  Clock,
-  RotateCcw,
-  Save,
-  Search,
-  ShieldCheck,
-  Trash2,
-  Undo2,
-  Users,
-  WifiOff,
-  XCircle,
-} from 'lucide-react';
+import { BookOpen, ArrowUpDown, CheckCircle2, ClipboardCheck, Clock, RotateCcw, Save, Search, ShieldCheck, Trash2, Undo2, Users, WifiOff, XCircle } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { useConnectivity } from '../../contexts/ConnectivityContext';
 import { useToast } from '../../contexts/ToastContext';
 import { Modal } from '../../components/ui/Modal';
 import { EmptyState } from '../../components/ui/EmptyState';
-import { formatTime12h, getTodayInKolkata } from '../../utils/attendance';
+import { formatTime12h, getCurrentTimeHHMMInKolkata, getTodayInKolkata } from '../../utils/attendance';
 import type {
   AttendanceDraft,
   AttendanceStatus,
@@ -114,10 +100,20 @@ export function TakeAttendancePage() {
 
     if (aRes.data) setAssignments(aRes.data as TeacherSubjectAssignment[]);
     if (bRes.data) setBatches(bRes.data as Batch[]);
-    if (tsRes.data) setTimeSlots(tsRes.data as TimeSlot[]);
+    if (tsRes.data) {
+      const slots = tsRes.data as TimeSlot[];
+      setTimeSlots(slots);
+      if (!prefill?.timeSlotId && !timeSlotId && slots.length > 0) {
+        const nowHHMM = getCurrentTimeHHMMInKolkata();
+        const activeNow = slots.find(
+          (ts) => ts.start_time.slice(0, 5) <= nowHHMM && ts.end_time.slice(0, 5) >= nowHHMM
+        );
+        setTimeSlotId((activeNow ?? slots[0]).id);
+      }
+    }
     if (dRes.data) setSavedDrafts(dRes.data as AttendanceDraft[]);
     setLoadingInit(false);
-  }, [teacher]);
+  }, [teacher, prefill?.timeSlotId, timeSlotId]);
 
   useEffect(() => {
     void loadInit();
@@ -134,76 +130,11 @@ export function TakeAttendancePage() {
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [hasUnsavedChanges]);
 
-  // Dependent options
-  const courseOptions = useMemo(() => {
-    const map = new Map<string, { id: string; name: string; code: string }>();
-    assignments.forEach((a) => {
-      const c = a.semester?.course;
-      if (c) map.set(c.id, { id: c.id, name: c.name, code: c.code });
-    });
-    return [...map.values()];
-  }, [assignments]);
-
-  const yearOptions = useMemo(() => {
-    const map = new Map<string, { id: string; label: string }>();
-    assignments
-      .filter((a) => !courseId || a.semester?.course_id === courseId)
-      .forEach((a) => {
-        if (a.academic_year) map.set(a.academic_year.id, { id: a.academic_year.id, label: a.academic_year.label });
-      });
-    return [...map.values()];
-  }, [assignments, courseId]);
-
-  const semesterOptions = useMemo(() => {
-    const map = new Map<string, { id: string; name: string }>();
-    assignments
-      .filter(
-        (a) =>
-          (!courseId || a.semester?.course_id === courseId) &&
-          (!academicYearId || a.academic_year_id === academicYearId)
-      )
-      .forEach((a) => {
-        if (a.semester) map.set(a.semester.id, { id: a.semester.id, name: a.semester.name });
-      });
-    return [...map.values()];
-  }, [assignments, courseId, academicYearId]);
-
-  const divisionOptions = useMemo(() => {
-    const map = new Map<string, { id: string; name: string }>();
-    assignments
-      .filter(
-        (a) =>
-          (!courseId || a.semester?.course_id === courseId) &&
-          (!academicYearId || a.academic_year_id === academicYearId) &&
-          (!semesterId || a.semester_id === semesterId)
-      )
-      .forEach((a) => {
-        if (a.division) map.set(a.division.id, { id: a.division.id, name: a.division.name });
-      });
-    return [...map.values()];
-  }, [assignments, courseId, academicYearId, semesterId]);
-
-  const subjectOptions = useMemo(() => {
-    const map = new Map<string, { id: string; code: string; name: string; lecture_type: LectureType }>();
-    assignments
-      .filter(
-        (a) =>
-          (!academicYearId || a.academic_year_id === academicYearId) &&
-          (!semesterId || a.semester_id === semesterId) &&
-          (!divisionId || a.division_id === divisionId)
-      )
-      .forEach((a) => {
-        if (a.subject) {
-          map.set(a.subject.id, {
-            id: a.subject.id,
-            code: a.subject.code,
-            name: a.subject.name,
-            lecture_type: a.subject.lecture_type,
-          });
-        }
-      });
-    return [...map.values()];
-  }, [assignments, academicYearId, semesterId, divisionId]);
+  // Direct lookup for selected class/subject from teacher's assignments
+  const selectedAssignment = useMemo(
+    () => assignments.find((a) => a.division_id === divisionId && a.subject_id === subjectId) ?? null,
+    [assignments, divisionId, subjectId]
+  );
 
   // Auto-resolve missing parent dropdowns when prefilled from draft/timetable
   useEffect(() => {
@@ -218,8 +149,8 @@ export function TakeAttendancePage() {
   }, [assignments, divisionId, subjectId, courseId, academicYearId, semesterId]);
 
   const selectedSlot = timeSlots.find((ts) => ts.id === timeSlotId);
-  const selectedSubject = subjectOptions.find((s) => s.id === subjectId);
-  const selectedDivision = divisionOptions.find((d) => d.id === divisionId);
+  const selectedSubject = selectedAssignment?.subject ?? null;
+  const selectedDivision = selectedAssignment?.division ?? null;
   const batchOptions = useMemo(() => batches.filter((b) => b.division_id === divisionId), [batches, divisionId]);
 
   const activeDraft = savedDrafts.find(
@@ -305,6 +236,15 @@ export function TakeAttendancePage() {
   useEffect(() => {
     if (prefill?.divisionId && prefill?.subjectId && assignments.length > 0 && students.length === 0) {
       void handleLoadStudents(prefill.divisionId, prefill.subjectId);
+    } else if (assignments.length === 1 && !divisionId && !subjectId) {
+      const only = assignments[0];
+      setCourseId(only.semester?.course_id ?? '');
+      setAcademicYearId(only.academic_year_id);
+      setSemesterId(only.semester_id);
+      setDivisionId(only.division_id);
+      setSubjectId(only.subject_id);
+      if (only.subject?.lecture_type) setLectureType(only.subject.lecture_type);
+      void handleLoadStudents(only.division_id, only.subject_id, '');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [assignments]);
@@ -604,110 +544,68 @@ export function TakeAttendancePage() {
         </div>
       )}
 
-      {/* Step 1-3 Form */}
+      {/* Step 1: Quick Subject & Class Picker */}
       <div className="card-surface p-5 sm:p-6 space-y-4">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-          <div>
-            <label className="block text-xs font-semibold mb-1">Course</label>
-            <select
-              value={courseId}
-              onChange={(e) => {
-                setCourseId(e.target.value);
-                setAcademicYearId('');
-                setSemesterId('');
-                setDivisionId('');
-                setSubjectId('');
-                setStudents([]);
-              }}
-              className="input-field"
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="text-xs font-semibold uppercase tracking-wider text-[#64748B]">
+              1. Pick Subject &amp; Class
+            </label>
+            <button
+              type="button"
+              onClick={() => navigate('/teacher/subjects')}
+              className="text-xs font-semibold text-[#4F46E5] hover:underline"
             >
-              <option value="">Select Course</option>
-              {courseOptions.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-            </select>
+              + Manage / Add Subjects
+            </button>
           </div>
-          <div>
-            <label className="block text-xs font-semibold mb-1">Academic Year</label>
-            <select
-              value={academicYearId}
-              onChange={(e) => {
-                setAcademicYearId(e.target.value);
-                setSemesterId('');
-                setDivisionId('');
-                setSubjectId('');
-                setStudents([]);
-              }}
-              className="input-field"
-            >
-              <option value="">Select Year</option>
-              {yearOptions.map((y) => <option key={y.id} value={y.id}>{y.label}</option>)}
-            </select>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {assignments.map((a) => {
+              const isSelected = a.division_id === divisionId && a.subject_id === subjectId;
+              return (
+                <button
+                  key={a.id}
+                  type="button"
+                  onClick={() => {
+                    setCourseId(a.semester?.course_id ?? '');
+                    setAcademicYearId(a.academic_year_id);
+                    setSemesterId(a.semester_id);
+                    setDivisionId(a.division_id);
+                    setBatchId('');
+                    setSubjectId(a.subject_id);
+                    if (a.subject?.lecture_type) setLectureType(a.subject.lecture_type);
+                    void handleLoadStudents(a.division_id, a.subject_id, '');
+                  }}
+                  className={`text-left p-3.5 rounded-xl border transition-all flex items-start justify-between gap-2 min-h-[64px] ${
+                    isSelected
+                      ? 'border-[#4F46E5] bg-indigo-50/70 dark:bg-indigo-950/40 ring-2 ring-[#4F46E5]/20'
+                      : 'border-[#E2E8F0] dark:border-[#3F3F46] hover:border-[#818CF8]'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-xs font-bold text-[#4F46E5] dark:text-[#818CF8]">
+                        {a.subject?.code}
+                      </span>
+                      <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded elevated-surface">
+                        {a.division?.name}
+                      </span>
+                    </div>
+                    <p className="text-sm font-semibold truncate mt-0.5">{a.subject?.name}</p>
+                    <p className="text-[11px] text-[#64748B] truncate">
+                      {a.semester?.course?.code} &middot; {a.semester?.name}
+                    </p>
+                  </div>
+                  <BookOpen className={`w-4 h-4 shrink-0 mt-0.5 ${isSelected ? 'text-[#4F46E5]' : 'text-[#64748B]'}`} />
+                </button>
+              );
+            })}
           </div>
-          <div>
-            <label className="block text-xs font-semibold mb-1">Semester</label>
-            <select
-              value={semesterId}
-              onChange={(e) => {
-                setSemesterId(e.target.value);
-                setDivisionId('');
-                setSubjectId('');
-                setStudents([]);
-              }}
-              className="input-field"
-            >
-              <option value="">Select Semester</option>
-              {semesterOptions.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </select>
-          </div>
-          <div>
-            <label className="block text-xs font-semibold mb-1">Division</label>
-            <select
-              value={divisionId}
-              onChange={(e) => {
-                setDivisionId(e.target.value);
-                setBatchId('');
-                setSubjectId('');
-                setStudents([]);
-              }}
-              className="input-field"
-            >
-              <option value="">Select Division</option>
-              {divisionOptions.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
-            </select>
-          </div>
-          {batchOptions.length > 0 && (
-            <div>
-              <label className="block text-xs font-semibold mb-1">Practical Batch (Optional)</label>
-              <select
-                value={batchId}
-                onChange={(e) => {
-                  setBatchId(e.target.value);
-                  setStudents([]);
-                }}
-                className="input-field"
-              >
-                <option value="">Entire Division</option>
-                {batchOptions.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
-              </select>
-            </div>
-          )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-          <div>
-            <label className="block text-xs font-semibold mb-1">Assigned Subject</label>
-            <select
-              value={subjectId}
-              onChange={(e) => {
-                setSubjectId(e.target.value);
-                const found = subjectOptions.find((s) => s.id === e.target.value);
-                if (found) setLectureType(found.lecture_type);
-              }}
-              className="input-field"
-            >
-              <option value="">Select Subject</option>
-              {subjectOptions.map((s) => <option key={s.id} value={s.id}>{s.code} — {s.name}</option>)}
-            </select>
-          </div>
+        {/* Step 2: Compact Lecture Date & Time Details */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 pt-2 border-t border-[#E2E8F0] dark:border-[#3F3F46]">
           <div>
             <label className="block text-xs font-semibold mb-1">Date (Asia/Kolkata)</label>
             <input type="date" value={sessionDate} onChange={(e) => setSessionDate(e.target.value)} className="input-field" />
@@ -727,29 +625,55 @@ export function TakeAttendancePage() {
               <option value="Tutorial">Tutorial</option>
             </select>
           </div>
+          {batchOptions.length > 0 ? (
+            <div>
+              <label className="block text-xs font-semibold mb-1">Practical Batch (Optional)</label>
+              <select
+                value={batchId}
+                onChange={(e) => {
+                  setBatchId(e.target.value);
+                  if (divisionId && subjectId) void handleLoadStudents(divisionId, subjectId, e.target.value);
+                }}
+                className="input-field"
+              >
+                <option value="">Entire Division</option>
+                {batchOptions.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+              </select>
+            </div>
+          ) : (
+            <div>
+              <label className="block text-xs font-semibold mb-1">Topic Covered (Optional)</label>
+              <input
+                type="text"
+                value={topicCovered}
+                onChange={(e) => setTopicCovered(e.target.value)}
+                placeholder="e.g., Unit 3 Intro"
+                className="input-field"
+              />
+            </div>
+          )}
         </div>
 
-        <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-end">
-          <div className="flex-1">
-            <label className="block text-xs font-semibold mb-1">Topic Covered (Optional)</label>
-            <input
-              type="text"
-              value={topicCovered}
-              onChange={(e) => setTopicCovered(e.target.value)}
-              placeholder="e.g., Dynamic Programming Intro"
-              className="input-field"
-            />
+        {batchOptions.length > 0 && (
+          <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-end">
+            <div className="flex-1">
+              <label className="block text-xs font-semibold mb-1">Topic Covered (Optional)</label>
+              <input
+                type="text"
+                value={topicCovered}
+                onChange={(e) => setTopicCovered(e.target.value)}
+                placeholder="e.g., Lab Experiment 4"
+                className="input-field"
+              />
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={() => void handleLoadStudents()}
-            disabled={loadingStudents || !divisionId || !subjectId}
-            className="btn-primary sm:w-auto"
-          >
-            <Users className="w-4 h-4" />
-            {loadingStudents ? 'Loading...' : 'Load Students'}
-          </button>
-        </div>
+        )}
+
+        {loadingStudents && (
+          <div className="text-xs font-medium text-[#4F46E5] flex items-center gap-2">
+            <Users className="w-4 h-4 animate-pulse" /> Loading enrolled students for selected class...
+          </div>
+        )}
       </div>
 
       {/* Step 4 Marking Sheet */}
