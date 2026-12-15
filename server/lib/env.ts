@@ -5,6 +5,7 @@ import dotenv from 'dotenv';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 let envLoaded = false;
+let cachedServerConfig: ReturnType<typeof computeServerConfig> | null = null;
 
 export function ensureServerEnvLoaded(): void {
   if (envLoaded) return;
@@ -23,7 +24,7 @@ function hkdfFallback(domain: string): Buffer {
   return Buffer.from(crypto.hkdfSync('sha256', Buffer.from(rootKey), Buffer.from('attendify-5.0'), Buffer.from(domain), 32));
 }
 
-export function getServerConfig() {
+function computeServerConfig() {
   ensureServerEnvLoaded();
   const supabaseUrl = (
     process.env.SUPABASE_URL ||
@@ -50,6 +51,8 @@ export function getServerConfig() {
   const brevoSenderName = (process.env.BREVO_SENDER_NAME || 'Attendify').trim();
   const appUrl = (process.env.APP_URL || process.env.APP_PUBLIC_URL || 'http://localhost:5173').trim().replace(/\/$/, '');
   const turnstileSecretKey = (process.env.TURNSTILE_SECRET_KEY || '').trim();
+  const upstashRedisUrl = (process.env.UPSTASH_REDIS_REST_URL || '').trim();
+  const upstashRedisToken = (process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
 
   const otpHmacSecret = process.env.OTP_HMAC_SECRET?.trim()
     ? Buffer.from(process.env.OTP_HMAC_SECRET.trim(), 'utf8')
@@ -70,6 +73,8 @@ export function getServerConfig() {
     brevoSenderName,
     appUrl,
     turnstileSecretKey,
+    upstashRedisUrl,
+    upstashRedisToken,
     otpHmacSecret,
     sessionSecret,
     mfaEncryptionKey,
@@ -77,6 +82,7 @@ export function getServerConfig() {
       hasSupabaseUrl: Boolean(supabaseUrl),
       hasSupabaseSecretKey: Boolean(supabaseSecretKey),
       supabaseConfigured: Boolean(supabaseUrl && supabaseSecretKey),
+      redisConfigured: Boolean(upstashRedisUrl && upstashRedisToken),
       brevoConfigured: Boolean(brevoApiKey && brevoSenderEmail),
       brevoSenderConfigured: Boolean(brevoSenderEmail),
       turnstileConfigured: Boolean(turnstileSecretKey),
@@ -85,6 +91,13 @@ export function getServerConfig() {
       explicitMfaKey: Boolean(process.env.MFA_ENCRYPTION_KEY?.trim()),
     },
   };
+}
+
+export function getServerConfig() {
+  if (!cachedServerConfig) {
+    cachedServerConfig = computeServerConfig();
+  }
+  return cachedServerConfig;
 }
 
 let cachedAdminDb: SupabaseClient | null = null;

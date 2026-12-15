@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { attendifyQueryClient, clearPrivateQueryCache } from '../src/lib/queryClient';
 import { getApiPerformanceSummary, recordApiTiming } from '../server/lib/perf';
+import { buildCacheKey, redisCacheGetOrSet } from '../server/lib/redis';
 
 vi.mock('../server/lib/env', async () => {
   const actual = await vi.importActual<typeof import('../server/lib/env')>('../server/lib/env');
@@ -92,7 +93,7 @@ describe('Attendify 6.0 Caching, Telemetry & Dashboard API Security', () => {
     expect(summary.recentSlowRequests.some((s) => s.route === '/dashboard/test' && s.durationMs === 920)).toBe(true);
   });
 
-  it('blocks student role from calling /api/dashboard/admin/overview and /api/dashboard/perf', async () => {
+  it('blocks student role from calling /api/dashboard/admin/overview, /system-health, and /perf', async () => {
     const reqAdmin = { method: 'GET', headers: {} } as unknown as IncomingMessage;
     const resAdmin = createMockRes();
     await handleDashboardRoute('/admin/overview', reqAdmin, resAdmin);
@@ -101,5 +102,24 @@ describe('Attendify 6.0 Caching, Telemetry & Dashboard API Security', () => {
     const resPerf = createMockRes();
     await handleDashboardRoute('/perf', reqAdmin, resPerf);
     expect(resPerf.statusCode).toBe(403);
+
+    const resHealth = createMockRes();
+    await handleDashboardRoute('/system-health', reqAdmin, resHealth);
+    expect(resHealth.statusCode).toBe(403);
+  });
+
+  it('builds isolated institution/user Redis cache keys and falls back cleanly when Redis is absent', async () => {
+    const k1 = buildCacheKey('bca_college', 'student', 'stu-a', 'overview');
+    const k2 = buildCacheKey('bca_college', 'student', 'stu-b', 'overview');
+    expect(k1).not.toBe(k2);
+    expect(k1).toBe('attendify:v1:inst:bca_college:student:stu-a:overview');
+
+    const res = await redisCacheGetOrSet({
+      key: k1,
+      ttlSeconds: 30,
+      fetcher: async () => ({ pct: 91.5 }),
+    });
+    expect(res.data).toEqual({ pct: 91.5 });
+    expect(['bypass', 'miss']).toContain(res.cacheStatus);
   });
 });

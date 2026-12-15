@@ -20,6 +20,7 @@ export function prefetchRouteChunk(to: string): void {
   else if (to === '/teacher/take-attendance') void import('../pages/teacher/TakeAttendancePage');
   else if (to === '/teacher/reports' || to === '/admin/reports') void import('../components/shared/ReportsView');
   else if (to === '/admin/dashboard') void import('../pages/admin/AdminOverviewPage');
+  else if (to === '/admin/system-health') void import('../pages/admin/AdminSystemHealthPage');
   else if (to === '/admin/students') void import('../pages/admin/AdminStudentsPage');
   else if (to === '/admin/teachers') void import('../pages/admin/AdminTeachersPage');
   else if (to === '/admin/registrations') void import('../pages/admin/AdminPendingRegistrationsPage');

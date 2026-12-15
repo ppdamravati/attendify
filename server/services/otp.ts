@@ -45,7 +45,8 @@ export async function createOtpChallenge(params: {
   const [cooldown, dailyAccountCap, ipCap] = await Promise.all([
     consumeRateLimit(`otp_cd:${params.purpose}:${emailHash}`, 1, OTP_RESEND_COOLDOWN_SECONDS, OTP_RESEND_COOLDOWN_SECONDS),
     consumeRateLimit(`otp_day:${params.purpose}:${emailHash}`, 12, 86_400, 3_600),
-    consumeRateLimit(`otp_ip:${params.purpose}:${ipHash}`, 30, 3_600, 900),
+    // Shared college campus Wi-Fi allowance (250 requests/hr per NAT IP) while per-email limits remain strict
+    consumeRateLimit(`otp_ip:${params.purpose}:${ipHash}`, 250, 3_600, 900),
     db
       .from('otp_challenges')
       .update({ invalidated_at: new Date().toISOString() })

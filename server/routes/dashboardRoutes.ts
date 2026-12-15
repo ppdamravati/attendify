@@ -2,6 +2,14 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getServerConfig, getServerDb } from '../lib/env';
 import { sendJson } from '../lib/http';
 import { getApiPerformanceSummary } from '../lib/perf';
+import {
+  buildCacheKey,
+  CACHE_TTL,
+  getTimetableEpoch,
+  pingRedisHealth,
+  redisCacheGetOrSet,
+} from '../lib/redis';
+import { getBrevoQuotaStats } from '../services/brevo';
 import { getSessionFromRequest } from '../services/sessions';
 
 function getTodayInKolkataServer(): string {
@@ -40,16 +48,19 @@ export async function handleDashboardRoute(
     return sendJson(res, 503, { error: 'Server database configuration missing.' }), true;
   }
 
+  // Strictly authorize user session and active status BEFORE touching any Redis cache
   const session = await getSessionFromRequest(req);
   if (!session || session.profileStatus !== 'active') {
     return sendJson(res, 401, { error: 'Active authenticated session required.' }), true;
   }
 
   const db = getServerDb();
+  const instId = 'default';
   const today = getTodayInKolkataServer();
   const dow = getDowInKolkataServer();
+  const fenceKey = buildCacheKey(instId, 'fence', 'attendance');
 
-  // 1. GET /api/dashboard/admin/overview
+  // 1. GET /api/dashboard/admin/overview (Redis TTL: 30s)
   if (subPath === '/admin/overview') {
     if (session.role !== 'admin') {
       return sendJson(res, 403, { error: 'Administrator privileges required.' }), true;
@@ -58,111 +69,118 @@ export async function handleDashboardRoute(
       return sendJson(res, 403, { error: 'Administrator MFA (AAL2) step-up required.' }), true;
     }
 
-    // Primary path: single PostgreSQL aggregate RPC (migration 016)
-    const { data: rpcData, error: rpcErr } = await db.rpc('get_admin_dashboard_overview', {
-      p_today: today,
-      p_dow: dow,
-    });
+    const cacheKey = buildCacheKey(instId, 'admin', 'overview');
+    const { data, cacheStatus } = await redisCacheGetOrSet({
+      key: cacheKey,
+      ttlSeconds: CACHE_TTL.DASHBOARD_SUMMARY,
+      fenceKey,
+      fetcher: async () => {
+        const { data: rpcData, error: rpcErr } = await db.rpc('get_admin_dashboard_overview', {
+          p_today: today,
+          p_dow: dow,
+        });
 
-    if (!rpcErr && rpcData) {
-      const payload = rpcData as { stats?: unknown; trendData?: unknown; logs?: Array<Record<string, unknown>> };
-      const normalizedLogs = Array.isArray(payload.logs)
-        ? payload.logs.map((l) => ({ ...l, actor_role: l.actor_role ?? 'system' }))
-        : [];
-      sendJson(res, 200, { ok: true, source: 'rpc', ...payload, logs: normalizedLogs });
-      return true;
-    }
+        if (!rpcErr && rpcData) {
+          const payload = rpcData as { stats?: unknown; trendData?: unknown; logs?: Array<Record<string, unknown>> };
+          const normalizedLogs = Array.isArray(payload.logs)
+            ? payload.logs.map((l) => ({ ...l, actor_role: l.actor_role ?? 'system' }))
+            : [];
+          return { ok: true, source: 'rpc', ...payload, logs: normalizedLogs };
+        }
 
-    // Seamless fallback if migration 016 is not yet applied
-    const [
-      stAll,
-      stPend,
-      tAll,
-      tPend,
-      invPend,
-      deptRes,
-      coursesRes,
-      divRes,
-      subRes,
-      ttTodayRes,
-      sessRes,
-      todayRecRes,
-      corrRes,
-      leavesRes,
-      finesRes,
-      recentRecRes,
-      logsRes,
-    ] = await Promise.all([
-      db.from('students').select('id', { count: 'exact', head: true }),
-      db.from('students').select('id', { count: 'exact', head: true }).eq('verification_status', 'pending'),
-      db.from('teachers').select('id', { count: 'exact', head: true }),
-      db.from('teachers').select('id', { count: 'exact', head: true }).eq('approval_status', 'pending'),
-      db.from('teacher_invitations').select('id', { count: 'exact', head: true }).eq('status', 'pending'),
-      db.from('departments').select('id', { count: 'exact', head: true }),
-      db.from('courses').select('id', { count: 'exact', head: true }),
-      db.from('divisions').select('id', { count: 'exact', head: true }),
-      db.from('subjects').select('id', { count: 'exact', head: true }),
-      db.from('timetable_entries').select('id', { count: 'exact', head: true }).eq('day_of_week', dow).neq('status', 'cancelled'),
-      db.from('attendance_sessions').select('id').eq('session_date', today),
-      db.from('attendance_records').select('status, session:attendance_sessions!inner(session_date)').eq('session.session_date', today),
-      db.from('attendance_corrections').select('id', { count: 'exact', head: true }).in('approval_status', ['pending', 'under_review']),
-      db.from('leave_applications').select('id', { count: 'exact', head: true }).in('status', ['pending', 'under_review']),
-      db.from('fine_assessments').select('assessed_amount, waived_amount, status'),
-      db.from('attendance_records').select('status, session:attendance_sessions!inner(session_date)').order('marked_at', { ascending: false }).limit(300),
-      db.from('activity_logs').select('*, actor:profiles(full_name, email)').order('created_at', { ascending: false }).limit(8),
-    ]);
+        const [
+          stAll,
+          stPend,
+          tAll,
+          tPend,
+          invPend,
+          deptRes,
+          coursesRes,
+          divRes,
+          subRes,
+          ttTodayRes,
+          sessRes,
+          todayRecRes,
+          corrRes,
+          leavesRes,
+          finesRes,
+          recentRecRes,
+          logsRes,
+        ] = await Promise.all([
+          db.from('students').select('id', { count: 'exact', head: true }),
+          db.from('students').select('id', { count: 'exact', head: true }).eq('verification_status', 'pending'),
+          db.from('teachers').select('id', { count: 'exact', head: true }),
+          db.from('teachers').select('id', { count: 'exact', head: true }).eq('approval_status', 'pending'),
+          db.from('teacher_invitations').select('id', { count: 'exact', head: true }).eq('status', 'pending'),
+          db.from('departments').select('id', { count: 'exact', head: true }),
+          db.from('courses').select('id', { count: 'exact', head: true }),
+          db.from('divisions').select('id', { count: 'exact', head: true }),
+          db.from('subjects').select('id', { count: 'exact', head: true }),
+          db.from('timetable_entries').select('id', { count: 'exact', head: true }).eq('day_of_week', dow).neq('status', 'cancelled'),
+          db.from('attendance_sessions').select('id').eq('session_date', today),
+          db.from('attendance_records').select('status, session:attendance_sessions!inner(session_date)').eq('session.session_date', today),
+          db.from('attendance_corrections').select('id', { count: 'exact', head: true }).in('approval_status', ['pending', 'under_review']),
+          db.from('leave_applications').select('id', { count: 'exact', head: true }).in('status', ['pending', 'under_review']),
+          db.from('fine_assessments').select('assessed_amount, waived_amount, status'),
+          db.from('attendance_records').select('status, session:attendance_sessions!inner(session_date)').order('marked_at', { ascending: false }).limit(300),
+          db.from('activity_logs').select('*, actor:profiles(full_name, email)').order('created_at', { ascending: false }).limit(8),
+        ]);
 
-    const todayMarks = (todayRecRes.data as Array<{ status: string }> | null) ?? [];
-    const attendedToday = todayMarks.filter((r) => ['present', 'late', 'approved_leave'].includes(r.status)).length;
-    const conductedToday = (sessRes.data ?? []).length;
-    const scheduledToday = ttTodayRes.count ?? 0;
+        const todayMarks = (todayRecRes.data as Array<{ status: string }> | null) ?? [];
+        const attendedToday = todayMarks.filter((r) => ['present', 'late', 'approved_leave'].includes(r.status)).length;
+        const conductedToday = (sessRes.data ?? []).length;
+        const scheduledToday = ttTodayRes.count ?? 0;
 
-    const fineRows = (finesRes.data as Array<{ assessed_amount: number; waived_amount: number; status: string }> | null) ?? [];
-    const totalAssessedFines = fineRows
-      .filter((f) => !['disputed', 'estimated', 'rejected'].includes(f.status))
-      .reduce((sum, f) => sum + Math.max(0, Number(f.assessed_amount) - Number(f.waived_amount)), 0);
+        const fineRows = (finesRes.data as Array<{ assessed_amount: number; waived_amount: number; status: string }> | null) ?? [];
+        const totalAssessedFines = fineRows
+          .filter((f) => !['disputed', 'estimated', 'rejected'].includes(f.status))
+          .reduce((sum, f) => sum + Math.max(0, Number(f.assessed_amount) - Number(f.waived_amount)), 0);
 
-    const byDay = new Map<string, { attended: number; total: number }>();
-    ((recentRecRes.data as Array<{ status: string; session: { session_date: string } | null }> | null) ?? []).forEach((r) => {
-      const dt = r.session?.session_date;
-      if (!dt) return;
-      const cur = byDay.get(dt) ?? { attended: 0, total: 0 };
-      cur.total += 1;
-      if (['present', 'late', 'approved_leave'].includes(r.status)) cur.attended += 1;
-      byDay.set(dt, cur);
-    });
+        const byDay = new Map<string, { attended: number; total: number }>();
+        ((recentRecRes.data as Array<{ status: string; session: { session_date: string } | null }> | null) ?? []).forEach((r) => {
+          const dt = r.session?.session_date;
+          if (!dt) return;
+          const cur = byDay.get(dt) ?? { attended: 0, total: 0 };
+          cur.total += 1;
+          if (['present', 'late', 'approved_leave'].includes(r.status)) cur.attended += 1;
+          byDay.set(dt, cur);
+        });
 
-    const trendData = [...byDay.entries()]
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .slice(-10)
-      .map(([dt, v]) => ({ day: dt.slice(5), rate: calcPct(v.attended, v.total) }));
+        const trendData = [...byDay.entries()]
+          .sort((a, b) => a[0].localeCompare(b[0]))
+          .slice(-10)
+          .map(([dt, v]) => ({ day: dt.slice(5), rate: calcPct(v.attended, v.total) }));
 
-    sendJson(res, 200, {
-      ok: true,
-      source: 'fallback',
-      stats: {
-        totalStudents: stAll.count ?? 0,
-        pendingStudents: stPend.count ?? 0,
-        totalTeachers: tAll.count ?? 0,
-        pendingTeachersAndInvites: (tPend.count ?? 0) + (invPend.count ?? 0),
-        activeDepartments: deptRes.count ?? 0,
-        activeCourses: coursesRes.count ?? 0,
-        activeClasses: divRes.count ?? 0,
-        totalSubjects: subRes.count ?? 0,
-        todaySessions: conductedToday,
-        pendingTodaySubmissions: Math.max(0, scheduledToday - conductedToday),
-        todayAttendancePct: calcPct(attendedToday, todayMarks.length),
-        pendingCorrections: corrRes.count ?? 0,
-        pendingLeaves: leavesRes.count ?? 0,
-        totalAssessedFines,
+        return {
+          ok: true,
+          source: 'fallback',
+          stats: {
+            totalStudents: stAll.count ?? 0,
+            pendingStudents: stPend.count ?? 0,
+            totalTeachers: tAll.count ?? 0,
+            pendingTeachersAndInvites: (tPend.count ?? 0) + (invPend.count ?? 0),
+            activeDepartments: deptRes.count ?? 0,
+            activeCourses: coursesRes.count ?? 0,
+            activeClasses: divRes.count ?? 0,
+            totalSubjects: subRes.count ?? 0,
+            todaySessions: conductedToday,
+            pendingTodaySubmissions: Math.max(0, scheduledToday - conductedToday),
+            todayAttendancePct: calcPct(attendedToday, todayMarks.length),
+            pendingCorrections: corrRes.count ?? 0,
+            pendingLeaves: leavesRes.count ?? 0,
+            totalAssessedFines,
+          },
+          trendData,
+          logs: (logsRes.data ?? []).map((l: Record<string, unknown>) => ({ ...l, actor_role: l.actor_role ?? 'system' })),
+        };
       },
-      trendData,
-      logs: logsRes.data ?? [],
     });
+
+    sendJson(res, 200, { ...data, cache: cacheStatus }, { 'X-Cache': cacheStatus.toUpperCase() });
     return true;
   }
 
-  // 2. GET /api/dashboard/teacher/overview
+  // 2. GET /api/dashboard/teacher/overview (Redis TTL: 30s)
   if (subPath === '/teacher/overview') {
     if (session.role !== 'teacher') {
       return sendJson(res, 403, { error: 'Teacher privileges required.' }), true;
@@ -180,64 +198,73 @@ export async function handleDashboardRoute(
       return sendJson(res, 403, { error: 'Verified active teacher record required.' }), true;
     }
 
-    const { data: rpcData, error: rpcErr } = await db.rpc('get_teacher_dashboard_overview', {
-      p_teacher_id: teacherRow.id,
-      p_today: today,
-      p_dow: dow,
+    const cacheKey = buildCacheKey(instId, 'teacher', teacherRow.id, 'overview');
+    const { data, cacheStatus } = await redisCacheGetOrSet({
+      key: cacheKey,
+      ttlSeconds: CACHE_TTL.DASHBOARD_SUMMARY,
+      fenceKey,
+      fetcher: async () => {
+        const { data: rpcData, error: rpcErr } = await db.rpc('get_teacher_dashboard_overview', {
+          p_teacher_id: teacherRow.id,
+          p_today: today,
+          p_dow: dow,
+        });
+
+        if (!rpcErr && rpcData) {
+          return { ok: true, source: 'rpc', ...(rpcData as Record<string, unknown>) };
+        }
+
+        const [assignRes, ttRes, sessTodayRes, sessRecentRes, draftRes, corrRes] = await Promise.all([
+          db
+            .from('teacher_subject_assignments')
+            .select('*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*)))')
+            .eq('teacher_id', teacherRow.id),
+          db
+            .from('timetable_entries')
+            .select('*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*))), time_slot:time_slots(*)')
+            .eq('teacher_id', teacherRow.id)
+            .eq('day_of_week', dow),
+          db.from('attendance_sessions').select('*').eq('teacher_id', teacherRow.id).eq('session_date', today),
+          db
+            .from('attendance_sessions')
+            .select('*, subject:subjects(code, name), division:divisions(name)')
+            .eq('teacher_id', teacherRow.id)
+            .order('session_date', { ascending: false })
+            .limit(7),
+          db
+            .from('attendance_drafts')
+            .select('*, subject:subjects(code, name), division:divisions(name), time_slot:time_slots(label)')
+            .eq('teacher_id', teacherRow.id)
+            .order('updated_at', { ascending: false }),
+          db
+            .from('attendance_corrections')
+            .select('id', { count: 'exact', head: true })
+            .eq('teacher_id', teacherRow.id)
+            .in('approval_status', ['pending', 'under_review']),
+        ]);
+
+        const sortedLectures = ((ttRes.data as Array<{ time_slot?: { sort_order?: number } }> | null) ?? []).sort(
+          (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
+        );
+
+        return {
+          ok: true,
+          source: 'fallback',
+          assignments: assignRes.data ?? [],
+          todayLectures: sortedLectures,
+          todaySessions: sessTodayRes.data ?? [],
+          recentSessions: sessRecentRes.data ?? [],
+          drafts: draftRes.data ?? [],
+          pendingCorrections: corrRes.count ?? 0,
+        };
+      },
     });
 
-    if (!rpcErr && rpcData) {
-      sendJson(res, 200, { ok: true, source: 'rpc', ...(rpcData as Record<string, unknown>) });
-      return true;
-    }
-
-    const [assignRes, ttRes, sessTodayRes, sessRecentRes, draftRes, corrRes] = await Promise.all([
-      db
-        .from('teacher_subject_assignments')
-        .select('*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*)))')
-        .eq('teacher_id', teacherRow.id),
-      db
-        .from('timetable_entries')
-        .select('*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*))), time_slot:time_slots(*)')
-        .eq('teacher_id', teacherRow.id)
-        .eq('day_of_week', dow),
-      db.from('attendance_sessions').select('*').eq('teacher_id', teacherRow.id).eq('session_date', today),
-      db
-        .from('attendance_sessions')
-        .select('*, subject:subjects(code, name), division:divisions(name)')
-        .eq('teacher_id', teacherRow.id)
-        .order('session_date', { ascending: false })
-        .limit(7),
-      db
-        .from('attendance_drafts')
-        .select('*, subject:subjects(code, name), division:divisions(name), time_slot:time_slots(label)')
-        .eq('teacher_id', teacherRow.id)
-        .order('updated_at', { ascending: false }),
-      db
-        .from('attendance_corrections')
-        .select('id', { count: 'exact', head: true })
-        .eq('teacher_id', teacherRow.id)
-        .in('approval_status', ['pending', 'under_review']),
-    ]);
-
-    const sortedLectures = ((ttRes.data as Array<{ time_slot?: { sort_order?: number } }> | null) ?? []).sort(
-      (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
-    );
-
-    sendJson(res, 200, {
-      ok: true,
-      source: 'fallback',
-      assignments: assignRes.data ?? [],
-      todayLectures: sortedLectures,
-      todaySessions: sessTodayRes.data ?? [],
-      recentSessions: sessRecentRes.data ?? [],
-      drafts: draftRes.data ?? [],
-      pendingCorrections: corrRes.count ?? 0,
-    });
+    sendJson(res, 200, { ...data, cache: cacheStatus }, { 'X-Cache': cacheStatus.toUpperCase() });
     return true;
   }
 
-  // 3. GET /api/dashboard/student/overview
+  // 3. GET /api/dashboard/student/overview (Redis TTL: 30s)
   if (subPath === '/student/overview') {
     if (session.role !== 'student') {
       return sendJson(res, 403, { error: 'Student privileges required.' }), true;
@@ -255,93 +282,324 @@ export async function handleDashboardRoute(
       return sendJson(res, 403, { error: 'Verified active student record required.' }), true;
     }
 
-    const { data: rpcData, error: rpcErr } = await db.rpc('get_student_dashboard_overview', {
-      p_student_id: studentRow.id,
-      p_today: today,
-      p_dow: dow,
+    const cacheKey = buildCacheKey(instId, 'student', studentRow.id, 'overview');
+    const { data, cacheStatus } = await redisCacheGetOrSet({
+      key: cacheKey,
+      ttlSeconds: CACHE_TTL.DASHBOARD_SUMMARY,
+      fenceKey,
+      fetcher: async () => {
+        const { data: rpcData, error: rpcErr } = await db.rpc('get_student_dashboard_overview', {
+          p_student_id: studentRow.id,
+          p_today: today,
+          p_dow: dow,
+        });
+
+        if (!rpcErr && rpcData) {
+          return { ok: true, source: 'rpc', ...(rpcData as Record<string, unknown>) };
+        }
+
+        const [statsRes, recRes, ttRes, calRes, annRes] = await Promise.all([
+          db.rpc('get_student_subject_stats', { p_student_id: studentRow.id }),
+          db
+            .from('attendance_records')
+            .select(
+              'id, session_id, student_id, status, remarks, marked_at, session:attendance_sessions(session_date, lecture_type, subject_id, subject:subjects(code, name), time_slot:time_slots(start_time, end_time), teacher:teachers(profile:profiles!teachers_profile_id_fkey(full_name)))'
+            )
+            .eq('student_id', studentRow.id)
+            .order('marked_at', { ascending: false })
+            .limit(200),
+          db
+            .from('timetable_entries')
+            .select('*, subject:subjects(id, code, name), time_slot:time_slots(*), teacher:teachers(profile:profiles!teachers_profile_id_fkey(full_name))')
+            .eq('division_id', studentRow.division_id)
+            .eq('day_of_week', dow)
+            .neq('status', 'cancelled'),
+          db
+            .from('academic_calendar')
+            .select('*')
+            .eq('academic_year_id', studentRow.academic_year_id)
+            .gte('event_date', today)
+            .order('event_date')
+            .limit(4),
+          db.from('announcements').select('*').order('publish_at', { ascending: false }).limit(5),
+        ]);
+
+        type RecRow = {
+          id: string;
+          status: string;
+          marked_at: string;
+          session?: { session_date?: string; lecture_type?: string } | null;
+        };
+        const allRecs = (recRes.data as RecRow[] | null) ?? [];
+        const theoryList = allRecs.filter((r) => r.session?.lecture_type === 'Theory' || r.session?.lecture_type === 'Tutorial');
+        const practicalList = allRecs.filter((r) => r.session?.lecture_type === 'Practical');
+
+        const nowIso = new Date().toISOString();
+        const announcements = ((annRes.data as Array<Record<string, unknown>> | null) ?? []).filter(
+          (a) =>
+            (!a.expires_at || String(a.expires_at) > nowIso) &&
+            (a.target_scope === 'all' ||
+              a.target_scope === 'students' ||
+              a.target_division_id === studentRow.division_id ||
+              a.target_semester_id === studentRow.semester_id ||
+              a.target_course_id === studentRow.course_id)
+        );
+
+        const sortedLectures = ((ttRes.data as Array<{ time_slot?: { sort_order?: number } }> | null) ?? []).sort(
+          (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
+        );
+
+        return {
+          ok: true,
+          source: 'fallback',
+          subjectStats: statsRes.data ?? [],
+          typeBreakdown: {
+            theoryTotal: theoryList.length,
+            theoryAttended: theoryList.filter((r) => ['present', 'late', 'approved_leave'].includes(r.status)).length,
+            practicalTotal: practicalList.length,
+            practicalAttended: practicalList.filter((r) => ['present', 'late', 'approved_leave'].includes(r.status)).length,
+          },
+          todayLectures: sortedLectures,
+          calendarEvents: calRes.data ?? [],
+          announcements,
+          recentRecords: allRecs.slice(0, 15),
+          compactRecords: allRecs.map((r) => ({
+            id: r.id,
+            status: r.status,
+            marked_at: r.marked_at,
+            session: r.session ? { session_date: r.session.session_date, lecture_type: r.session.lecture_type } : null,
+          })),
+        };
+      },
     });
 
-    if (!rpcErr && rpcData) {
-      sendJson(res, 200, { ok: true, source: 'rpc', ...(rpcData as Record<string, unknown>) });
-      return true;
+    sendJson(res, 200, { ...data, cache: cacheStatus }, { 'X-Cache': cacheStatus.toUpperCase() });
+    return true;
+  }
+
+  // 4. GET /api/dashboard/student/subjects (Redis TTL: 60s)
+  if (subPath === '/student/subjects') {
+    if (session.role !== 'student') {
+      return sendJson(res, 403, { error: 'Student privileges required.' }), true;
+    }
+    const { data: studentRow } = await db
+      .from('students')
+      .select('id')
+      .eq('profile_id', session.userId)
+      .eq('verification_status', 'verified')
+      .eq('is_active', true)
+      .maybeSingle();
+
+    if (!studentRow) {
+      return sendJson(res, 403, { error: 'Verified active student record required.' }), true;
     }
 
-    const [statsRes, recRes, ttRes, calRes, annRes] = await Promise.all([
-      db.rpc('get_student_subject_stats', { p_student_id: studentRow.id }),
-      db
-        .from('attendance_records')
-        .select(
-          'id, session_id, student_id, status, remarks, marked_at, session:attendance_sessions(session_date, lecture_type, subject_id, subject:subjects(code, name), time_slot:time_slots(start_time, end_time), teacher:teachers(profile:profiles!teachers_profile_id_fkey(full_name)))'
-        )
-        .eq('student_id', studentRow.id)
-        .order('marked_at', { ascending: false })
-        .limit(200),
-      db
-        .from('timetable_entries')
-        .select('*, subject:subjects(id, code, name), time_slot:time_slots(*), teacher:teachers(profile:profiles!teachers_profile_id_fkey(full_name))')
-        .eq('division_id', studentRow.division_id)
-        .eq('day_of_week', dow)
-        .neq('status', 'cancelled'),
-      db
-        .from('academic_calendar')
-        .select('*')
-        .eq('academic_year_id', studentRow.academic_year_id)
-        .gte('event_date', today)
-        .order('event_date')
-        .limit(4),
-      db.from('announcements').select('*').order('publish_at', { ascending: false }).limit(5),
+    const cacheKey = buildCacheKey(instId, 'student', studentRow.id, 'subjects');
+    const { data, cacheStatus } = await redisCacheGetOrSet({
+      key: cacheKey,
+      ttlSeconds: CACHE_TTL.SUBJECT_ATTENDANCE,
+      fenceKey,
+      fetcher: async () => {
+        const { data: statsData, error } = await db.rpc('get_student_subject_stats', { p_student_id: studentRow.id });
+        if (error) throw new Error(error.message);
+        return { ok: true, subjects: statsData ?? [] };
+      },
+    });
+
+    sendJson(res, 200, { ...data, cache: cacheStatus }, { 'X-Cache': cacheStatus.toUpperCase() });
+    return true;
+  }
+
+  // 5. GET /api/dashboard/timetable (Redis TTL: 300s weekly schedule + fresh today sessions)
+  if (subPath === '/timetable') {
+    let scopeKey: string = session.role;
+    let scopeId = session.userId;
+    let teacherId: string | null = null;
+    let studentDivisionId: string | null = null;
+
+    if (session.role === 'teacher') {
+      const { data: tRow } = await db.from('teachers').select('id').eq('profile_id', session.userId).maybeSingle();
+      if (!tRow) return sendJson(res, 403, { error: 'Teacher profile not found.' }), true;
+      teacherId = tRow.id;
+      scopeId = tRow.id;
+    } else if (session.role === 'student') {
+      const { data: sRow } = await db.from('students').select('division_id').eq('profile_id', session.userId).maybeSingle();
+      if (!sRow) return sendJson(res, 403, { error: 'Student profile not found.' }), true;
+      studentDivisionId = sRow.division_id;
+      scopeKey = 'student_div';
+      scopeId = sRow.division_id;
+    } else if (session.role === 'admin') {
+      scopeKey = 'admin';
+      scopeId = 'all';
+    } else {
+      return sendJson(res, 403, { error: 'Unsupported role for timetable endpoint.' }), true;
+    }
+
+    const ttEpoch = await getTimetableEpoch(instId);
+    const cacheKey = buildCacheKey(instId, 'timetable', `v${ttEpoch}`, scopeKey, scopeId);
+
+    const [{ data: cachedSchedule, cacheStatus }, { data: todaySessions }] = await Promise.all([
+      redisCacheGetOrSet({
+        key: cacheKey,
+        ttlSeconds: CACHE_TTL.TIMETABLE,
+        fetcher: async () => {
+          const [tsRes, divRes, batchRes, subRes, tRes, entriesRes] = await Promise.all([
+            db.from('time_slots').select('*').eq('is_active', true).order('sort_order'),
+            db.from('divisions').select('*, semester:semesters(name, course:courses(code))').order('name'),
+            db.from('batches').select('*').order('name'),
+            db.from('subjects').select('*').order('code'),
+            db.from('teachers').select('*, profile:profiles!teachers_profile_id_fkey(full_name)').eq('approval_status', 'approved'),
+            (() => {
+              let q = db
+                .from('timetable_entries')
+                .select(
+                  '*, batch:batches(id, name), subject:subjects(code, name), division:divisions(id, name, semester:semesters(id, course_id, academic_year_id, name, course:courses(code))), teacher:teachers!timetable_entries_teacher_id_fkey(id, profile:profiles!teachers_profile_id_fkey(full_name)), substitute_teacher:teachers!timetable_entries_substitute_teacher_id_fkey(id, profile:profiles!teachers_profile_id_fkey(full_name)), time_slot:time_slots(*)'
+                );
+              if (teacherId) {
+                q = q.or(`teacher_id.eq.${teacherId},substitute_teacher_id.eq.${teacherId}`);
+              } else if (studentDivisionId) {
+                q = q.eq('division_id', studentDivisionId);
+              }
+              return q;
+            })(),
+          ]);
+          return {
+            timeSlots: tsRes.data ?? [],
+            divisions: divRes.data ?? [],
+            batches: batchRes.data ?? [],
+            subjects: subRes.data ?? [],
+            teachers: tRes.data ?? [],
+            entries: entriesRes.data ?? [],
+          };
+        },
+      }),
+      db.from('attendance_sessions').select('*').eq('session_date', today),
     ]);
 
-    type RecRow = {
-      id: string;
-      status: string;
-      marked_at: string;
-      session?: { session_date?: string; lecture_type?: string } | null;
+    sendJson(
+      res,
+      200,
+      {
+        ok: true,
+        cache: cacheStatus,
+        ...cachedSchedule,
+        todaySessions: todaySessions ?? [],
+      },
+      { 'X-Cache': cacheStatus.toUpperCase() }
+    );
+    return true;
+  }
+
+  // 6. GET /api/dashboard/notifications/unread (Redis TTL: 15s)
+  if (subPath === '/notifications/unread') {
+    const cacheKey = buildCacheKey(instId, 'notif', 'unread', session.userId);
+    const { data, cacheStatus } = await redisCacheGetOrSet({
+      key: cacheKey,
+      ttlSeconds: CACHE_TTL.NOTIFICATION_COUNT,
+      fetcher: async () => {
+        const { count } = await db
+          .from('notifications')
+          .select('id', { count: 'exact', head: true })
+          .eq('user_id', session.userId)
+          .eq('is_read', false);
+        return { count: count ?? 0 };
+      },
+    });
+    sendJson(res, 200, { ok: true, count: data.count, cache: cacheStatus }, { 'X-Cache': cacheStatus.toUpperCase() });
+    return true;
+  }
+
+  // 7. GET /api/dashboard/system-health (Admin-only live Redis + DB + Brevo + API health diagnostics)
+  if (subPath === '/system-health') {
+    if (session.role !== 'admin') {
+      return sendJson(res, 403, { error: 'Administrator privileges required.' }), true;
+    }
+    const dbStart = performance.now();
+    const [redisHealth, dbHealthRes, activeSessRes, quota, settingsRes] = await Promise.all([
+      pingRedisHealth(),
+      db.from('institution_settings').select('id').limit(1).maybeSingle(),
+      db
+        .from('auth_sessions')
+        .select('id', { count: 'exact', head: true })
+        .is('revoked_at', null)
+        .gt('idle_expires_at', new Date().toISOString()),
+      getBrevoQuotaStats(),
+      db.from('institution_settings').select('daily_email_budget').limit(1).maybeSingle(),
+    ]);
+    const dbPingMs = Number((performance.now() - dbStart).toFixed(1));
+    const apiPerf = getApiPerformanceSummary();
+    const totalApiReqs = apiPerf.routes.reduce((s, r) => s + r.count, 0);
+    const totalApiErrors = apiPerf.routes.reduce((s, r) => s + r.errorCount, 0);
+
+    // Upstash free-tier daily/monthly reference threshold checks (500,000 cmds/mo ~ 16,666/day safe ref)
+    const dailyRedisLimitRef = 16_666;
+    const estCommandsToday = redisHealth.telemetry.commandsEstimated;
+    const redisPct = Math.min(100, Number(((estCommandsToday / dailyRedisLimitRef) * 100).toFixed(1)));
+    const brevoBudget = Number(settingsRes.data?.daily_email_budget ?? quota.budget ?? 300);
+    const sentToday = quota.attemptedToday;
+    const brevoPct = brevoBudget > 0 ? Math.min(100, Number(((sentToday / brevoBudget) * 100).toFixed(1))) : 0;
+
+    const warnings: Array<{ level: 'warning' | 'critical'; source: string; message: string }> = [];
+    const addThresholdWarning = (source: string, pct: number, current: number, limit: number) => {
+      if (pct >= 95) {
+        warnings.push({ level: 'critical', source, message: `${source} at ${pct}% (${current}/${limit}) — exceeds 95% critical threshold.` });
+      } else if (pct >= 85) {
+        warnings.push({ level: 'warning', source, message: `${source} at ${pct}% (${current}/${limit}) — exceeds 85% high threshold.` });
+      } else if (pct >= 70) {
+        warnings.push({ level: 'warning', source, message: `${source} at ${pct}% (${current}/${limit}) — exceeds 70% advisory threshold.` });
+      }
     };
-    const allRecs = (recRes.data as RecRow[] | null) ?? [];
-    const theoryList = allRecs.filter((r) => r.session?.lecture_type === 'Theory' || r.session?.lecture_type === 'Tutorial');
-    const practicalList = allRecs.filter((r) => r.session?.lecture_type === 'Practical');
-
-    const nowIso = new Date().toISOString();
-    const announcements = ((annRes.data as Array<Record<string, unknown>> | null) ?? []).filter(
-      (a) =>
-        (!a.expires_at || String(a.expires_at) > nowIso) &&
-        (a.target_scope === 'all' ||
-          a.target_scope === 'students' ||
-          a.target_division_id === studentRow.division_id ||
-          a.target_semester_id === studentRow.semester_id ||
-          a.target_course_id === studentRow.course_id)
-    );
-
-    const sortedLectures = ((ttRes.data as Array<{ time_slot?: { sort_order?: number } }> | null) ?? []).sort(
-      (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
-    );
+    addThresholdWarning('Brevo Daily Email Quota', brevoPct, sentToday, brevoBudget);
+    addThresholdWarning('Redis Instance Command Counter', redisPct, estCommandsToday, dailyRedisLimitRef);
+    if (!redisHealth.configured || !redisHealth.connected) {
+      warnings.push({
+        level: 'warning',
+        source: 'Upstash Redis',
+        message: 'Redis unavailable or circuit open — falling back safely to PostgreSQL direct queries.',
+      });
+    }
+    if (dbHealthRes.error) {
+      warnings.push({
+        level: 'critical',
+        source: 'Supabase PostgreSQL',
+        message: `Database connectivity error: ${dbHealthRes.error.message}`,
+      });
+    }
 
     sendJson(res, 200, {
       ok: true,
-      source: 'fallback',
-      subjectStats: statsRes.data ?? [],
-      typeBreakdown: {
-        theoryTotal: theoryList.length,
-        theoryAttended: theoryList.filter((r) => ['present', 'late', 'approved_leave'].includes(r.status)).length,
-        practicalTotal: practicalList.length,
-        practicalAttended: practicalList.filter((r) => ['present', 'late', 'approved_leave'].includes(r.status)).length,
+      checkedAt: new Date().toISOString(),
+      redis: {
+        ...redisHealth,
+        dailyReferenceLimit: dailyRedisLimitRef,
+        usagePct: redisPct,
       },
-      todayLectures: sortedLectures,
-      calendarEvents: calRes.data ?? [],
-      announcements,
-      recentRecords: allRecs.slice(0, 15),
-      compactRecords: allRecs.map((r) => ({
-        id: r.id,
-        status: r.status,
-        marked_at: r.marked_at,
-        session: r.session ? { session_date: r.session.session_date, lecture_type: r.session.lecture_type } : null,
-      })),
+      database: {
+        connected: !dbHealthRes.error,
+        latencyMs: dbPingMs,
+        error: dbHealthRes.error?.message ?? null,
+      },
+      sessions: {
+        activeCount: activeSessRes.count ?? 0,
+      },
+      brevo: {
+        ...quota,
+        sentToday,
+        dailyBudget: brevoBudget,
+        usagePct: brevoPct,
+      },
+      api: {
+        ...apiPerf,
+        totalRequests: totalApiReqs,
+        failedRequests: totalApiErrors,
+        failureRatePct: totalApiReqs > 0 ? Number(((totalApiErrors / totalApiReqs) * 100).toFixed(2)) : 0,
+      },
+      warnings,
     });
     return true;
   }
 
-  // 4. GET /api/dashboard/perf (Admin-only live runtime telemetry without PII)
+  // 8. GET /api/dashboard/perf (Legacy alias)
   if (subPath === '/perf') {
     if (session.role !== 'admin') {
       return sendJson(res, 403, { error: 'Administrator privileges required.' }), true;

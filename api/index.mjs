@@ -5,6 +5,7 @@ import path from "node:path";
 import dotenv from "dotenv";
 import { createClient } from "@supabase/supabase-js";
 var envLoaded = false;
+var cachedServerConfig = null;
 function ensureServerEnvLoaded() {
   if (envLoaded) return;
   envLoaded = true;
@@ -17,7 +18,7 @@ function hkdfFallback(domain) {
   const rootKey = process.env.SUPABASE_SECRET_KEY?.trim() || process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || "dev-ephemeral-attendify-key-not-for-production";
   return Buffer.from(crypto.hkdfSync("sha256", Buffer.from(rootKey), Buffer.from("attendify-5.0"), Buffer.from(domain), 32));
 }
-function getServerConfig() {
+function computeServerConfig() {
   ensureServerEnvLoaded();
   const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || "").trim();
   const supabaseSecretKey = (process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY || "").trim();
@@ -27,6 +28,8 @@ function getServerConfig() {
   const brevoSenderName = (process.env.BREVO_SENDER_NAME || "Attendify").trim();
   const appUrl = (process.env.APP_URL || process.env.APP_PUBLIC_URL || "http://localhost:5173").trim().replace(/\/$/, "");
   const turnstileSecretKey = (process.env.TURNSTILE_SECRET_KEY || "").trim();
+  const upstashRedisUrl = (process.env.UPSTASH_REDIS_REST_URL || "").trim();
+  const upstashRedisToken = (process.env.UPSTASH_REDIS_REST_TOKEN || "").trim();
   const otpHmacSecret = process.env.OTP_HMAC_SECRET?.trim() ? Buffer.from(process.env.OTP_HMAC_SECRET.trim(), "utf8") : hkdfFallback("otp-hmac-v1");
   const sessionSecret = process.env.SESSION_SECRET?.trim() ? Buffer.from(process.env.SESSION_SECRET.trim(), "utf8") : hkdfFallback("session-hmac-v1");
   const mfaEncryptionKey = process.env.MFA_ENCRYPTION_KEY?.trim() ? crypto.createHash("sha256").update(process.env.MFA_ENCRYPTION_KEY.trim()).digest() : hkdfFallback("mfa-aes256-v1");
@@ -39,6 +42,8 @@ function getServerConfig() {
     brevoSenderName,
     appUrl,
     turnstileSecretKey,
+    upstashRedisUrl,
+    upstashRedisToken,
     otpHmacSecret,
     sessionSecret,
     mfaEncryptionKey,
@@ -46,6 +51,7 @@ function getServerConfig() {
       hasSupabaseUrl: Boolean(supabaseUrl),
       hasSupabaseSecretKey: Boolean(supabaseSecretKey),
       supabaseConfigured: Boolean(supabaseUrl && supabaseSecretKey),
+      redisConfigured: Boolean(upstashRedisUrl && upstashRedisToken),
       brevoConfigured: Boolean(brevoApiKey && brevoSenderEmail),
       brevoSenderConfigured: Boolean(brevoSenderEmail),
       turnstileConfigured: Boolean(turnstileSecretKey),
@@ -54,6 +60,12 @@ function getServerConfig() {
       explicitMfaKey: Boolean(process.env.MFA_ENCRYPTION_KEY?.trim())
     }
   };
+}
+function getServerConfig() {
+  if (!cachedServerConfig) {
+    cachedServerConfig = computeServerConfig();
+  }
+  return cachedServerConfig;
 }
 var cachedAdminDb = null;
 var cachedSettingsRow = null;
@@ -282,6 +294,279 @@ function generateRecoveryCodes(count = 8) {
   return codes;
 }
 
+// server/lib/redis.ts
+import { Redis } from "@upstash/redis";
+var REDIS_TIMEOUT_MS = 1200;
+var CIRCUIT_OPEN_MS = 15e3;
+var CACHE_TTL = {
+  DASHBOARD_SUMMARY: 30,
+  SUBJECT_ATTENDANCE: 60,
+  TIMETABLE: 300,
+  ACADEMIC_SETTINGS: 600,
+  NOTIFICATION_COUNT: 15,
+  ATTENDANCE_HISTORY: 45
+};
+var cachedClient = null;
+var cachedClientKey = "";
+var circuitOpenUntil = 0;
+var telemetry = {
+  hits: 0,
+  misses: 0,
+  sets: 0,
+  invalidations: 0,
+  rateLimitOps: 0,
+  errors: 0,
+  bypassedByCircuit: 0,
+  commandsEstimated: 0,
+  lastLatencyMs: null,
+  lastErrorMessage: null,
+  lastErrorAt: null
+};
+function getRedisClient() {
+  const cfg = getServerConfig();
+  if (!cfg.upstashRedisUrl || !cfg.upstashRedisToken) {
+    return null;
+  }
+  const cacheSig = `${cfg.upstashRedisUrl}:${cfg.upstashRedisToken.length}`;
+  if (!cachedClient || cachedClientKey !== cacheSig) {
+    cachedClient = new Redis({
+      url: cfg.upstashRedisUrl,
+      token: cfg.upstashRedisToken
+    });
+    cachedClientKey = cacheSig;
+  }
+  return cachedClient;
+}
+function isRedisCircuitOpen() {
+  return Date.now() < circuitOpenUntil;
+}
+async function withRedisGuard(operation, cmdWeight = 1) {
+  const client = getRedisClient();
+  if (!client) {
+    return { ok: false, reason: "not_configured" };
+  }
+  if (isRedisCircuitOpen()) {
+    telemetry.bypassedByCircuit += 1;
+    return { ok: false, reason: "circuit_open" };
+  }
+  const started = performance.now();
+  let timer;
+  try {
+    const value = await Promise.race([
+      operation(client),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Redis operation timeout")), REDIS_TIMEOUT_MS);
+      })
+    ]);
+    if (timer) clearTimeout(timer);
+    const durationMs = Number((performance.now() - started).toFixed(1));
+    telemetry.lastLatencyMs = durationMs;
+    telemetry.commandsEstimated += cmdWeight;
+    return { ok: true, value, durationMs };
+  } catch (err) {
+    if (timer) clearTimeout(timer);
+    telemetry.errors += 1;
+    telemetry.lastErrorMessage = err instanceof Error ? err.message : "Redis error";
+    telemetry.lastErrorAt = (/* @__PURE__ */ new Date()).toISOString();
+    circuitOpenUntil = Date.now() + CIRCUIT_OPEN_MS;
+    return { ok: false, reason: telemetry.lastErrorMessage };
+  }
+}
+function buildCacheKey(institutionId, ...parts) {
+  const safeInst = institutionId.trim() || "default";
+  return `attendify:v1:inst:${safeInst}:${parts.map((p) => String(p).replace(/[^a-zA-Z0-9_-]/g, "_")).join(":")}`;
+}
+async function redisGetJson(key) {
+  const res = await withRedisGuard((r) => r.get(key), 1);
+  if (!res.ok) return null;
+  if (res.value !== null && res.value !== void 0) {
+    telemetry.hits += 1;
+    return res.value;
+  }
+  telemetry.misses += 1;
+  return null;
+}
+async function redisSetJson(key, value, ttlSeconds) {
+  const res = await withRedisGuard((r) => r.set(key, value, { ex: Math.max(1, Math.floor(ttlSeconds)) }), 1);
+  if (res.ok) {
+    telemetry.sets += 1;
+    return true;
+  }
+  return false;
+}
+async function redisDeleteKeys(keys) {
+  const unique = [...new Set(keys.filter(Boolean))];
+  if (unique.length === 0) return 0;
+  const res = await withRedisGuard((r) => r.del(...unique), 1);
+  if (res.ok) {
+    telemetry.invalidations += unique.length;
+    return Number(res.value ?? 0);
+  }
+  return 0;
+}
+async function redisCacheGetOrSet(params) {
+  const cached = await redisGetJson(params.key);
+  if (cached !== null) {
+    return { data: cached, cacheStatus: "hit" };
+  }
+  const fetchStartMs = Date.now();
+  const freshData = await params.fetcher();
+  let skipWrite = false;
+  if (params.fenceKey) {
+    const fenceRes = await withRedisGuard((r) => r.get(params.fenceKey), 1);
+    if (fenceRes.ok && typeof fenceRes.value === "number" && fenceRes.value >= fetchStartMs - 50) {
+      skipWrite = true;
+    }
+  }
+  if (!skipWrite) {
+    await redisSetJson(params.key, freshData, params.ttlSeconds);
+  }
+  return { data: freshData, cacheStatus: getRedisClient() ? "miss" : "bypass" };
+}
+async function invalidateAttendanceMutationCaches(params) {
+  const inst = params.institutionId || "default";
+  const keysToDelete = [buildCacheKey(inst, "admin", "overview")];
+  if (params.teacherId) {
+    keysToDelete.push(buildCacheKey(inst, "teacher", params.teacherId, "overview"));
+  }
+  for (const sid of params.studentIds) {
+    keysToDelete.push(buildCacheKey(inst, "student", sid, "overview"));
+    keysToDelete.push(buildCacheKey(inst, "student", sid, "subjects"));
+  }
+  const fenceKey = buildCacheKey(inst, "fence", "attendance");
+  const nowMs = Date.now();
+  const cmdCount = Math.ceil(keysToDelete.length / 100) + 1;
+  const res = await withRedisGuard(async (r) => {
+    const pipe = r.pipeline();
+    for (let i = 0; i < keysToDelete.length; i += 100) {
+      pipe.del(...keysToDelete.slice(i, i + 100));
+    }
+    pipe.set(fenceKey, nowMs, { ex: 15 });
+    return pipe.exec();
+  }, cmdCount);
+  if (res.ok) {
+    telemetry.invalidations += keysToDelete.length;
+    return { keysInvalidated: keysToDelete.length };
+  }
+  return { keysInvalidated: 0 };
+}
+async function invalidateNotificationUnreadCache(userId, institutionId = "default") {
+  await redisDeleteKeys([buildCacheKey(institutionId, "notif", "unread", userId)]);
+}
+var settingsL1Cache = null;
+var SETTINGS_L1_TTL_MS = 3e4;
+async function invalidateInstitutionSettingsRedisCache(institutionId = "default") {
+  settingsL1Cache = null;
+  invalidateInstitutionSettingsCache();
+  await redisDeleteKeys([buildCacheKey(institutionId, "settings")]);
+}
+async function getInstitutionSettingsWithRedis(institutionId = "default") {
+  const now = Date.now();
+  if (settingsL1Cache && now - settingsL1Cache.fetchedAt < SETTINGS_L1_TTL_MS) {
+    return settingsL1Cache.data;
+  }
+  const key = buildCacheKey(institutionId, "settings");
+  const cached = await redisGetJson(key);
+  if (cached) {
+    settingsL1Cache = { data: cached, fetchedAt: now };
+    return cached;
+  }
+  const fresh = await getCachedInstitutionSettings();
+  if (fresh) {
+    settingsL1Cache = { data: fresh, fetchedAt: now };
+    await redisSetJson(key, fresh, CACHE_TTL.ACADEMIC_SETTINGS);
+  }
+  return fresh;
+}
+async function getTimetableEpoch(institutionId = "default") {
+  const key = buildCacheKey(institutionId, "tt", "epoch");
+  const res = await withRedisGuard((r) => r.get(key), 1);
+  if (res.ok && typeof res.value === "number") return res.value;
+  return 1;
+}
+async function invalidateTimetableCaches(institutionId = "default") {
+  const key = buildCacheKey(institutionId, "tt", "epoch");
+  await withRedisGuard((r) => r.incr(key), 1);
+}
+async function redisPeekRateBuckets(bucketKeys) {
+  if (bucketKeys.length === 0) return {};
+  const prefixed = bucketKeys.map((k) => `attendify:v1:rl:${k}`);
+  const res = await withRedisGuard((r) => r.mget(...prefixed), 1);
+  if (!res.ok) return null;
+  const out = {};
+  bucketKeys.forEach((k, idx) => {
+    const val = res.value[idx];
+    out[k] = val ? Number(val) : 0;
+  });
+  return out;
+}
+async function redisConsumeRateLimit(bucketKey, maxAttempts, windowSeconds, cooldownSeconds) {
+  const safeKey = `attendify:v1:rl:${bucketKey}`;
+  const res = await withRedisGuard(async (r) => {
+    const pipe = r.pipeline();
+    pipe.incr(safeKey);
+    pipe.ttl(safeKey);
+    return await pipe.exec();
+  }, 2);
+  if (!res.ok) return null;
+  telemetry.rateLimitOps += 1;
+  const [count, ttl] = res.value;
+  if (ttl < 0 || count === 1) {
+    await withRedisGuard((r) => r.expire(safeKey, windowSeconds), 1);
+  }
+  const shouldBlock = Number(count) > maxAttempts;
+  if (shouldBlock && Number(count) === maxAttempts + 1 && cooldownSeconds > windowSeconds) {
+    await withRedisGuard((r) => r.expire(safeKey, cooldownSeconds), 1);
+  }
+  return {
+    allowed: !shouldBlock,
+    attemptCount: Number(count),
+    retryAfterSeconds: shouldBlock ? Math.max(1, ttl > 0 ? ttl : cooldownSeconds) : 0
+  };
+}
+async function pingRedisHealth() {
+  const cfg = getServerConfig();
+  const configured = Boolean(cfg.upstashRedisUrl && cfg.upstashRedisToken);
+  const totalLookups = telemetry.hits + telemetry.misses;
+  const hitRatePct = totalLookups > 0 ? Number((telemetry.hits / totalLookups * 100).toFixed(1)) : 0;
+  if (!configured) {
+    return {
+      configured: false,
+      connected: false,
+      pingMs: null,
+      dbSize: null,
+      circuitOpen: false,
+      telemetry: { ...telemetry, hitRatePct }
+    };
+  }
+  const started = performance.now();
+  const res = await withRedisGuard(async (r) => {
+    const pipe = r.pipeline();
+    pipe.ping();
+    pipe.dbsize();
+    return await pipe.exec();
+  }, 2);
+  if (!res.ok) {
+    return {
+      configured: true,
+      connected: false,
+      pingMs: null,
+      dbSize: null,
+      circuitOpen: isRedisCircuitOpen(),
+      telemetry: { ...telemetry, hitRatePct }
+    };
+  }
+  const [pong, size] = res.value;
+  return {
+    configured: true,
+    connected: pong === "PONG",
+    pingMs: Number((performance.now() - started).toFixed(1)),
+    dbSize: Number(size ?? 0),
+    circuitOpen: isRedisCircuitOpen(),
+    telemetry: { ...telemetry, hitRatePct }
+  };
+}
+
 // server/lib/http.ts
 var SESSION_COOKIE_NAME = "attendify_sid";
 async function readJsonBody(req, maxBytes = 65536) {
@@ -391,6 +676,10 @@ async function verifyTurnstileServer(token, req) {
   }
 }
 async function consumeRateLimit(bucketKey, maxAttempts, windowSeconds, cooldownSeconds) {
+  const redisRes = await redisConsumeRateLimit(bucketKey, maxAttempts, windowSeconds, cooldownSeconds);
+  if (redisRes) {
+    return redisRes;
+  }
   const db = getServerDb();
   const now = /* @__PURE__ */ new Date();
   const { data: existing } = await db.from("auth_rate_limits").select("*").eq("bucket_key", bucketKey).maybeSingle();
@@ -504,7 +793,8 @@ async function createOtpChallenge(params) {
   const [cooldown, dailyAccountCap, ipCap] = await Promise.all([
     consumeRateLimit(`otp_cd:${params.purpose}:${emailHash}`, 1, OTP_RESEND_COOLDOWN_SECONDS, OTP_RESEND_COOLDOWN_SECONDS),
     consumeRateLimit(`otp_day:${params.purpose}:${emailHash}`, 12, 86400, 3600),
-    consumeRateLimit(`otp_ip:${params.purpose}:${ipHash}`, 30, 3600, 900),
+    // Shared college campus Wi-Fi allowance (250 requests/hr per NAT IP) while per-email limits remain strict
+    consumeRateLimit(`otp_ip:${params.purpose}:${ipHash}`, 250, 3600, 900),
     db.from("otp_challenges").update({ invalidated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("email", email).eq("purpose", params.purpose).is("consumed_at", null).is("invalidated_at", null)
   ]);
   if (!cooldown.allowed) {
@@ -1873,7 +2163,7 @@ async function handleAuthRoute(subPath, req, res) {
     const db2 = getServerDb();
     const [session, settings] = await Promise.all([
       getSessionFromRequest(req, { allowRestricted: true }),
-      getCachedInstitutionSettings()
+      getInstitutionSettingsWithRedis()
     ]);
     if (!session) {
       return sendJson(res, 200, { authenticated: false, restricted: false, settings }), true;
@@ -2250,27 +2540,39 @@ async function handleAuthRoute(subPath, req, res) {
     const ipBucketKey = `login5:ip:${ipHash}`;
     const failBucketKey = `login_fail5:${emailHash}`;
     const now = /* @__PURE__ */ new Date();
-    const [rateRes, profileRes, settings] = await Promise.all([
-      db.from("auth_rate_limits").select("bucket_key, attempt_count, window_start, blocked_until").in("bucket_key", [ipBucketKey, failBucketKey]),
+    const [redisCounts, profileRes, settings] = await Promise.all([
+      redisPeekRateBuckets([ipBucketKey, failBucketKey]),
       db.from("profiles").select("*, auth_credentials(password_hash, hash_algorithm), mfa_totp_factors(id, verified_at)").eq("email", email).maybeSingle(),
-      getCachedInstitutionSettings()
+      getInstitutionSettingsWithRedis()
     ]);
-    const rateRows = rateRes.data ?? [];
-    const ipRow = rateRows.find((r) => r.bucket_key === ipBucketKey);
-    const failRow = rateRows.find((r) => r.bucket_key === failBucketKey);
-    const ipBlocked = Boolean(ipRow?.blocked_until && new Date(ipRow.blocked_until) > now);
-    const failBlocked = Boolean(failRow?.blocked_until && new Date(failRow.blocked_until) > now);
+    let recentFailCount = 0;
+    let recentIpCount = 0;
+    let ipBlocked = false;
+    let failBlocked = false;
+    if (redisCounts !== null) {
+      recentIpCount = redisCounts[ipBucketKey] ?? 0;
+      recentFailCount = redisCounts[failBucketKey] ?? 0;
+      ipBlocked = recentIpCount > 350;
+      failBlocked = recentFailCount > 5;
+    } else {
+      const rateRes = await db.from("auth_rate_limits").select("bucket_key, attempt_count, window_start, blocked_until").in("bucket_key", [ipBucketKey, failBucketKey]);
+      const rateRows = rateRes.data ?? [];
+      const ipRow = rateRows.find((r) => r.bucket_key === ipBucketKey);
+      const failRow = rateRows.find((r) => r.bucket_key === failBucketKey);
+      ipBlocked = Boolean(ipRow?.blocked_until && new Date(ipRow.blocked_until) > now);
+      failBlocked = Boolean(failRow?.blocked_until && new Date(failRow.blocked_until) > now);
+      const recentIpWindow = ipRow ? (now.getTime() - new Date(ipRow.window_start).getTime()) / 1e3 <= 900 : false;
+      const recentFailWindow = failRow ? (now.getTime() - new Date(failRow.window_start).getTime()) / 1e3 <= 900 : false;
+      recentFailCount = recentFailWindow ? Number(failRow?.attempt_count ?? 0) : 0;
+      recentIpCount = recentIpWindow ? Number(ipRow?.attempt_count ?? 0) : 0;
+    }
     if (ipBlocked || failBlocked) {
       return sendJson(res, 429, {
         error: "Too many sign-in attempts. Please wait a few minutes and try again.",
         captchaRequired: true
       }), true;
     }
-    const recentIpWindow = ipRow ? (now.getTime() - new Date(ipRow.window_start).getTime()) / 1e3 <= 900 : false;
-    const recentFailWindow = failRow ? (now.getTime() - new Date(failRow.window_start).getTime()) / 1e3 <= 900 : false;
-    const recentFailCount = recentFailWindow ? Number(failRow?.attempt_count ?? 0) : 0;
-    const recentIpCount = recentIpWindow ? Number(ipRow?.attempt_count ?? 0) : 0;
-    if (recentFailCount >= 4 || recentIpCount >= 12) {
+    if (recentFailCount >= 4 || recentIpCount >= 200) {
       const turnstile = await verifyTurnstileServer(parsed.data.turnstileToken, req);
       if (!turnstile.verified) {
         return sendJson(res, 400, { error: turnstile.error, captchaRequired: true }), true;
@@ -2285,7 +2587,7 @@ async function handleAuthRoute(subPath, req, res) {
       );
       runInBackground(async () => {
         await Promise.all([
-          consumeRateLimit(ipBucketKey, 25, 900, 300),
+          consumeRateLimit(ipBucketKey, 350, 900, 300),
           consumeRateLimit(failBucketKey, 5, 900, 120),
           logSecurityEvent({
             actorEmail: email,
@@ -2354,7 +2656,7 @@ async function handleAuthRoute(subPath, req, res) {
     if (!passwordValid) {
       const [failBucket] = await Promise.all([
         consumeRateLimit(failBucketKey, 5, 900, 120),
-        consumeRateLimit(ipBucketKey, 25, 900, 300)
+        consumeRateLimit(ipBucketKey, 350, 900, 300)
       ]);
       runInBackground(async () => {
         await logSecurityEvent({
@@ -3312,8 +3614,10 @@ async function handleDashboardRoute(subPath, req, res) {
     return sendJson(res, 401, { error: "Active authenticated session required." }), true;
   }
   const db = getServerDb();
+  const instId = "default";
   const today = getTodayInKolkataServer();
   const dow = getDowInKolkataServer();
+  const fenceKey = buildCacheKey(instId, "fence", "attendance");
   if (subPath === "/admin/overview") {
     if (session.role !== "admin") {
       return sendJson(res, 403, { error: "Administrator privileges required." }), true;
@@ -3321,91 +3625,99 @@ async function handleDashboardRoute(subPath, req, res) {
     if (session.hasVerifiedMfa && session.aalLevel !== "aal2") {
       return sendJson(res, 403, { error: "Administrator MFA (AAL2) step-up required." }), true;
     }
-    const { data: rpcData, error: rpcErr } = await db.rpc("get_admin_dashboard_overview", {
-      p_today: today,
-      p_dow: dow
+    const cacheKey = buildCacheKey(instId, "admin", "overview");
+    const { data, cacheStatus } = await redisCacheGetOrSet({
+      key: cacheKey,
+      ttlSeconds: CACHE_TTL.DASHBOARD_SUMMARY,
+      fenceKey,
+      fetcher: async () => {
+        const { data: rpcData, error: rpcErr } = await db.rpc("get_admin_dashboard_overview", {
+          p_today: today,
+          p_dow: dow
+        });
+        if (!rpcErr && rpcData) {
+          const payload = rpcData;
+          const normalizedLogs = Array.isArray(payload.logs) ? payload.logs.map((l) => ({ ...l, actor_role: l.actor_role ?? "system" })) : [];
+          return { ok: true, source: "rpc", ...payload, logs: normalizedLogs };
+        }
+        const [
+          stAll,
+          stPend,
+          tAll,
+          tPend,
+          invPend,
+          deptRes,
+          coursesRes,
+          divRes,
+          subRes,
+          ttTodayRes,
+          sessRes,
+          todayRecRes,
+          corrRes,
+          leavesRes,
+          finesRes,
+          recentRecRes,
+          logsRes
+        ] = await Promise.all([
+          db.from("students").select("id", { count: "exact", head: true }),
+          db.from("students").select("id", { count: "exact", head: true }).eq("verification_status", "pending"),
+          db.from("teachers").select("id", { count: "exact", head: true }),
+          db.from("teachers").select("id", { count: "exact", head: true }).eq("approval_status", "pending"),
+          db.from("teacher_invitations").select("id", { count: "exact", head: true }).eq("status", "pending"),
+          db.from("departments").select("id", { count: "exact", head: true }),
+          db.from("courses").select("id", { count: "exact", head: true }),
+          db.from("divisions").select("id", { count: "exact", head: true }),
+          db.from("subjects").select("id", { count: "exact", head: true }),
+          db.from("timetable_entries").select("id", { count: "exact", head: true }).eq("day_of_week", dow).neq("status", "cancelled"),
+          db.from("attendance_sessions").select("id").eq("session_date", today),
+          db.from("attendance_records").select("status, session:attendance_sessions!inner(session_date)").eq("session.session_date", today),
+          db.from("attendance_corrections").select("id", { count: "exact", head: true }).in("approval_status", ["pending", "under_review"]),
+          db.from("leave_applications").select("id", { count: "exact", head: true }).in("status", ["pending", "under_review"]),
+          db.from("fine_assessments").select("assessed_amount, waived_amount, status"),
+          db.from("attendance_records").select("status, session:attendance_sessions!inner(session_date)").order("marked_at", { ascending: false }).limit(300),
+          db.from("activity_logs").select("*, actor:profiles(full_name, email)").order("created_at", { ascending: false }).limit(8)
+        ]);
+        const todayMarks = todayRecRes.data ?? [];
+        const attendedToday = todayMarks.filter((r) => ["present", "late", "approved_leave"].includes(r.status)).length;
+        const conductedToday = (sessRes.data ?? []).length;
+        const scheduledToday = ttTodayRes.count ?? 0;
+        const fineRows = finesRes.data ?? [];
+        const totalAssessedFines = fineRows.filter((f) => !["disputed", "estimated", "rejected"].includes(f.status)).reduce((sum, f) => sum + Math.max(0, Number(f.assessed_amount) - Number(f.waived_amount)), 0);
+        const byDay = /* @__PURE__ */ new Map();
+        (recentRecRes.data ?? []).forEach((r) => {
+          const dt = r.session?.session_date;
+          if (!dt) return;
+          const cur = byDay.get(dt) ?? { attended: 0, total: 0 };
+          cur.total += 1;
+          if (["present", "late", "approved_leave"].includes(r.status)) cur.attended += 1;
+          byDay.set(dt, cur);
+        });
+        const trendData = [...byDay.entries()].sort((a, b) => a[0].localeCompare(b[0])).slice(-10).map(([dt, v]) => ({ day: dt.slice(5), rate: calcPct(v.attended, v.total) }));
+        return {
+          ok: true,
+          source: "fallback",
+          stats: {
+            totalStudents: stAll.count ?? 0,
+            pendingStudents: stPend.count ?? 0,
+            totalTeachers: tAll.count ?? 0,
+            pendingTeachersAndInvites: (tPend.count ?? 0) + (invPend.count ?? 0),
+            activeDepartments: deptRes.count ?? 0,
+            activeCourses: coursesRes.count ?? 0,
+            activeClasses: divRes.count ?? 0,
+            totalSubjects: subRes.count ?? 0,
+            todaySessions: conductedToday,
+            pendingTodaySubmissions: Math.max(0, scheduledToday - conductedToday),
+            todayAttendancePct: calcPct(attendedToday, todayMarks.length),
+            pendingCorrections: corrRes.count ?? 0,
+            pendingLeaves: leavesRes.count ?? 0,
+            totalAssessedFines
+          },
+          trendData,
+          logs: (logsRes.data ?? []).map((l) => ({ ...l, actor_role: l.actor_role ?? "system" }))
+        };
+      }
     });
-    if (!rpcErr && rpcData) {
-      const payload = rpcData;
-      const normalizedLogs = Array.isArray(payload.logs) ? payload.logs.map((l) => ({ ...l, actor_role: l.actor_role ?? "system" })) : [];
-      sendJson(res, 200, { ok: true, source: "rpc", ...payload, logs: normalizedLogs });
-      return true;
-    }
-    const [
-      stAll,
-      stPend,
-      tAll,
-      tPend,
-      invPend,
-      deptRes,
-      coursesRes,
-      divRes,
-      subRes,
-      ttTodayRes,
-      sessRes,
-      todayRecRes,
-      corrRes,
-      leavesRes,
-      finesRes,
-      recentRecRes,
-      logsRes
-    ] = await Promise.all([
-      db.from("students").select("id", { count: "exact", head: true }),
-      db.from("students").select("id", { count: "exact", head: true }).eq("verification_status", "pending"),
-      db.from("teachers").select("id", { count: "exact", head: true }),
-      db.from("teachers").select("id", { count: "exact", head: true }).eq("approval_status", "pending"),
-      db.from("teacher_invitations").select("id", { count: "exact", head: true }).eq("status", "pending"),
-      db.from("departments").select("id", { count: "exact", head: true }),
-      db.from("courses").select("id", { count: "exact", head: true }),
-      db.from("divisions").select("id", { count: "exact", head: true }),
-      db.from("subjects").select("id", { count: "exact", head: true }),
-      db.from("timetable_entries").select("id", { count: "exact", head: true }).eq("day_of_week", dow).neq("status", "cancelled"),
-      db.from("attendance_sessions").select("id").eq("session_date", today),
-      db.from("attendance_records").select("status, session:attendance_sessions!inner(session_date)").eq("session.session_date", today),
-      db.from("attendance_corrections").select("id", { count: "exact", head: true }).in("approval_status", ["pending", "under_review"]),
-      db.from("leave_applications").select("id", { count: "exact", head: true }).in("status", ["pending", "under_review"]),
-      db.from("fine_assessments").select("assessed_amount, waived_amount, status"),
-      db.from("attendance_records").select("status, session:attendance_sessions!inner(session_date)").order("marked_at", { ascending: false }).limit(300),
-      db.from("activity_logs").select("*, actor:profiles(full_name, email)").order("created_at", { ascending: false }).limit(8)
-    ]);
-    const todayMarks = todayRecRes.data ?? [];
-    const attendedToday = todayMarks.filter((r) => ["present", "late", "approved_leave"].includes(r.status)).length;
-    const conductedToday = (sessRes.data ?? []).length;
-    const scheduledToday = ttTodayRes.count ?? 0;
-    const fineRows = finesRes.data ?? [];
-    const totalAssessedFines = fineRows.filter((f) => !["disputed", "estimated", "rejected"].includes(f.status)).reduce((sum, f) => sum + Math.max(0, Number(f.assessed_amount) - Number(f.waived_amount)), 0);
-    const byDay = /* @__PURE__ */ new Map();
-    (recentRecRes.data ?? []).forEach((r) => {
-      const dt = r.session?.session_date;
-      if (!dt) return;
-      const cur = byDay.get(dt) ?? { attended: 0, total: 0 };
-      cur.total += 1;
-      if (["present", "late", "approved_leave"].includes(r.status)) cur.attended += 1;
-      byDay.set(dt, cur);
-    });
-    const trendData = [...byDay.entries()].sort((a, b) => a[0].localeCompare(b[0])).slice(-10).map(([dt, v]) => ({ day: dt.slice(5), rate: calcPct(v.attended, v.total) }));
-    sendJson(res, 200, {
-      ok: true,
-      source: "fallback",
-      stats: {
-        totalStudents: stAll.count ?? 0,
-        pendingStudents: stPend.count ?? 0,
-        totalTeachers: tAll.count ?? 0,
-        pendingTeachersAndInvites: (tPend.count ?? 0) + (invPend.count ?? 0),
-        activeDepartments: deptRes.count ?? 0,
-        activeCourses: coursesRes.count ?? 0,
-        activeClasses: divRes.count ?? 0,
-        totalSubjects: subRes.count ?? 0,
-        todaySessions: conductedToday,
-        pendingTodaySubmissions: Math.max(0, scheduledToday - conductedToday),
-        todayAttendancePct: calcPct(attendedToday, todayMarks.length),
-        pendingCorrections: corrRes.count ?? 0,
-        pendingLeaves: leavesRes.count ?? 0,
-        totalAssessedFines
-      },
-      trendData,
-      logs: logsRes.data ?? []
-    });
+    sendJson(res, 200, { ...data, cache: cacheStatus }, { "X-Cache": cacheStatus.toUpperCase() });
     return true;
   }
   if (subPath === "/teacher/overview") {
@@ -3416,36 +3728,44 @@ async function handleDashboardRoute(subPath, req, res) {
     if (!teacherRow) {
       return sendJson(res, 403, { error: "Verified active teacher record required." }), true;
     }
-    const { data: rpcData, error: rpcErr } = await db.rpc("get_teacher_dashboard_overview", {
-      p_teacher_id: teacherRow.id,
-      p_today: today,
-      p_dow: dow
+    const cacheKey = buildCacheKey(instId, "teacher", teacherRow.id, "overview");
+    const { data, cacheStatus } = await redisCacheGetOrSet({
+      key: cacheKey,
+      ttlSeconds: CACHE_TTL.DASHBOARD_SUMMARY,
+      fenceKey,
+      fetcher: async () => {
+        const { data: rpcData, error: rpcErr } = await db.rpc("get_teacher_dashboard_overview", {
+          p_teacher_id: teacherRow.id,
+          p_today: today,
+          p_dow: dow
+        });
+        if (!rpcErr && rpcData) {
+          return { ok: true, source: "rpc", ...rpcData };
+        }
+        const [assignRes, ttRes, sessTodayRes, sessRecentRes, draftRes, corrRes] = await Promise.all([
+          db.from("teacher_subject_assignments").select("*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*)))").eq("teacher_id", teacherRow.id),
+          db.from("timetable_entries").select("*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*))), time_slot:time_slots(*)").eq("teacher_id", teacherRow.id).eq("day_of_week", dow),
+          db.from("attendance_sessions").select("*").eq("teacher_id", teacherRow.id).eq("session_date", today),
+          db.from("attendance_sessions").select("*, subject:subjects(code, name), division:divisions(name)").eq("teacher_id", teacherRow.id).order("session_date", { ascending: false }).limit(7),
+          db.from("attendance_drafts").select("*, subject:subjects(code, name), division:divisions(name), time_slot:time_slots(label)").eq("teacher_id", teacherRow.id).order("updated_at", { ascending: false }),
+          db.from("attendance_corrections").select("id", { count: "exact", head: true }).eq("teacher_id", teacherRow.id).in("approval_status", ["pending", "under_review"])
+        ]);
+        const sortedLectures = (ttRes.data ?? []).sort(
+          (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
+        );
+        return {
+          ok: true,
+          source: "fallback",
+          assignments: assignRes.data ?? [],
+          todayLectures: sortedLectures,
+          todaySessions: sessTodayRes.data ?? [],
+          recentSessions: sessRecentRes.data ?? [],
+          drafts: draftRes.data ?? [],
+          pendingCorrections: corrRes.count ?? 0
+        };
+      }
     });
-    if (!rpcErr && rpcData) {
-      sendJson(res, 200, { ok: true, source: "rpc", ...rpcData });
-      return true;
-    }
-    const [assignRes, ttRes, sessTodayRes, sessRecentRes, draftRes, corrRes] = await Promise.all([
-      db.from("teacher_subject_assignments").select("*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*)))").eq("teacher_id", teacherRow.id),
-      db.from("timetable_entries").select("*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*))), time_slot:time_slots(*)").eq("teacher_id", teacherRow.id).eq("day_of_week", dow),
-      db.from("attendance_sessions").select("*").eq("teacher_id", teacherRow.id).eq("session_date", today),
-      db.from("attendance_sessions").select("*, subject:subjects(code, name), division:divisions(name)").eq("teacher_id", teacherRow.id).order("session_date", { ascending: false }).limit(7),
-      db.from("attendance_drafts").select("*, subject:subjects(code, name), division:divisions(name), time_slot:time_slots(label)").eq("teacher_id", teacherRow.id).order("updated_at", { ascending: false }),
-      db.from("attendance_corrections").select("id", { count: "exact", head: true }).eq("teacher_id", teacherRow.id).in("approval_status", ["pending", "under_review"])
-    ]);
-    const sortedLectures = (ttRes.data ?? []).sort(
-      (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
-    );
-    sendJson(res, 200, {
-      ok: true,
-      source: "fallback",
-      assignments: assignRes.data ?? [],
-      todayLectures: sortedLectures,
-      todaySessions: sessTodayRes.data ?? [],
-      recentSessions: sessRecentRes.data ?? [],
-      drafts: draftRes.data ?? [],
-      pendingCorrections: corrRes.count ?? 0
-    });
+    sendJson(res, 200, { ...data, cache: cacheStatus }, { "X-Cache": cacheStatus.toUpperCase() });
     return true;
   }
   if (subPath === "/student/overview") {
@@ -3456,54 +3776,249 @@ async function handleDashboardRoute(subPath, req, res) {
     if (!studentRow) {
       return sendJson(res, 403, { error: "Verified active student record required." }), true;
     }
-    const { data: rpcData, error: rpcErr } = await db.rpc("get_student_dashboard_overview", {
-      p_student_id: studentRow.id,
-      p_today: today,
-      p_dow: dow
+    const cacheKey = buildCacheKey(instId, "student", studentRow.id, "overview");
+    const { data, cacheStatus } = await redisCacheGetOrSet({
+      key: cacheKey,
+      ttlSeconds: CACHE_TTL.DASHBOARD_SUMMARY,
+      fenceKey,
+      fetcher: async () => {
+        const { data: rpcData, error: rpcErr } = await db.rpc("get_student_dashboard_overview", {
+          p_student_id: studentRow.id,
+          p_today: today,
+          p_dow: dow
+        });
+        if (!rpcErr && rpcData) {
+          return { ok: true, source: "rpc", ...rpcData };
+        }
+        const [statsRes, recRes, ttRes, calRes, annRes] = await Promise.all([
+          db.rpc("get_student_subject_stats", { p_student_id: studentRow.id }),
+          db.from("attendance_records").select(
+            "id, session_id, student_id, status, remarks, marked_at, session:attendance_sessions(session_date, lecture_type, subject_id, subject:subjects(code, name), time_slot:time_slots(start_time, end_time), teacher:teachers(profile:profiles!teachers_profile_id_fkey(full_name)))"
+          ).eq("student_id", studentRow.id).order("marked_at", { ascending: false }).limit(200),
+          db.from("timetable_entries").select("*, subject:subjects(id, code, name), time_slot:time_slots(*), teacher:teachers(profile:profiles!teachers_profile_id_fkey(full_name))").eq("division_id", studentRow.division_id).eq("day_of_week", dow).neq("status", "cancelled"),
+          db.from("academic_calendar").select("*").eq("academic_year_id", studentRow.academic_year_id).gte("event_date", today).order("event_date").limit(4),
+          db.from("announcements").select("*").order("publish_at", { ascending: false }).limit(5)
+        ]);
+        const allRecs = recRes.data ?? [];
+        const theoryList = allRecs.filter((r) => r.session?.lecture_type === "Theory" || r.session?.lecture_type === "Tutorial");
+        const practicalList = allRecs.filter((r) => r.session?.lecture_type === "Practical");
+        const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+        const announcements = (annRes.data ?? []).filter(
+          (a) => (!a.expires_at || String(a.expires_at) > nowIso) && (a.target_scope === "all" || a.target_scope === "students" || a.target_division_id === studentRow.division_id || a.target_semester_id === studentRow.semester_id || a.target_course_id === studentRow.course_id)
+        );
+        const sortedLectures = (ttRes.data ?? []).sort(
+          (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
+        );
+        return {
+          ok: true,
+          source: "fallback",
+          subjectStats: statsRes.data ?? [],
+          typeBreakdown: {
+            theoryTotal: theoryList.length,
+            theoryAttended: theoryList.filter((r) => ["present", "late", "approved_leave"].includes(r.status)).length,
+            practicalTotal: practicalList.length,
+            practicalAttended: practicalList.filter((r) => ["present", "late", "approved_leave"].includes(r.status)).length
+          },
+          todayLectures: sortedLectures,
+          calendarEvents: calRes.data ?? [],
+          announcements,
+          recentRecords: allRecs.slice(0, 15),
+          compactRecords: allRecs.map((r) => ({
+            id: r.id,
+            status: r.status,
+            marked_at: r.marked_at,
+            session: r.session ? { session_date: r.session.session_date, lecture_type: r.session.lecture_type } : null
+          }))
+        };
+      }
     });
-    if (!rpcErr && rpcData) {
-      sendJson(res, 200, { ok: true, source: "rpc", ...rpcData });
-      return true;
+    sendJson(res, 200, { ...data, cache: cacheStatus }, { "X-Cache": cacheStatus.toUpperCase() });
+    return true;
+  }
+  if (subPath === "/student/subjects") {
+    if (session.role !== "student") {
+      return sendJson(res, 403, { error: "Student privileges required." }), true;
     }
-    const [statsRes, recRes, ttRes, calRes, annRes] = await Promise.all([
-      db.rpc("get_student_subject_stats", { p_student_id: studentRow.id }),
-      db.from("attendance_records").select(
-        "id, session_id, student_id, status, remarks, marked_at, session:attendance_sessions(session_date, lecture_type, subject_id, subject:subjects(code, name), time_slot:time_slots(start_time, end_time), teacher:teachers(profile:profiles!teachers_profile_id_fkey(full_name)))"
-      ).eq("student_id", studentRow.id).order("marked_at", { ascending: false }).limit(200),
-      db.from("timetable_entries").select("*, subject:subjects(id, code, name), time_slot:time_slots(*), teacher:teachers(profile:profiles!teachers_profile_id_fkey(full_name))").eq("division_id", studentRow.division_id).eq("day_of_week", dow).neq("status", "cancelled"),
-      db.from("academic_calendar").select("*").eq("academic_year_id", studentRow.academic_year_id).gte("event_date", today).order("event_date").limit(4),
-      db.from("announcements").select("*").order("publish_at", { ascending: false }).limit(5)
+    const { data: studentRow } = await db.from("students").select("id").eq("profile_id", session.userId).eq("verification_status", "verified").eq("is_active", true).maybeSingle();
+    if (!studentRow) {
+      return sendJson(res, 403, { error: "Verified active student record required." }), true;
+    }
+    const cacheKey = buildCacheKey(instId, "student", studentRow.id, "subjects");
+    const { data, cacheStatus } = await redisCacheGetOrSet({
+      key: cacheKey,
+      ttlSeconds: CACHE_TTL.SUBJECT_ATTENDANCE,
+      fenceKey,
+      fetcher: async () => {
+        const { data: statsData, error } = await db.rpc("get_student_subject_stats", { p_student_id: studentRow.id });
+        if (error) throw new Error(error.message);
+        return { ok: true, subjects: statsData ?? [] };
+      }
+    });
+    sendJson(res, 200, { ...data, cache: cacheStatus }, { "X-Cache": cacheStatus.toUpperCase() });
+    return true;
+  }
+  if (subPath === "/timetable") {
+    let scopeKey = session.role;
+    let scopeId = session.userId;
+    let teacherId = null;
+    let studentDivisionId = null;
+    if (session.role === "teacher") {
+      const { data: tRow } = await db.from("teachers").select("id").eq("profile_id", session.userId).maybeSingle();
+      if (!tRow) return sendJson(res, 403, { error: "Teacher profile not found." }), true;
+      teacherId = tRow.id;
+      scopeId = tRow.id;
+    } else if (session.role === "student") {
+      const { data: sRow } = await db.from("students").select("division_id").eq("profile_id", session.userId).maybeSingle();
+      if (!sRow) return sendJson(res, 403, { error: "Student profile not found." }), true;
+      studentDivisionId = sRow.division_id;
+      scopeKey = "student_div";
+      scopeId = sRow.division_id;
+    } else if (session.role === "admin") {
+      scopeKey = "admin";
+      scopeId = "all";
+    } else {
+      return sendJson(res, 403, { error: "Unsupported role for timetable endpoint." }), true;
+    }
+    const ttEpoch = await getTimetableEpoch(instId);
+    const cacheKey = buildCacheKey(instId, "timetable", `v${ttEpoch}`, scopeKey, scopeId);
+    const [{ data: cachedSchedule, cacheStatus }, { data: todaySessions }] = await Promise.all([
+      redisCacheGetOrSet({
+        key: cacheKey,
+        ttlSeconds: CACHE_TTL.TIMETABLE,
+        fetcher: async () => {
+          const [tsRes, divRes, batchRes, subRes, tRes, entriesRes] = await Promise.all([
+            db.from("time_slots").select("*").eq("is_active", true).order("sort_order"),
+            db.from("divisions").select("*, semester:semesters(name, course:courses(code))").order("name"),
+            db.from("batches").select("*").order("name"),
+            db.from("subjects").select("*").order("code"),
+            db.from("teachers").select("*, profile:profiles!teachers_profile_id_fkey(full_name)").eq("approval_status", "approved"),
+            (() => {
+              let q = db.from("timetable_entries").select(
+                "*, batch:batches(id, name), subject:subjects(code, name), division:divisions(id, name, semester:semesters(id, course_id, academic_year_id, name, course:courses(code))), teacher:teachers!timetable_entries_teacher_id_fkey(id, profile:profiles!teachers_profile_id_fkey(full_name)), substitute_teacher:teachers!timetable_entries_substitute_teacher_id_fkey(id, profile:profiles!teachers_profile_id_fkey(full_name)), time_slot:time_slots(*)"
+              );
+              if (teacherId) {
+                q = q.or(`teacher_id.eq.${teacherId},substitute_teacher_id.eq.${teacherId}`);
+              } else if (studentDivisionId) {
+                q = q.eq("division_id", studentDivisionId);
+              }
+              return q;
+            })()
+          ]);
+          return {
+            timeSlots: tsRes.data ?? [],
+            divisions: divRes.data ?? [],
+            batches: batchRes.data ?? [],
+            subjects: subRes.data ?? [],
+            teachers: tRes.data ?? [],
+            entries: entriesRes.data ?? []
+          };
+        }
+      }),
+      db.from("attendance_sessions").select("*").eq("session_date", today)
     ]);
-    const allRecs = recRes.data ?? [];
-    const theoryList = allRecs.filter((r) => r.session?.lecture_type === "Theory" || r.session?.lecture_type === "Tutorial");
-    const practicalList = allRecs.filter((r) => r.session?.lecture_type === "Practical");
-    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    const announcements = (annRes.data ?? []).filter(
-      (a) => (!a.expires_at || String(a.expires_at) > nowIso) && (a.target_scope === "all" || a.target_scope === "students" || a.target_division_id === studentRow.division_id || a.target_semester_id === studentRow.semester_id || a.target_course_id === studentRow.course_id)
+    sendJson(
+      res,
+      200,
+      {
+        ok: true,
+        cache: cacheStatus,
+        ...cachedSchedule,
+        todaySessions: todaySessions ?? []
+      },
+      { "X-Cache": cacheStatus.toUpperCase() }
     );
-    const sortedLectures = (ttRes.data ?? []).sort(
-      (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
-    );
+    return true;
+  }
+  if (subPath === "/notifications/unread") {
+    const cacheKey = buildCacheKey(instId, "notif", "unread", session.userId);
+    const { data, cacheStatus } = await redisCacheGetOrSet({
+      key: cacheKey,
+      ttlSeconds: CACHE_TTL.NOTIFICATION_COUNT,
+      fetcher: async () => {
+        const { count } = await db.from("notifications").select("id", { count: "exact", head: true }).eq("user_id", session.userId).eq("is_read", false);
+        return { count: count ?? 0 };
+      }
+    });
+    sendJson(res, 200, { ok: true, count: data.count, cache: cacheStatus }, { "X-Cache": cacheStatus.toUpperCase() });
+    return true;
+  }
+  if (subPath === "/system-health") {
+    if (session.role !== "admin") {
+      return sendJson(res, 403, { error: "Administrator privileges required." }), true;
+    }
+    const dbStart = performance.now();
+    const [redisHealth, dbHealthRes, activeSessRes, quota, settingsRes] = await Promise.all([
+      pingRedisHealth(),
+      db.from("institution_settings").select("id").limit(1).maybeSingle(),
+      db.from("auth_sessions").select("id", { count: "exact", head: true }).is("revoked_at", null).gt("idle_expires_at", (/* @__PURE__ */ new Date()).toISOString()),
+      getBrevoQuotaStats(),
+      db.from("institution_settings").select("daily_email_budget").limit(1).maybeSingle()
+    ]);
+    const dbPingMs = Number((performance.now() - dbStart).toFixed(1));
+    const apiPerf = getApiPerformanceSummary();
+    const totalApiReqs = apiPerf.routes.reduce((s, r) => s + r.count, 0);
+    const totalApiErrors = apiPerf.routes.reduce((s, r) => s + r.errorCount, 0);
+    const dailyRedisLimitRef = 16666;
+    const estCommandsToday = redisHealth.telemetry.commandsEstimated;
+    const redisPct = Math.min(100, Number((estCommandsToday / dailyRedisLimitRef * 100).toFixed(1)));
+    const brevoBudget = Number(settingsRes.data?.daily_email_budget ?? quota.budget ?? 300);
+    const sentToday = quota.attemptedToday;
+    const brevoPct = brevoBudget > 0 ? Math.min(100, Number((sentToday / brevoBudget * 100).toFixed(1))) : 0;
+    const warnings = [];
+    const addThresholdWarning = (source, pct, current, limit) => {
+      if (pct >= 95) {
+        warnings.push({ level: "critical", source, message: `${source} at ${pct}% (${current}/${limit}) \u2014 exceeds 95% critical threshold.` });
+      } else if (pct >= 85) {
+        warnings.push({ level: "warning", source, message: `${source} at ${pct}% (${current}/${limit}) \u2014 exceeds 85% high threshold.` });
+      } else if (pct >= 70) {
+        warnings.push({ level: "warning", source, message: `${source} at ${pct}% (${current}/${limit}) \u2014 exceeds 70% advisory threshold.` });
+      }
+    };
+    addThresholdWarning("Brevo Daily Email Quota", brevoPct, sentToday, brevoBudget);
+    addThresholdWarning("Redis Instance Command Counter", redisPct, estCommandsToday, dailyRedisLimitRef);
+    if (!redisHealth.configured || !redisHealth.connected) {
+      warnings.push({
+        level: "warning",
+        source: "Upstash Redis",
+        message: "Redis unavailable or circuit open \u2014 falling back safely to PostgreSQL direct queries."
+      });
+    }
+    if (dbHealthRes.error) {
+      warnings.push({
+        level: "critical",
+        source: "Supabase PostgreSQL",
+        message: `Database connectivity error: ${dbHealthRes.error.message}`
+      });
+    }
     sendJson(res, 200, {
       ok: true,
-      source: "fallback",
-      subjectStats: statsRes.data ?? [],
-      typeBreakdown: {
-        theoryTotal: theoryList.length,
-        theoryAttended: theoryList.filter((r) => ["present", "late", "approved_leave"].includes(r.status)).length,
-        practicalTotal: practicalList.length,
-        practicalAttended: practicalList.filter((r) => ["present", "late", "approved_leave"].includes(r.status)).length
+      checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      redis: {
+        ...redisHealth,
+        dailyReferenceLimit: dailyRedisLimitRef,
+        usagePct: redisPct
       },
-      todayLectures: sortedLectures,
-      calendarEvents: calRes.data ?? [],
-      announcements,
-      recentRecords: allRecs.slice(0, 15),
-      compactRecords: allRecs.map((r) => ({
-        id: r.id,
-        status: r.status,
-        marked_at: r.marked_at,
-        session: r.session ? { session_date: r.session.session_date, lecture_type: r.session.lecture_type } : null
-      }))
+      database: {
+        connected: !dbHealthRes.error,
+        latencyMs: dbPingMs,
+        error: dbHealthRes.error?.message ?? null
+      },
+      sessions: {
+        activeCount: activeSessRes.count ?? 0
+      },
+      brevo: {
+        ...quota,
+        sentToday,
+        dailyBudget: brevoBudget,
+        usagePct: brevoPct
+      },
+      api: {
+        ...apiPerf,
+        totalRequests: totalApiReqs,
+        failedRequests: totalApiErrors,
+        failureRatePct: totalApiReqs > 0 ? Number((totalApiErrors / totalApiReqs * 100).toFixed(2)) : 0
+      },
+      warnings
     });
     return true;
   }
@@ -3684,7 +4199,10 @@ async function handleRestGateway(req, res) {
     if (targetName === "institution_settings" && method !== "GET") {
       invalidateInstitutionSettingsCache();
     }
-    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res);
+    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res, {
+      targetName,
+      userId: session.userId
+    });
   }
   if (session.role === "student") {
     const { data: st } = await db.from("students").select("id").eq("profile_id", session.userId).eq("verification_status", "verified").eq("is_active", true).maybeSingle();
@@ -3697,7 +4215,11 @@ async function handleRestGateway(req, res) {
         return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, safePayload, preferHeader, res);
       }
       if (["student_qr_checkin"].includes(targetName)) {
-        return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res);
+        return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res, {
+          targetName,
+          userId: session.userId,
+          studentId: st.id
+        });
       }
       return sendJson(res, 403, { error: "Unauthorized RPC for student role." }), true;
     }
@@ -3721,16 +4243,27 @@ async function handleRestGateway(req, res) {
     }
     if (["leave_applications", "attendance_corrections"].includes(targetName) && method === "POST") {
       const safeBody = Array.isArray(payload) ? payload.map((row) => ({ ...row, student_id: st.id })) : { ...payload, student_id: st.id };
-      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, safeBody, preferHeader, res);
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, safeBody, preferHeader, res, {
+        targetName,
+        userId: session.userId,
+        studentId: st.id
+      });
     }
     if (targetName === "leave_applications" && method === "PATCH") {
       parsedUrl.searchParams.set("student_id", `eq.${st.id}`);
       const safePatch = { status: "cancelled" };
-      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, safePatch, preferHeader, res);
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, safePatch, preferHeader, res, {
+        targetName,
+        userId: session.userId,
+        studentId: st.id
+      });
     }
     if (targetName === "notifications" && method === "PATCH") {
       parsedUrl.searchParams.set("user_id", `eq.${session.userId}`);
-      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res);
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res, {
+        targetName,
+        userId: session.userId
+      });
     }
     if (targetName === "profiles" && method === "PATCH" && payload && typeof payload === "object") {
       const p = payload;
@@ -3757,11 +4290,79 @@ async function handleRestGateway(req, res) {
       parsedUrl.searchParams.set("id", `eq.${session.userId}`);
       return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, safePatch, preferHeader, res);
     }
-    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res);
+    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res, {
+      targetName,
+      userId: session.userId
+    });
   }
   return sendJson(res, 403, { error: "Forbidden" }), true;
 }
-async function forwardRest(supabaseUrl, secretKey, method, pathAndQuery, payload, preferHeader, res) {
+async function runPostCommitInvalidation(ctx, method, payload) {
+  if (!ctx?.targetName || method === "GET" || method === "HEAD") return;
+  const target = ctx.targetName;
+  const db = getServerDb();
+  try {
+    if (target === "institution_settings") {
+      await invalidateInstitutionSettingsRedisCache();
+      return;
+    }
+    if (target === "notifications" && ctx.userId) {
+      await invalidateNotificationUnreadCache(ctx.userId);
+      return;
+    }
+    if (["timetable_entries", "time_slots", "subjects", "divisions", "batches", "academic_calendar", "announcements"].includes(target)) {
+      await Promise.all([
+        invalidateTimetableCaches(),
+        invalidateAttendanceMutationCaches({ studentIds: [], teacherId: null })
+      ]);
+      return;
+    }
+    if ([
+      "submit_attendance_atomic",
+      "update_session_attendance_within_window",
+      "review_attendance_correction",
+      "submit_teacher_correction",
+      "review_leave_application",
+      "student_qr_checkin",
+      "attendance_records",
+      "attendance_sessions",
+      "attendance_corrections",
+      "leave_applications",
+      "attendance_drafts"
+    ].includes(target)) {
+      const studentIds = /* @__PURE__ */ new Set();
+      if (ctx.studentId) studentIds.add(ctx.studentId);
+      const pObj = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : null;
+      if (pObj) {
+        if (typeof pObj.p_student_id === "string") studentIds.add(pObj.p_student_id);
+        if (typeof pObj.student_id === "string") studentIds.add(pObj.student_id);
+        if (Array.isArray(pObj.p_records)) {
+          for (const rec of pObj.p_records) {
+            if (rec && typeof rec === "object" && typeof rec.student_id === "string") {
+              studentIds.add(rec.student_id);
+            }
+          }
+        }
+        const sessionId = pObj.p_session_id || pObj.session_id;
+        if (sessionId && studentIds.size === 0) {
+          const { data: recs } = await db.from("attendance_records").select("student_id").eq("session_id", sessionId).limit(300);
+          (recs ?? []).forEach((r) => studentIds.add(r.student_id));
+        }
+      }
+      let teacherId = null;
+      if (ctx.userId) {
+        const { data: tRow } = await db.from("teachers").select("id").eq("profile_id", ctx.userId).maybeSingle();
+        teacherId = tRow?.id ?? null;
+      }
+      await invalidateAttendanceMutationCaches({
+        studentIds: [...studentIds],
+        teacherId
+      });
+    }
+  } catch {
+  }
+}
+async function forwardRest(supabaseUrl, secretKey, method, pathAndQuery, payload, preferHeader, res, mutationCtx) {
   const headers = {
     apikey: secretKey,
     Accept: "application/json"
@@ -3775,6 +4376,9 @@ async function forwardRest(supabaseUrl, secretKey, method, pathAndQuery, payload
     headers,
     body: payload !== void 0 && method !== "GET" && method !== "HEAD" ? JSON.stringify(payload) : void 0
   });
+  if (upstream.ok && method !== "GET" && method !== "HEAD" && mutationCtx) {
+    await runPostCommitInvalidation(mutationCtx, method, payload);
+  }
   const text = await upstream.text();
   res.statusCode = upstream.status;
   res.setHeader("Content-Type", upstream.headers.get("content-type") || "application/json");

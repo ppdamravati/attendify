@@ -1,7 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CalendarDays, Clock, Download, Edit3, Plus } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
+import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { Modal } from '../ui/Modal';
@@ -13,7 +15,6 @@ import {
   formatTime12h,
   getCurrentDayOfWeekInKolkata,
   getCurrentTimeHHMMInKolkata,
-  getTodayInKolkata,
 } from '../../utils/attendance';
 import { detectTimetableConflicts } from '../../utils/intelligence';
 import type {
@@ -42,17 +43,10 @@ export function TimetableView({ role }: { role: UserRole }) {
   const { teacher, student, settings } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
 
-  const [entries, setEntries] = useState<TimetableEntry[]>([]);
-  const [timeSlots, setTimeSlots] = useState<TimeSlot[]>([]);
-  const [todaySessions, setTodaySessions] = useState<AttendanceSession[]>([]);
-  const [divisions, setDivisions] = useState<Division[]>([]);
-  const [batches, setBatches] = useState<Batch[]>([]);
-  const [subjects, setSubjects] = useState<Subject[]>([]);
-  const [teachers, setTeachers] = useState<Teacher[]>([]);
   const [selectedDivisionId, setSelectedDivisionId] = useState<string>('');
   const [viewTab, setViewTab] = useState<'today' | 'weekly' | 'upcoming'>('weekly');
-  const [loading, setLoading] = useState(true);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<TimetableEntry | null>(null);
@@ -74,52 +68,52 @@ export function TimetableView({ role }: { role: UserRole }) {
 
   const todayDow = getCurrentDayOfWeekInKolkata();
   const currentHHMM = getCurrentTimeHHMMInKolkata();
-  const todayDate = getTodayInKolkata();
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    const [tsRes, sessRes, divRes, batchRes, subRes, tRes] = await Promise.all([
-      supabase.from('time_slots').select('*').eq('is_active', true).order('sort_order'),
-      supabase.from('attendance_sessions').select('*').eq('session_date', todayDate),
-      supabase.from('divisions').select('*, semester:semesters(name, course:courses(code))').order('name'),
-      supabase.from('batches').select('*').order('name'),
-      supabase.from('subjects').select('*').order('code'),
-      supabase.from('teachers').select('*, profile:profiles!teachers_profile_id_fkey(full_name)').eq('approval_status', 'approved'),
-    ]);
+  const scopeKey = role === 'teacher' ? (teacher?.id ?? 'none') : role === 'student' ? (student?.division_id ?? 'none') : 'admin';
+  const enabled = role === 'admin' || (role === 'teacher' && Boolean(teacher?.id)) || (role === 'student' && Boolean(student?.division_id));
 
-    if (tsRes.data) setTimeSlots(tsRes.data as TimeSlot[]);
-    if (sessRes.data) setTodaySessions(sessRes.data as AttendanceSession[]);
-    if (divRes.data) {
-      const divs = divRes.data as Division[];
-      setDivisions(divs);
-      if (role === 'admin' && !selectedDivisionId && divs[0]) {
-        setSelectedDivisionId(divs[0].id);
+  const { data: ttData, isLoading: loading, refetch } = useQuery<{
+    entries: TimetableEntry[];
+    timeSlots: TimeSlot[];
+    todaySessions: AttendanceSession[];
+    divisions: Division[];
+    batches: Batch[];
+    subjects: Subject[];
+    teachers: Teacher[];
+  }>({
+    queryKey: ['dashboard', 'timetable', role, scopeKey],
+    enabled,
+    staleTime: 300_000,
+    queryFn: async () => {
+      const res = await apiRequest<{
+        entries: TimetableEntry[];
+        timeSlots: TimeSlot[];
+        todaySessions: AttendanceSession[];
+        divisions: Division[];
+        batches: Batch[];
+        subjects: Subject[];
+        teachers: Teacher[];
+      }>('/api/dashboard/timetable', { method: 'GET' });
+      if (!res.ok || !res.data) {
+        throw new Error(res.error ?? 'Failed to load timetable.');
       }
-    }
-    if (batchRes.data) setBatches(batchRes.data as Batch[]);
-    if (subRes.data) setSubjects(subRes.data as Subject[]);
-    if (tRes.data) setTeachers(tRes.data as Teacher[]);
+      return res.data;
+    },
+  });
 
-    let query = supabase
-      .from('timetable_entries')
-      .select(
-        '*, batch:batches(id, name), subject:subjects(code, name), division:divisions(id, name, semester:semesters(id, course_id, academic_year_id, name, course:courses(code))), teacher:teachers!timetable_entries_teacher_id_fkey(id, profile:profiles!teachers_profile_id_fkey(full_name)), substitute_teacher:teachers!timetable_entries_substitute_teacher_id_fkey(id, profile:profiles!teachers_profile_id_fkey(full_name)), time_slot:time_slots(*)'
-      );
-
-    if (role === 'teacher' && teacher) {
-      query = query.or(`teacher_id.eq.${teacher.id},substitute_teacher_id.eq.${teacher.id}`);
-    } else if (role === 'student' && student) {
-      query = query.eq('division_id', student.division_id);
-    }
-
-    const { data } = await query;
-    if (data) setEntries(data as TimetableEntry[]);
-    setLoading(false);
-  }, [role, teacher, student, todayDate, selectedDivisionId]);
+  const entries = useMemo(() => ttData?.entries ?? [], [ttData?.entries]);
+  const timeSlots = useMemo(() => ttData?.timeSlots ?? [], [ttData?.timeSlots]);
+  const todaySessions = useMemo(() => ttData?.todaySessions ?? [], [ttData?.todaySessions]);
+  const divisions = useMemo(() => ttData?.divisions ?? [], [ttData?.divisions]);
+  const batches = useMemo(() => ttData?.batches ?? [], [ttData?.batches]);
+  const subjects = useMemo(() => ttData?.subjects ?? [], [ttData?.subjects]);
+  const teachers = useMemo(() => ttData?.teachers ?? [], [ttData?.teachers]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    if (role === 'admin' && !selectedDivisionId && divisions[0]) {
+      setSelectedDivisionId(divisions[0].id);
+    }
+  }, [role, selectedDivisionId, divisions]);
 
   const displayedEntries = useMemo(() => {
     if (role === 'admin' && selectedDivisionId) {
@@ -209,7 +203,8 @@ export function TimetableView({ role }: { role: UserRole }) {
 
     showToast(editing ? 'Timetable updated' : 'Timetable slot added', { variant: 'success' });
     setModalOpen(false);
-    void load();
+    await queryClient.invalidateQueries({ queryKey: ['dashboard', 'timetable'] });
+    void refetch();
   };
 
   return (

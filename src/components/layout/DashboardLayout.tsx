@@ -44,6 +44,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import { prefetchRouteChunk } from '../../lib/prefetch';
+import { apiRequest } from '../../utils/apiClient';
 import { BrandLogo } from '../ui/BrandLogo';
 import { ConnectivityBanner, usePwaInstall } from '../ui/ConnectivityBanner';
 import { CommandPalette } from '../shared/CommandPalette';
@@ -92,6 +93,7 @@ const STUDENT_NAV: NavItem[] = [
 
 const ADMIN_NAV: NavItem[] = [
   { label: 'Overview', to: '/admin/dashboard', icon: LayoutDashboard, end: true },
+  { label: 'System Health', to: '/admin/system-health', icon: Activity },
   { label: 'Security Center', to: '/admin/security-center', icon: ShieldCheck },
   { label: 'Email Studio & Quota', to: '/admin/email-center', icon: Megaphone },
   { label: 'Pending Registrations', to: '/admin/registrations', icon: UserCheck },
@@ -234,18 +236,20 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
   const userId = user?.id ?? null;
 
   useEffect(() => {
-    if (!isSupabaseConfigured || !userId) return;
+    if (!userId) return;
     let active = true;
+    let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+
     const loadUnread = async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      const { count } = await supabase
-        .from('notifications')
-        .select('id', { count: 'exact', head: true })
-        .eq('user_id', userId)
-        .eq('is_read', false);
-      if (active) setUnreadCount(count ?? 0);
+      const res = await apiRequest<{ count?: number }>('/api/dashboard/notifications/unread', { method: 'GET' });
+      if (active && res.ok && typeof res.data?.count === 'number') {
+        setUnreadCount(res.data.count);
+      }
     };
     void loadUnread();
+
+    if (!isSupabaseConfigured) return () => { active = false; };
 
     const channel = supabase
       .channel(`notifications-badge-${userId}`)
@@ -253,13 +257,17 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
         'postgres_changes',
         { event: '*', schema: 'public', table: 'notifications', filter: `user_id=eq.${userId}` },
         () => {
-          void loadUnread();
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => {
+            void loadUnread();
+          }, 500);
         }
       )
       .subscribe();
 
     return () => {
       active = false;
+      if (debounceTimer) clearTimeout(debounceTimer);
       void supabase.removeChannel(channel);
     };
   }, [userId]);

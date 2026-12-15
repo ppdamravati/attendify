@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getServerConfig, getServerDb } from './env';
 import { sha256Hex } from './crypto';
+import { redisConsumeRateLimit } from './redis';
 
 export const SESSION_COOKIE_NAME = 'attendify_sid';
 
@@ -148,6 +149,13 @@ export async function consumeRateLimit(
   windowSeconds: number,
   cooldownSeconds: number
 ): Promise<{ allowed: boolean; attemptCount: number; retryAfterSeconds: number }> {
+  // Primary distributed limiter: Upstash Redis (8-35ms vs 300ms DB, protects shared Wi-Fi concurrency)
+  const redisRes = await redisConsumeRateLimit(bucketKey, maxAttempts, windowSeconds, cooldownSeconds);
+  if (redisRes) {
+    return redisRes;
+  }
+
+  // Automatic security-preserving fallback to PostgreSQL auth_rate_limits if Redis is unavailable
   const db = getServerDb();
   const now = new Date();
 

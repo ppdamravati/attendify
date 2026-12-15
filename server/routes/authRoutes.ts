@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
-import { getCachedInstitutionSettings, getServerConfig, getServerDb } from '../lib/env';
+import { getServerConfig, getServerDb } from '../lib/env';
+import { getInstitutionSettingsWithRedis, redisPeekRateBuckets } from '../lib/redis';
 import {
   createTotpSetup,
   decryptMfaSecret,
@@ -124,7 +125,7 @@ export async function handleAuthRoute(
     const db = getServerDb();
     const [session, settings] = await Promise.all([
       getSessionFromRequest(req, { allowRestricted: true }),
-      getCachedInstitutionSettings(),
+      getInstitutionSettingsWithRedis(),
     ]);
     if (!session) {
       return sendJson(res, 200, { authenticated: false, restricted: false, settings }), true;
@@ -590,25 +591,43 @@ export async function handleAuthRoute(
     const failBucketKey = `login_fail5:${emailHash}`;
     const now = new Date();
 
-    // Roundtrip 1: fetch rate-limit rows + profile (with embedded auth_credentials & mfa_totp_factors) + cached settings
-    const [rateRes, profileRes, settings] = await Promise.all([
-      db
-        .from('auth_rate_limits')
-        .select('bucket_key, attempt_count, window_start, blocked_until')
-        .in('bucket_key', [ipBucketKey, failBucketKey]),
+    // Roundtrip 1: peek Redis rate buckets (or DB fallback) + embedded profile + L2 cached settings
+    const [redisCounts, profileRes, settings] = await Promise.all([
+      redisPeekRateBuckets([ipBucketKey, failBucketKey]),
       db
         .from('profiles')
         .select('*, auth_credentials(password_hash, hash_algorithm), mfa_totp_factors(id, verified_at)')
         .eq('email', email)
         .maybeSingle(),
-      getCachedInstitutionSettings(),
+      getInstitutionSettingsWithRedis(),
     ]);
 
-    const rateRows = rateRes.data ?? [];
-    const ipRow = rateRows.find((r) => r.bucket_key === ipBucketKey);
-    const failRow = rateRows.find((r) => r.bucket_key === failBucketKey);
-    const ipBlocked = Boolean(ipRow?.blocked_until && new Date(ipRow.blocked_until) > now);
-    const failBlocked = Boolean(failRow?.blocked_until && new Date(failRow.blocked_until) > now);
+    let recentFailCount = 0;
+    let recentIpCount = 0;
+    let ipBlocked = false;
+    let failBlocked = false;
+
+    if (redisCounts !== null) {
+      recentIpCount = redisCounts[ipBucketKey] ?? 0;
+      recentFailCount = redisCounts[failBucketKey] ?? 0;
+      // Shared college Wi-Fi supports 350 attempts/15min per NAT IP; strict 5/15min per account
+      ipBlocked = recentIpCount > 350;
+      failBlocked = recentFailCount > 5;
+    } else {
+      const rateRes = await db
+        .from('auth_rate_limits')
+        .select('bucket_key, attempt_count, window_start, blocked_until')
+        .in('bucket_key', [ipBucketKey, failBucketKey]);
+      const rateRows = rateRes.data ?? [];
+      const ipRow = rateRows.find((r) => r.bucket_key === ipBucketKey);
+      const failRow = rateRows.find((r) => r.bucket_key === failBucketKey);
+      ipBlocked = Boolean(ipRow?.blocked_until && new Date(ipRow.blocked_until) > now);
+      failBlocked = Boolean(failRow?.blocked_until && new Date(failRow.blocked_until) > now);
+      const recentIpWindow = ipRow ? (now.getTime() - new Date(ipRow.window_start).getTime()) / 1000 <= 900 : false;
+      const recentFailWindow = failRow ? (now.getTime() - new Date(failRow.window_start).getTime()) / 1000 <= 900 : false;
+      recentFailCount = recentFailWindow ? Number(failRow?.attempt_count ?? 0) : 0;
+      recentIpCount = recentIpWindow ? Number(ipRow?.attempt_count ?? 0) : 0;
+    }
 
     if (ipBlocked || failBlocked) {
       return sendJson(res, 429, {
@@ -617,12 +636,7 @@ export async function handleAuthRoute(
       }), true;
     }
 
-    const recentIpWindow = ipRow ? (now.getTime() - new Date(ipRow.window_start).getTime()) / 1000 <= 900 : false;
-    const recentFailWindow = failRow ? (now.getTime() - new Date(failRow.window_start).getTime()) / 1000 <= 900 : false;
-    const recentFailCount = recentFailWindow ? Number(failRow?.attempt_count ?? 0) : 0;
-    const recentIpCount = recentIpWindow ? Number(ipRow?.attempt_count ?? 0) : 0;
-
-    if (recentFailCount >= 4 || recentIpCount >= 12) {
+    if (recentFailCount >= 4 || recentIpCount >= 200) {
       const turnstile = await verifyTurnstileServer(parsed.data.turnstileToken, req);
       if (!turnstile.verified) {
         return sendJson(res, 400, { error: turnstile.error, captchaRequired: true }), true;
@@ -649,7 +663,7 @@ export async function handleAuthRoute(
       );
       runInBackground(async () => {
         await Promise.all([
-          consumeRateLimit(ipBucketKey, 25, 900, 300),
+          consumeRateLimit(ipBucketKey, 350, 900, 300),
           consumeRateLimit(failBucketKey, 5, 900, 120),
           logSecurityEvent({
             actorEmail: email,
@@ -723,7 +737,7 @@ export async function handleAuthRoute(
     if (!passwordValid) {
       const [failBucket] = await Promise.all([
         consumeRateLimit(failBucketKey, 5, 900, 120),
-        consumeRateLimit(ipBucketKey, 25, 900, 300),
+        consumeRateLimit(ipBucketKey, 350, 900, 300),
       ]);
 
       runInBackground(async () => {

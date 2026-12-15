@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
 import { ArrowLeft, CalendarDays, GitPullRequest, TrendingUp } from 'lucide-react';
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { supabase } from '../../lib/supabase';
+import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
 import { CardSkeleton, PageSkeleton } from '../../components/ui/Skeleton';
 import { EmptyState } from '../../components/ui/EmptyState';
@@ -19,21 +21,23 @@ import type { AttendanceRecord, StudentSubjectStat, TimetableEntry } from '../..
 
 export function StudentSubjectsPage() {
   const { student, settings } = useAuth();
-  const [stats, setStats] = useState<StudentSubjectStat[]>([]);
-  const [loading, setLoading] = useState(true);
 
   const minThreshold = settings?.min_attendance_percentage ?? 75;
   const warningThreshold = settings?.warning_threshold_percentage ?? 80;
 
-  useEffect(() => {
-    if (!student) return;
-    supabase
-      .rpc('get_student_subject_stats', { p_student_id: student.id })
-      .then(({ data }) => {
-        if (data) setStats(data as StudentSubjectStat[]);
-        setLoading(false);
-      });
-  }, [student]);
+  const { data: stats = [], isLoading: loading } = useQuery<StudentSubjectStat[]>({
+    queryKey: ['student', 'subjects', student?.id ?? 'anon'],
+    enabled: Boolean(student?.id),
+    staleTime: 60_000,
+    queryFn: async () => {
+      const res = await apiRequest<{ subjects: StudentSubjectStat[] }>('/api/dashboard/student/subjects', { method: 'GET' });
+      if (!res.ok || !res.data) {
+        const { data } = await supabase.rpc('get_student_subject_stats', { p_student_id: student!.id });
+        return (data as StudentSubjectStat[] | null) ?? [];
+      }
+      return res.data.subjects;
+    },
+  });
 
   return (
     <div className="space-y-6">

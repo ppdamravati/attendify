@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { BookOpen, ArrowUpDown, CheckCircle2, ClipboardCheck, Clock, RotateCcw, Save, Search, ShieldCheck, Trash2, Undo2, Users, WifiOff, XCircle } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
+import { attendifyQueryClient } from '../../lib/queryClient';
 import { useAuth } from '../../contexts/AuthContext';
 import { useConnectivity } from '../../contexts/ConnectivityContext';
 import { useToast } from '../../contexts/ToastContext';
@@ -627,6 +628,10 @@ export function TakeAttendancePage() {
     if (localDraftKey) localStorage.removeItem(localDraftKey);
     setHasUnsavedChanges(false);
     setConfirmOpen(false);
+    await Promise.all([
+      attendifyQueryClient.invalidateQueries({ queryKey: ['dashboard'] }),
+      attendifyQueryClient.invalidateQueries({ queryKey: ['student'] }),
+    ]);
     showToast('Attendance submitted permanently', {
       message: `${counts.present} Present, ${counts.late} Late, ${counts.absent} Absent.`,
       variant: 'success',

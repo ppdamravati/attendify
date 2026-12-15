@@ -43,6 +43,7 @@ const StudentQrCheckinPage = lazy(() => import('../pages/student/StudentEligibil
 
 const AdminOverviewPage = lazy(() => import('../pages/admin/AdminOverviewPage').then((m) => ({ default: m.AdminOverviewPage })));
 const AdminSecurityCenterPage = lazy(() => import('../pages/admin/AdminSecurityCenterPage').then((m) => ({ default: m.AdminSecurityCenterPage })));
+const AdminSystemHealthPage = lazy(() => import('../pages/admin/AdminSystemHealthPage').then((m) => ({ default: m.AdminSystemHealthPage })));
 const AdminEmailCenterPage = lazy(() => import('../pages/admin/AdminEmailCenterPage').then((m) => ({ default: m.AdminEmailCenterPage })));
 const AdminPendingRegistrationsPage = lazy(() => import('../pages/admin/AdminPendingRegistrationsPage').then((m) => ({ default: m.AdminPendingRegistrationsPage })));
 const AdminStudentsPage = lazy(() => import('../pages/admin/AdminStudentsPage').then((m) => ({ default: m.AdminStudentsPage })));
@@ -150,6 +151,7 @@ export function AppRoutes() {
         <Route path="/admin" element={<Navigate to="/admin/dashboard" replace />} />
         <Route element={<ProtectedRoute allowedRoles={['admin']} />}>
           <Route path="/admin/dashboard" element={<AdminOverviewPage />} />
+          <Route path="/admin/system-health" element={<AdminSystemHealthPage />} />
           <Route path="/admin/security-center" element={<AdminSecurityCenterPage />} />
           <Route path="/admin/email-center" element={<AdminEmailCenterPage />} />
           <Route path="/admin/registrations" element={<AdminPendingRegistrationsPage />} />

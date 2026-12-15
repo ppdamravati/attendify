@@ -1,6 +1,12 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getServerConfig, getServerDb, invalidateInstitutionSettingsCache } from '../lib/env';
 import { readJsonBody, sendJson } from '../lib/http';
+import {
+  invalidateAttendanceMutationCaches,
+  invalidateInstitutionSettingsRedisCache,
+  invalidateNotificationUnreadCache,
+  invalidateTimetableCaches,
+} from '../lib/redis';
 import { getSessionFromRequest, verifyCsrfHeader } from '../services/sessions';
 
 const HARD_BLOCKED_TABLES = new Set([
@@ -94,7 +100,10 @@ export async function handleRestGateway(
       invalidateInstitutionSettingsCache();
     }
 
-    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res);
+    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res, {
+      targetName,
+      userId: session.userId,
+    });
   }
 
   // Student least-privilege isolation
@@ -117,7 +126,11 @@ export async function handleRestGateway(
         return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, safePayload, preferHeader, res);
       }
       if (['student_qr_checkin'].includes(targetName)) {
-        return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res);
+        return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res, {
+          targetName,
+          userId: session.userId,
+          studentId: st.id,
+        });
       }
       return sendJson(res, 403, { error: 'Unauthorized RPC for student role.' }), true;
     }
@@ -146,16 +159,27 @@ export async function handleRestGateway(
       const safeBody = Array.isArray(payload)
         ? payload.map((row) => ({ ...(row as Record<string, unknown>), student_id: st.id }))
         : { ...(payload as Record<string, unknown>), student_id: st.id };
-      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, safeBody, preferHeader, res);
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, safeBody, preferHeader, res, {
+        targetName,
+        userId: session.userId,
+        studentId: st.id,
+      });
     }
     if (targetName === 'leave_applications' && method === 'PATCH') {
       parsedUrl.searchParams.set('student_id', `eq.${st.id}`);
       const safePatch = { status: 'cancelled' };
-      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, safePatch, preferHeader, res);
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, safePatch, preferHeader, res, {
+        targetName,
+        userId: session.userId,
+        studentId: st.id,
+      });
     }
     if (targetName === 'notifications' && method === 'PATCH') {
       parsedUrl.searchParams.set('user_id', `eq.${session.userId}`);
-      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res);
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res, {
+        targetName,
+        userId: session.userId,
+      });
     }
     if (targetName === 'profiles' && method === 'PATCH' && payload && typeof payload === 'object') {
       const p = payload as Record<string, unknown>;
@@ -184,10 +208,93 @@ export async function handleRestGateway(
       parsedUrl.searchParams.set('id', `eq.${session.userId}`);
       return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, safePatch, preferHeader, res);
     }
-    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res);
+    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res, {
+      targetName,
+      userId: session.userId,
+    });
   }
 
   return sendJson(res, 403, { error: 'Forbidden' }), true;
+}
+
+async function runPostCommitInvalidation(
+  ctx: { targetName?: string; userId?: string; studentId?: string } | undefined,
+  method: string,
+  payload: unknown
+): Promise<void> {
+  if (!ctx?.targetName || method === 'GET' || method === 'HEAD') return;
+  const target = ctx.targetName;
+  const db = getServerDb();
+
+  try {
+    if (target === 'institution_settings') {
+      await invalidateInstitutionSettingsRedisCache();
+      return;
+    }
+
+    if (target === 'notifications' && ctx.userId) {
+      await invalidateNotificationUnreadCache(ctx.userId);
+      return;
+    }
+
+    if (['timetable_entries', 'time_slots', 'subjects', 'divisions', 'batches', 'academic_calendar', 'announcements'].includes(target)) {
+      await Promise.all([
+        invalidateTimetableCaches(),
+        invalidateAttendanceMutationCaches({ studentIds: [], teacherId: null }),
+      ]);
+      return;
+    }
+
+    if (
+      [
+        'submit_attendance_atomic',
+        'update_session_attendance_within_window',
+        'review_attendance_correction',
+        'submit_teacher_correction',
+        'review_leave_application',
+        'student_qr_checkin',
+        'attendance_records',
+        'attendance_sessions',
+        'attendance_corrections',
+        'leave_applications',
+        'attendance_drafts',
+      ].includes(target)
+    ) {
+      const studentIds = new Set<string>();
+      if (ctx.studentId) studentIds.add(ctx.studentId);
+
+      const pObj = payload && typeof payload === 'object' && !Array.isArray(payload) ? (payload as Record<string, unknown>) : null;
+      if (pObj) {
+        if (typeof pObj.p_student_id === 'string') studentIds.add(pObj.p_student_id);
+        if (typeof pObj.student_id === 'string') studentIds.add(pObj.student_id);
+        if (Array.isArray(pObj.p_records)) {
+          for (const rec of pObj.p_records) {
+            if (rec && typeof rec === 'object' && typeof (rec as Record<string, unknown>).student_id === 'string') {
+              studentIds.add((rec as Record<string, unknown>).student_id as string);
+            }
+          }
+        }
+        const sessionId = (pObj.p_session_id || pObj.session_id) as string | undefined;
+        if (sessionId && studentIds.size === 0) {
+          const { data: recs } = await db.from('attendance_records').select('student_id').eq('session_id', sessionId).limit(300);
+          (recs ?? []).forEach((r) => studentIds.add(r.student_id));
+        }
+      }
+
+      let teacherId: string | null = null;
+      if (ctx.userId) {
+        const { data: tRow } = await db.from('teachers').select('id').eq('profile_id', ctx.userId).maybeSingle();
+        teacherId = tRow?.id ?? null;
+      }
+
+      await invalidateAttendanceMutationCaches({
+        studentIds: [...studentIds],
+        teacherId,
+      });
+    }
+  } catch {
+    // Non-fatal: cache TTL bounds eventual consistency if Redis is temporarily unavailable
+  }
 }
 
 async function forwardRest(
@@ -197,7 +304,8 @@ async function forwardRest(
   pathAndQuery: string,
   payload: unknown,
   preferHeader: string | undefined,
-  res: ServerResponse
+  res: ServerResponse,
+  mutationCtx?: { targetName?: string; userId?: string; studentId?: string }
 ): Promise<boolean> {
   const headers: Record<string, string> = {
     apikey: secretKey,
@@ -213,6 +321,10 @@ async function forwardRest(
     headers,
     body: payload !== undefined && method !== 'GET' && method !== 'HEAD' ? JSON.stringify(payload) : undefined,
   });
+
+  if (upstream.ok && method !== 'GET' && method !== 'HEAD' && mutationCtx) {
+    await runPostCommitInvalidation(mutationCtx, method, payload);
+  }
 
   const text = await upstream.text();
   res.statusCode = upstream.status;
