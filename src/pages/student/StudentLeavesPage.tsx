@@ -7,6 +7,7 @@ import { Modal } from '../../components/ui/Modal';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { TableSkeleton } from '../../components/ui/Skeleton';
 import { EmptyState } from '../../components/ui/EmptyState';
+import { DocumentLinkButton, FileUploadField } from '../../components/ui/FileUploadField';
 import { formatDateDisplay, getTodayInKolkata } from '../../utils/attendance';
 import type { LeaveApplication, LeaveType } from '../../types/database';
 
@@ -126,11 +127,7 @@ export function StudentLeavesPage() {
                 )}
               </div>
               <div className="flex items-center gap-3 shrink-0">
-                {l.document_url && (
-                  <a href={l.document_url} target="_blank" rel="noreferrer" className="text-xs font-semibold text-[#4F46E5] hover:underline">
-                    Document &rarr;
-                  </a>
-                )}
+                {l.document_url && <DocumentLinkButton value={l.document_url} label="Document" />}
                 {l.status === 'pending' && (
                   <button
                     type="button"
@@ -184,16 +181,14 @@ export function StudentLeavesPage() {
               className="input-field"
             />
           </div>
-          <div>
-            <label className="block text-xs font-semibold mb-1">Supporting Document Link (Optional)</label>
-            <input
-              type="url"
-              value={form.document_url}
-              onChange={(e) => setForm((f) => ({ ...f, document_url: e.target.value }))}
-              placeholder="https://... (medical certificate / event letter)"
-              className="input-field"
-            />
-          </div>
+          <FileUploadField
+            label="Supporting Document (Optional)"
+            value={form.document_url}
+            onChange={(url) => setForm((f) => ({ ...f, document_url: url }))}
+            kind="private-doc"
+            folder="leaves"
+            helperText="Upload medical certificate or event letter (PDF, PNG, JPG up to 5 MB)"
+          />
           <div className="flex justify-end gap-2">
             <button type="button" onClick={() => setModalOpen(false)} className="btn-secondary">Cancel</button>
             <button type="submit" disabled={saving} className="btn-primary">{saving ? 'Submitting...' : 'Submit Application'}</button>

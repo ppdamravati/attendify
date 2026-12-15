@@ -6,7 +6,6 @@ import {
   CreditCard,
   DatabaseBackup,
   Download,
-  FileText,
   IndianRupee,
   Megaphone,
   Plus,
@@ -23,6 +22,7 @@ import { Modal } from '../../components/ui/Modal';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { TableSkeleton } from '../../components/ui/Skeleton';
 import { EmptyState } from '../../components/ui/EmptyState';
+import { DocumentLinkButton } from '../../components/ui/FileUploadField';
 import { calculateFineFromPolicy } from '../../utils/intelligence';
 import { exportToExcel } from '../../utils/export';
 import { formatDateDisplay } from '../../utils/attendance';
@@ -997,11 +997,7 @@ export function AdminLeavesPage() {
                   <StatusBadge status={l.status} />
                 </div>
                 <p className="text-sm">{l.reason}</p>
-                {l.document_url && (
-                  <a href={l.document_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-xs font-semibold text-[#4F46E5] hover:underline">
-                    <FileText className="w-3.5 h-3.5" /> Supporting Document
-                  </a>
-                )}
+                {l.document_url && <DocumentLinkButton value={l.document_url} label="Supporting Document" />}
                 {actionable && (
                   <div className="flex flex-wrap gap-2 pt-2">
                     <input

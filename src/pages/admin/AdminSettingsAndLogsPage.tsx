@@ -6,6 +6,7 @@ import { useToast } from '../../contexts/ToastContext';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { TableSkeleton } from '../../components/ui/Skeleton';
 import { EmptyState } from '../../components/ui/EmptyState';
+import { FileUploadField } from '../../components/ui/FileUploadField';
 import type {
   ActivityLog,
   ApprovedLeavePolicy,
@@ -129,17 +130,14 @@ export function AdminSettingsPage() {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <label className="block text-xs font-semibold mb-1.5">Institution Logo URL (Optional)</label>
-            <input
-              type="url"
-              value={settings.logo_url ?? ''}
-              onChange={(e) => setSettings((s) => (s ? { ...s, logo_url: e.target.value } : s))}
-              placeholder="https://..."
-              className="input-field"
-            />
-          </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-start">
+          <FileUploadField
+            label="Institution Logo (Optional)"
+            value={settings.logo_url ?? ''}
+            onChange={(url) => setSettings((s) => (s ? { ...s, logo_url: url } : s))}
+            kind="public-image"
+            folder="branding"
+          />
           <div>
             <label className="block text-xs font-semibold mb-1.5">Default Timezone</label>
             <input

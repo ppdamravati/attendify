@@ -6,6 +6,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { Modal } from '../../components/ui/Modal';
 import { StatusBadge } from '../../components/ui/StatusBadge';
+import { DocumentLinkButton } from '../../components/ui/FileUploadField';
 import { TableSkeleton } from '../../components/ui/Skeleton';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { formatDateDisplay, formatTime12h } from '../../utils/attendance';
@@ -866,11 +867,7 @@ export function TeacherCorrectionsPage() {
                     <StatusBadge status={c.updated_status} />
                   </div>
                   <p className="text-xs text-[#0F172A] dark:text-[#FAFAFA]">Reason: {c.reason}</p>
-                  {c.evidence_url && (
-                    <a href={c.evidence_url} target="_blank" rel="noreferrer" className="text-xs text-[#4F46E5] hover:underline">
-                      View supporting document &rarr;
-                    </a>
-                  )}
+                  {c.evidence_url && <DocumentLinkButton value={c.evidence_url} label="View supporting document" />}
                 </div>
 
                 {canReview && (

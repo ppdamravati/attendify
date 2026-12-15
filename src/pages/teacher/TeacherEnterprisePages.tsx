@@ -4,7 +4,6 @@ import {
   BarChart3,
   CheckCircle2,
   Clock,
-  FileText,
   QrCode,
   RefreshCw,
   ShieldAlert,
@@ -28,6 +27,7 @@ import { EmptyState } from '../../components/ui/EmptyState';
 import { TableSkeleton } from '../../components/ui/Skeleton';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { Modal } from '../../components/ui/Modal';
+import { DocumentLinkButton } from '../../components/ui/FileUploadField';
 import {
   calculateAttendancePercentage,
   formatDateDisplay,
@@ -485,16 +485,7 @@ export function TeacherLeavesPage() {
 
                 <p className="text-sm">{l.reason}</p>
 
-                {l.document_url && (
-                  <a
-                    href={l.document_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#4F46E5] hover:underline"
-                  >
-                    <FileText className="w-3.5 h-3.5" /> View Supporting Document
-                  </a>
-                )}
+                {l.document_url && <DocumentLinkButton value={l.document_url} label="View Supporting Document" />}
 
                 {canAct && (
                   <div className="flex flex-col sm:flex-row gap-2 pt-2">

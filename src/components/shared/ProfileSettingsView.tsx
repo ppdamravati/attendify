@@ -6,6 +6,7 @@ import { useTheme, type ThemeMode } from '../../contexts/ThemeContext';
 import { useToast } from '../../contexts/ToastContext';
 import { Modal } from '../ui/Modal';
 import { StatusBadge } from '../ui/StatusBadge';
+import { FileUploadField } from '../ui/FileUploadField';
 import type { LoginHistoryItem, NotificationPreferences } from '../../types/database';
 
 export function ProfileView() {
@@ -138,15 +139,18 @@ export function ProfileView() {
             <label className="block text-xs font-semibold mb-1.5">Full Name</label>
             <input type="text" required value={fullName} onChange={(e) => setFullName(e.target.value)} className="input-field" />
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-start">
             <div>
               <label className="block text-xs font-semibold mb-1.5">Phone Number (Optional)</label>
               <input type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} className="input-field" />
             </div>
-            <div>
-              <label className="block text-xs font-semibold mb-1.5">Profile Photo URL (Optional)</label>
-              <input type="url" value={avatarUrl} onChange={(e) => setAvatarUrl(e.target.value)} placeholder="https://..." className="input-field" />
-            </div>
+            <FileUploadField
+              label="Profile Photo (Optional)"
+              value={avatarUrl}
+              onChange={setAvatarUrl}
+              kind="public-image"
+              folder="avatars"
+            />
           </div>
           <button type="submit" disabled={saving} className="btn-primary">
             <Save className="w-4 h-4" /> {saving ? 'Saving...' : 'Save Profile'}

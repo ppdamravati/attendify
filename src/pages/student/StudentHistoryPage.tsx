@@ -7,6 +7,7 @@ import { Modal } from '../../components/ui/Modal';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { TableSkeleton } from '../../components/ui/Skeleton';
 import { EmptyState } from '../../components/ui/EmptyState';
+import { FileUploadField } from '../../components/ui/FileUploadField';
 import { formatDateDisplay, formatTime12h, getTodayInKolkata } from '../../utils/attendance';
 import type { AttendanceCorrection, AttendanceRecord, AttendanceStatus } from '../../types/database';
 
@@ -382,16 +383,14 @@ export function StudentHistoryPage() {
               className="input-field"
             />
           </div>
-          <div>
-            <label className="block text-xs font-semibold mb-1">Supporting Document Link (Optional)</label>
-            <input
-              type="url"
-              value={evidenceUrl}
-              onChange={(e) => setEvidenceUrl(e.target.value)}
-              placeholder="https://... (optional medical/event approval link)"
-              className="input-field"
-            />
-          </div>
+          <FileUploadField
+            label="Supporting Evidence File (Optional)"
+            value={evidenceUrl}
+            onChange={setEvidenceUrl}
+            kind="private-doc"
+            folder="evidence"
+            helperText="Upload medical/event proof (PDF, PNG, JPG up to 5 MB)"
+          />
           <div className="flex justify-end gap-2">
             <button type="button" onClick={() => setCorrRecord(null)} className="btn-secondary">Cancel</button>
             <button type="submit" disabled={submitting} className="btn-primary">

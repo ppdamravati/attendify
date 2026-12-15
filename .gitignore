@@ -29,3 +29,7 @@ Thumbs.db
 
 # Coverage & Test artifacts
 coverage
+
+# Hide database SQL migrations, seed data & DB functions from GitHub
+supabase/
+*.sql
