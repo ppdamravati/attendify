@@ -166,6 +166,38 @@ export async function invokeEdgeFunction<T = Record<string, unknown>>(
 
 export const TAB_SESSION_STORAGE_KEY = 'attendify-tab-session-active';
 export const PERSIST_SESSION_STORAGE_KEY = 'attendify-persist-across-close';
+export const CHUNK_RELOAD_GUARD_KEY = 'attendify-chunk-reload-attempted';
+
+export function isChunkLoadFailure(errorMessage: string): boolean {
+  const m = errorMessage.toLowerCase();
+  return (
+    m.includes('failed to fetch dynamically imported module') ||
+    m.includes('importing a module script failed') ||
+    m.includes('expected a javascript-or-wasm module script') ||
+    m.includes('loading chunk') ||
+    m.includes('chunkloaderror')
+  );
+}
+
+export function clearCachesAndReloadApp(): void {
+  const doReload = () => window.location.reload();
+  const clearSw =
+    typeof navigator !== 'undefined' && 'serviceWorker' in navigator
+      ? navigator.serviceWorker
+          .getRegistrations()
+          .then((regs) => Promise.all(regs.map((r) => r.update())))
+          .catch(() => undefined)
+      : Promise.resolve();
+  const clearBuckets =
+    typeof caches !== 'undefined'
+      ? caches
+          .keys()
+          .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+          .catch(() => undefined)
+      : Promise.resolve();
+
+  void Promise.all([clearSw, clearBuckets]).finally(doReload);
+}
 
 /**
  * Deletes browser CacheStorage caches created by runtime/API/app layers.

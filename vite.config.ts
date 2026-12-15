@@ -72,7 +72,7 @@ export default defineConfig({
         skipWaiting: true,
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
         navigateFallback: '/index.html',
-        navigateFallbackDenylist: [/^\/api\//, /^\/functions\//],
+        navigateFallbackDenylist: [/^\/api\//, /^\/functions\//, /^\/assets\//, /\.[a-zA-Z0-9]+$/],
         // Security: Never cache API routes, auth cookies, tokens, or private student records
         runtimeCaching: [
           {

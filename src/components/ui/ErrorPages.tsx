@@ -1,6 +1,7 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, ArrowLeft, Lock, RefreshCw, SearchX, WifiOff } from 'lucide-react';
+import { CHUNK_RELOAD_GUARD_KEY, clearCachesAndReloadApp, isChunkLoadFailure } from '../../utils/security';
 import { BrandLogo } from './BrandLogo';
 
 export function NotFoundPage() {
@@ -91,20 +92,40 @@ export class AppErrorBoundary extends React.Component<{ children: React.ReactNod
     return { hasError: true, errorMessage: error.message || 'An unexpected error occurred.' };
   }
 
+  componentDidCatch(error: Error): void {
+    const msg = error?.message || '';
+    if (typeof window !== 'undefined' && isChunkLoadFailure(msg) && !sessionStorage.getItem(CHUNK_RELOAD_GUARD_KEY)) {
+      sessionStorage.setItem(CHUNK_RELOAD_GUARD_KEY, '1');
+      clearCachesAndReloadApp();
+    }
+  }
+
   render() {
     if (this.state.hasError) {
+      const chunkMismatch = isChunkLoadFailure(this.state.errorMessage);
       return (
         <div className="min-h-screen flex items-center justify-center p-6 bg-[#F8FAFC] dark:bg-[#09090B]">
           <div className="card-surface max-w-md w-full p-8 text-center space-y-4">
             <div className="w-14 h-14 mx-auto rounded-xl bg-red-50 dark:bg-red-950/50 text-[#DC2626] flex items-center justify-center">
               <AlertTriangle className="w-7 h-7" />
             </div>
-            <p className="text-xs font-bold uppercase tracking-widest text-[#DC2626]">500 Application Error</p>
-            <h1 className="text-xl font-bold">Something went wrong</h1>
-            <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">{this.state.errorMessage}</p>
+            <p className="text-xs font-bold uppercase tracking-widest text-[#DC2626]">
+              {chunkMismatch ? 'Application Updated' : '500 Application Error'}
+            </p>
+            <h1 className="text-xl font-bold">
+              {chunkMismatch ? 'A newer version of Attendify is available' : 'Something went wrong'}
+            </h1>
+            <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">
+              {chunkMismatch
+                ? 'Your cached browser files were out of date after a recent update. Click below to load the latest version.'
+                : this.state.errorMessage}
+            </p>
             <button
               type="button"
-              onClick={() => window.location.reload()}
+              onClick={() => {
+                sessionStorage.removeItem(CHUNK_RELOAD_GUARD_KEY);
+                clearCachesAndReloadApp();
+              }}
               className="btn-primary inline-flex"
             >
               <RefreshCw className="w-4 h-4" />

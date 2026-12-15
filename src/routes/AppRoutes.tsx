@@ -1,83 +1,103 @@
-import { Suspense, lazy } from 'react';
+import { Suspense, lazy, type ComponentType } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { ProtectedRoute } from '../components/routes/ProtectedRoute';
 import { BrandedLoader } from '../components/ui/BrandLogo';
 import { ForbiddenPage, NotFoundPage } from '../components/ui/ErrorPages';
+import { CHUNK_RELOAD_GUARD_KEY, clearCachesAndReloadApp, isChunkLoadFailure } from '../utils/security';
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function lazyWithRetry<T extends ComponentType<any>>(
+  factory: () => Promise<{ default: T }>
+) {
+  return lazy(async () => {
+    try {
+      return await factory();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (typeof window !== 'undefined' && isChunkLoadFailure(msg) && !sessionStorage.getItem(CHUNK_RELOAD_GUARD_KEY)) {
+        sessionStorage.setItem(CHUNK_RELOAD_GUARD_KEY, '1');
+        clearCachesAndReloadApp();
+        return new Promise<{ default: T }>(() => undefined);
+      }
+      throw err;
+    }
+  });
+}
 
 // Route-level code splitting for fast mobile loads
-const LandingPage = lazy(() => import('../pages/LandingPage').then((m) => ({ default: m.LandingPage })));
-const LoginPage = lazy(() => import('../pages/auth/LoginPage').then((m) => ({ default: m.LoginPage })));
-const StudentRegisterPage = lazy(() => import('../pages/auth/StudentRegisterPage').then((m) => ({ default: m.StudentRegisterPage })));
-const TeacherInvitePage = lazy(() => import('../pages/auth/TeacherInvitePage').then((m) => ({ default: m.TeacherInvitePage })));
-const AccountPendingPage = lazy(() => import('../pages/auth/AccountStatusPages').then((m) => ({ default: m.AccountPendingPage })));
-const AccountRestrictedPage = lazy(() => import('../pages/auth/AccountStatusPages').then((m) => ({ default: m.AccountRestrictedPage })));
-const ForgotPasswordPage = lazy(() => import('../pages/auth/PasswordPages').then((m) => ({ default: m.ForgotPasswordPage })));
-const ResetPasswordPage = lazy(() => import('../pages/auth/PasswordPages').then((m) => ({ default: m.ResetPasswordPage })));
+const LandingPage = lazyWithRetry(() => import('../pages/LandingPage').then((m) => ({ default: m.LandingPage })));
+const LoginPage = lazyWithRetry(() => import('../pages/auth/LoginPage').then((m) => ({ default: m.LoginPage })));
+const StudentRegisterPage = lazyWithRetry(() => import('../pages/auth/StudentRegisterPage').then((m) => ({ default: m.StudentRegisterPage })));
+const TeacherInvitePage = lazyWithRetry(() => import('../pages/auth/TeacherInvitePage').then((m) => ({ default: m.TeacherInvitePage })));
+const AccountPendingPage = lazyWithRetry(() => import('../pages/auth/AccountStatusPages').then((m) => ({ default: m.AccountPendingPage })));
+const AccountRestrictedPage = lazyWithRetry(() => import('../pages/auth/AccountStatusPages').then((m) => ({ default: m.AccountRestrictedPage })));
+const ForgotPasswordPage = lazyWithRetry(() => import('../pages/auth/PasswordPages').then((m) => ({ default: m.ForgotPasswordPage })));
+const ResetPasswordPage = lazyWithRetry(() => import('../pages/auth/PasswordPages').then((m) => ({ default: m.ResetPasswordPage })));
 
-const PrivacyPage = lazy(() => import('../pages/InfoPages').then((m) => ({ default: m.PrivacyPage })));
-const TermsPage = lazy(() => import('../pages/InfoPages').then((m) => ({ default: m.TermsPage })));
-const HelpCenterPage = lazy(() => import('../pages/InfoPages').then((m) => ({ default: m.HelpCenterPage })));
-const ContactPage = lazy(() => import('../pages/InfoPages').then((m) => ({ default: m.ContactPage })));
+const PrivacyPage = lazyWithRetry(() => import('../pages/InfoPages').then((m) => ({ default: m.PrivacyPage })));
+const TermsPage = lazyWithRetry(() => import('../pages/InfoPages').then((m) => ({ default: m.TermsPage })));
+const HelpCenterPage = lazyWithRetry(() => import('../pages/InfoPages').then((m) => ({ default: m.HelpCenterPage })));
+const ContactPage = lazyWithRetry(() => import('../pages/InfoPages').then((m) => ({ default: m.ContactPage })));
 
-const TeacherOverviewPage = lazy(() => import('../pages/teacher/TeacherOverviewPage').then((m) => ({ default: m.TeacherOverviewPage })));
-const TakeAttendancePage = lazy(() => import('../pages/teacher/TakeAttendancePage').then((m) => ({ default: m.TakeAttendancePage })));
-const TeacherSubjectsPage = lazy(() => import('../pages/teacher/TeacherModulesPage').then((m) => ({ default: m.TeacherSubjectsPage })));
-const TeacherClassesPage = lazy(() => import('../pages/teacher/TeacherModulesPage').then((m) => ({ default: m.TeacherClassesPage })));
-const TeacherHistoryPage = lazy(() => import('../pages/teacher/TeacherModulesPage').then((m) => ({ default: m.TeacherHistoryPage })));
-const TeacherCorrectionsPage = lazy(() => import('../pages/teacher/TeacherModulesPage').then((m) => ({ default: m.TeacherCorrectionsPage })));
-const TeacherAnalyticsPage = lazy(() => import('../pages/teacher/TeacherEnterprisePages').then((m) => ({ default: m.TeacherAnalyticsPage })));
-const TeacherLeavesPage = lazy(() => import('../pages/teacher/TeacherEnterprisePages').then((m) => ({ default: m.TeacherLeavesPage })));
-const TeacherQrAttendancePage = lazy(() => import('../pages/teacher/TeacherEnterprisePages').then((m) => ({ default: m.TeacherQrAttendancePage })));
+const TeacherOverviewPage = lazyWithRetry(() => import('../pages/teacher/TeacherOverviewPage').then((m) => ({ default: m.TeacherOverviewPage })));
+const TakeAttendancePage = lazyWithRetry(() => import('../pages/teacher/TakeAttendancePage').then((m) => ({ default: m.TakeAttendancePage })));
+const TeacherSubjectsPage = lazyWithRetry(() => import('../pages/teacher/TeacherModulesPage').then((m) => ({ default: m.TeacherSubjectsPage })));
+const TeacherClassesPage = lazyWithRetry(() => import('../pages/teacher/TeacherModulesPage').then((m) => ({ default: m.TeacherClassesPage })));
+const TeacherHistoryPage = lazyWithRetry(() => import('../pages/teacher/TeacherModulesPage').then((m) => ({ default: m.TeacherHistoryPage })));
+const TeacherCorrectionsPage = lazyWithRetry(() => import('../pages/teacher/TeacherModulesPage').then((m) => ({ default: m.TeacherCorrectionsPage })));
+const TeacherAnalyticsPage = lazyWithRetry(() => import('../pages/teacher/TeacherEnterprisePages').then((m) => ({ default: m.TeacherAnalyticsPage })));
+const TeacherLeavesPage = lazyWithRetry(() => import('../pages/teacher/TeacherEnterprisePages').then((m) => ({ default: m.TeacherLeavesPage })));
+const TeacherQrAttendancePage = lazyWithRetry(() => import('../pages/teacher/TeacherEnterprisePages').then((m) => ({ default: m.TeacherQrAttendancePage })));
 
-const StudentOverviewPage = lazy(() => import('../pages/student/StudentOverviewPage').then((m) => ({ default: m.StudentOverviewPage })));
-const StudentSubjectsPage = lazy(() => import('../pages/student/StudentSubjectsPage').then((m) => ({ default: m.StudentSubjectsPage })));
-const StudentSubjectDetailPage = lazy(() => import('../pages/student/StudentSubjectsPage').then((m) => ({ default: m.StudentSubjectDetailPage })));
-const StudentHistoryPage = lazy(() => import('../pages/student/StudentHistoryPage').then((m) => ({ default: m.StudentHistoryPage })));
-const StudentCorrectionsPage = lazy(() => import('../pages/student/StudentHistoryPage').then((m) => ({ default: m.StudentCorrectionsPage })));
-const StudentCalculatorPage = lazy(() => import('../pages/student/StudentCalculatorPage').then((m) => ({ default: m.StudentCalculatorPage })));
-const StudentRecoveryPlannerPage = lazy(() => import('../pages/student/StudentRecoveryPlannerPage').then((m) => ({ default: m.StudentRecoveryPlannerPage })));
-const StudentFinesPage = lazy(() => import('../pages/student/StudentFinesPage').then((m) => ({ default: m.StudentFinesPage })));
-const StudentLeavesPage = lazy(() => import('../pages/student/StudentLeavesPage').then((m) => ({ default: m.StudentLeavesPage })));
-const StudentEligibilityPage = lazy(() => import('../pages/student/StudentEligibilityAndQrPage').then((m) => ({ default: m.StudentEligibilityPage })));
-const StudentQrCheckinPage = lazy(() => import('../pages/student/StudentEligibilityAndQrPage').then((m) => ({ default: m.StudentQrCheckinPage })));
+const StudentOverviewPage = lazyWithRetry(() => import('../pages/student/StudentOverviewPage').then((m) => ({ default: m.StudentOverviewPage })));
+const StudentSubjectsPage = lazyWithRetry(() => import('../pages/student/StudentSubjectsPage').then((m) => ({ default: m.StudentSubjectsPage })));
+const StudentSubjectDetailPage = lazyWithRetry(() => import('../pages/student/StudentSubjectsPage').then((m) => ({ default: m.StudentSubjectDetailPage })));
+const StudentHistoryPage = lazyWithRetry(() => import('../pages/student/StudentHistoryPage').then((m) => ({ default: m.StudentHistoryPage })));
+const StudentCorrectionsPage = lazyWithRetry(() => import('../pages/student/StudentHistoryPage').then((m) => ({ default: m.StudentCorrectionsPage })));
+const StudentCalculatorPage = lazyWithRetry(() => import('../pages/student/StudentCalculatorPage').then((m) => ({ default: m.StudentCalculatorPage })));
+const StudentRecoveryPlannerPage = lazyWithRetry(() => import('../pages/student/StudentRecoveryPlannerPage').then((m) => ({ default: m.StudentRecoveryPlannerPage })));
+const StudentFinesPage = lazyWithRetry(() => import('../pages/student/StudentFinesPage').then((m) => ({ default: m.StudentFinesPage })));
+const StudentLeavesPage = lazyWithRetry(() => import('../pages/student/StudentLeavesPage').then((m) => ({ default: m.StudentLeavesPage })));
+const StudentEligibilityPage = lazyWithRetry(() => import('../pages/student/StudentEligibilityAndQrPage').then((m) => ({ default: m.StudentEligibilityPage })));
+const StudentQrCheckinPage = lazyWithRetry(() => import('../pages/student/StudentEligibilityAndQrPage').then((m) => ({ default: m.StudentQrCheckinPage })));
 
-const AdminOverviewPage = lazy(() => import('../pages/admin/AdminOverviewPage').then((m) => ({ default: m.AdminOverviewPage })));
-const AdminSecurityCenterPage = lazy(() => import('../pages/admin/AdminSecurityCenterPage').then((m) => ({ default: m.AdminSecurityCenterPage })));
-const AdminSystemHealthPage = lazy(() => import('../pages/admin/AdminSystemHealthPage').then((m) => ({ default: m.AdminSystemHealthPage })));
-const AdminEmailCenterPage = lazy(() => import('../pages/admin/AdminEmailCenterPage').then((m) => ({ default: m.AdminEmailCenterPage })));
-const AdminPendingRegistrationsPage = lazy(() => import('../pages/admin/AdminPendingRegistrationsPage').then((m) => ({ default: m.AdminPendingRegistrationsPage })));
-const AdminStudentsPage = lazy(() => import('../pages/admin/AdminStudentsPage').then((m) => ({ default: m.AdminStudentsPage })));
-const AdminTeachersPage = lazy(() => import('../pages/admin/AdminTeachersPage').then((m) => ({ default: m.AdminTeachersPage })));
-const AdminDepartmentsPage = lazy(() => import('../pages/admin/AdminStructurePages').then((m) => ({ default: m.AdminDepartmentsPage })));
-const AdminCoursesPage = lazy(() => import('../pages/admin/AdminStructurePages').then((m) => ({ default: m.AdminCoursesPage })));
-const AdminAcademicYearsPage = lazy(() => import('../pages/admin/AdminStructurePages').then((m) => ({ default: m.AdminAcademicYearsPage })));
-const AdminSemestersPage = lazy(() => import('../pages/admin/AdminStructurePages').then((m) => ({ default: m.AdminSemestersPage })));
-const AdminDivisionsPage = lazy(() => import('../pages/admin/AdminStructurePages').then((m) => ({ default: m.AdminDivisionsPage })));
-const AdminSubjectsPage = lazy(() => import('../pages/admin/AdminStructurePages').then((m) => ({ default: m.AdminSubjectsPage })));
-const AdminTimeSlotsPage = lazy(() => import('../pages/admin/AdminStructurePages').then((m) => ({ default: m.AdminTimeSlotsPage })));
-const AdminAllocationsPage = lazy(() => import('../pages/admin/AdminAllocationsPage').then((m) => ({ default: m.AdminAllocationsPage })));
-const AdminCalendarPage = lazy(() => import('../pages/admin/AdminCalendarPage').then((m) => ({ default: m.AdminCalendarPage })));
-const AdminCorrectionsPage = lazy(() => import('../pages/admin/AdminSettingsAndLogsPage').then((m) => ({ default: m.AdminCorrectionsPage })));
-const AdminLogsPage = lazy(() => import('../pages/admin/AdminSettingsAndLogsPage').then((m) => ({ default: m.AdminLogsPage })));
-const AdminSettingsPage = lazy(() => import('../pages/admin/AdminSettingsAndLogsPage').then((m) => ({ default: m.AdminSettingsPage })));
-const AdminFinesPage = lazy(() => import('../pages/admin/AdminEnterprisePages').then((m) => ({ default: m.AdminFinesPage })));
-const AdminAnnouncementsPage = lazy(() => import('../pages/admin/AdminEnterprisePages').then((m) => ({ default: m.AdminAnnouncementsPage })));
-const AdminBackupsPage = lazy(() => import('../pages/admin/AdminEnterprisePages').then((m) => ({ default: m.AdminBackupsPage })));
-const AdminLeavesPage = lazy(() => import('../pages/admin/AdminEnterprisePages').then((m) => ({ default: m.AdminLeavesPage })));
-const AdminPortalsPage = lazy(() => import('../pages/admin/AdminEnterprisePages').then((m) => ({ default: m.AdminPortalsPage })));
+const AdminOverviewPage = lazyWithRetry(() => import('../pages/admin/AdminOverviewPage').then((m) => ({ default: m.AdminOverviewPage })));
+const AdminSecurityCenterPage = lazyWithRetry(() => import('../pages/admin/AdminSecurityCenterPage').then((m) => ({ default: m.AdminSecurityCenterPage })));
+const AdminSystemHealthPage = lazyWithRetry(() => import('../pages/admin/AdminSystemHealthPage').then((m) => ({ default: m.AdminSystemHealthPage })));
+const AdminEmailCenterPage = lazyWithRetry(() => import('../pages/admin/AdminEmailCenterPage').then((m) => ({ default: m.AdminEmailCenterPage })));
+const AdminPendingRegistrationsPage = lazyWithRetry(() => import('../pages/admin/AdminPendingRegistrationsPage').then((m) => ({ default: m.AdminPendingRegistrationsPage })));
+const AdminStudentsPage = lazyWithRetry(() => import('../pages/admin/AdminStudentsPage').then((m) => ({ default: m.AdminStudentsPage })));
+const AdminTeachersPage = lazyWithRetry(() => import('../pages/admin/AdminTeachersPage').then((m) => ({ default: m.AdminTeachersPage })));
+const AdminDepartmentsPage = lazyWithRetry(() => import('../pages/admin/AdminStructurePages').then((m) => ({ default: m.AdminDepartmentsPage })));
+const AdminCoursesPage = lazyWithRetry(() => import('../pages/admin/AdminStructurePages').then((m) => ({ default: m.AdminCoursesPage })));
+const AdminAcademicYearsPage = lazyWithRetry(() => import('../pages/admin/AdminStructurePages').then((m) => ({ default: m.AdminAcademicYearsPage })));
+const AdminSemestersPage = lazyWithRetry(() => import('../pages/admin/AdminStructurePages').then((m) => ({ default: m.AdminSemestersPage })));
+const AdminDivisionsPage = lazyWithRetry(() => import('../pages/admin/AdminStructurePages').then((m) => ({ default: m.AdminDivisionsPage })));
+const AdminSubjectsPage = lazyWithRetry(() => import('../pages/admin/AdminStructurePages').then((m) => ({ default: m.AdminSubjectsPage })));
+const AdminTimeSlotsPage = lazyWithRetry(() => import('../pages/admin/AdminStructurePages').then((m) => ({ default: m.AdminTimeSlotsPage })));
+const AdminAllocationsPage = lazyWithRetry(() => import('../pages/admin/AdminAllocationsPage').then((m) => ({ default: m.AdminAllocationsPage })));
+const AdminCalendarPage = lazyWithRetry(() => import('../pages/admin/AdminCalendarPage').then((m) => ({ default: m.AdminCalendarPage })));
+const AdminCorrectionsPage = lazyWithRetry(() => import('../pages/admin/AdminSettingsAndLogsPage').then((m) => ({ default: m.AdminCorrectionsPage })));
+const AdminLogsPage = lazyWithRetry(() => import('../pages/admin/AdminSettingsAndLogsPage').then((m) => ({ default: m.AdminLogsPage })));
+const AdminSettingsPage = lazyWithRetry(() => import('../pages/admin/AdminSettingsAndLogsPage').then((m) => ({ default: m.AdminSettingsPage })));
+const AdminFinesPage = lazyWithRetry(() => import('../pages/admin/AdminEnterprisePages').then((m) => ({ default: m.AdminFinesPage })));
+const AdminAnnouncementsPage = lazyWithRetry(() => import('../pages/admin/AdminEnterprisePages').then((m) => ({ default: m.AdminAnnouncementsPage })));
+const AdminBackupsPage = lazyWithRetry(() => import('../pages/admin/AdminEnterprisePages').then((m) => ({ default: m.AdminBackupsPage })));
+const AdminLeavesPage = lazyWithRetry(() => import('../pages/admin/AdminEnterprisePages').then((m) => ({ default: m.AdminLeavesPage })));
+const AdminPortalsPage = lazyWithRetry(() => import('../pages/admin/AdminEnterprisePages').then((m) => ({ default: m.AdminPortalsPage })));
 
-const HodDashboardPage = lazy(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.HodDashboardPage })));
-const HodReviewsPage = lazy(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.HodReviewsPage })));
-const HodReportsPage = lazy(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.HodReportsPage })));
-const HodAnnouncementsPage = lazy(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.HodAnnouncementsPage })));
-const ParentDashboardPage = lazy(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.ParentDashboardPage })));
-const ParentFinesLeavesPage = lazy(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.ParentFinesLeavesPage })));
+const HodDashboardPage = lazyWithRetry(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.HodDashboardPage })));
+const HodReviewsPage = lazyWithRetry(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.HodReviewsPage })));
+const HodReportsPage = lazyWithRetry(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.HodReportsPage })));
+const HodAnnouncementsPage = lazyWithRetry(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.HodAnnouncementsPage })));
+const ParentDashboardPage = lazyWithRetry(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.ParentDashboardPage })));
+const ParentFinesLeavesPage = lazyWithRetry(() => import('../pages/portals/HodAndParentPages').then((m) => ({ default: m.ParentFinesLeavesPage })));
 
-const TimetableView = lazy(() => import('../components/shared/TimetableView').then((m) => ({ default: m.TimetableView })));
-const NotificationsView = lazy(() => import('../components/shared/NotificationsView').then((m) => ({ default: m.NotificationsView })));
-const ReportsView = lazy(() => import('../components/shared/ReportsView').then((m) => ({ default: m.ReportsView })));
-const ProfileView = lazy(() => import('../components/shared/ProfileSettingsView').then((m) => ({ default: m.ProfileView })));
-const AccountSettingsView = lazy(() => import('../components/shared/ProfileSettingsView').then((m) => ({ default: m.AccountSettingsView })));
+const TimetableView = lazyWithRetry(() => import('../components/shared/TimetableView').then((m) => ({ default: m.TimetableView })));
+const NotificationsView = lazyWithRetry(() => import('../components/shared/NotificationsView').then((m) => ({ default: m.NotificationsView })));
+const ReportsView = lazyWithRetry(() => import('../components/shared/ReportsView').then((m) => ({ default: m.ReportsView })));
+const ProfileView = lazyWithRetry(() => import('../components/shared/ProfileSettingsView').then((m) => ({ default: m.ProfileView })));
+const AccountSettingsView = lazyWithRetry(() => import('../components/shared/ProfileSettingsView').then((m) => ({ default: m.AccountSettingsView })));
 
 export function AppRoutes() {
   return (
