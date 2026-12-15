@@ -29,18 +29,9 @@ async function requireVerifiedAdmin(
     return null;
   }
 
-  if (options?.requireMfa) {
-    const db = getServerDb();
-    const { data: factor } = await db
-      .from('mfa_totp_factors')
-      .select('id, verified_at')
-      .eq('user_id', session.userId)
-      .maybeSingle();
-
-    if (factor?.verified_at && session.aalLevel !== 'aal2') {
-      sendJson(res, 403, { error: 'Administrator TOTP MFA (AAL2) verification is required for this operation.' });
-      return null;
-    }
+  if (options?.requireMfa && session.hasVerifiedMfa && session.aalLevel !== 'aal2') {
+    sendJson(res, 403, { error: 'Administrator TOTP MFA (AAL2) verification is required for this operation.' });
+    return null;
   }
 
   return session;

@@ -474,8 +474,8 @@ export function AdminSecurityCenterPage() {
             <h2 className="font-semibold">Authentication &amp; MFA Policies</h2>
             <label className="flex items-center justify-between gap-4 cursor-pointer">
               <div>
-                <p className="font-medium">Mandatory Admin TOTP MFA (AAL2)</p>
-                <p className="text-xs text-[#64748B]">Requires authenticator verification before admin actions.</p>
+                <p className="font-medium">Admin TOTP MFA Step-Up (When Enrolled)</p>
+                <p className="text-xs text-[#64748B]">Requires authenticator verification on login for admins who enable 2FA.</p>
               </div>
               <input
                 type="checkbox"

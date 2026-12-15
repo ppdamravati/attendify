@@ -241,6 +241,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       // 1. Primary Attendify 5.0 Independent HttpOnly Cookie Session
       const res = await apiRequest<SessionPayload>('/api/auth/session', { method: 'GET' });
+      if (res.ok && res.data?.settings) {
+        setSettings(res.data.settings);
+      }
       if (res.ok && res.data && (res.data.authenticated || res.data.restricted) && res.data.profile) {
         applyServerSession(res.data);
         setLoading(false);
@@ -259,8 +262,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      // Unauthenticated: still load institution settings cleanly for branding/policies
-      if (isSupabaseConfigured) {
+      // Unauthenticated: only fetch settings if server didn't already include them
+      if (isSupabaseConfigured && !res.data?.settings) {
         const { data: sData } = await supabase.from('institution_settings').select('*').limit(1).maybeSingle();
         if (sData) setSettings(sData as InstitutionSettings);
       }

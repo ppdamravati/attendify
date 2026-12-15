@@ -88,6 +88,8 @@ export function getServerConfig() {
 }
 
 let cachedAdminDb: SupabaseClient | null = null;
+let cachedSettingsRow: { data: Record<string, unknown> | null; fetchedAt: number } | null = null;
+const SETTINGS_CACHE_TTL_MS = 30_000;
 
 export function getServerDb(): SupabaseClient {
   const cfg = getServerConfig();
@@ -100,4 +102,19 @@ export function getServerDb(): SupabaseClient {
     });
   }
   return cachedAdminDb;
+}
+
+export async function getCachedInstitutionSettings(): Promise<Record<string, unknown> | null> {
+  const now = Date.now();
+  if (cachedSettingsRow && now - cachedSettingsRow.fetchedAt < SETTINGS_CACHE_TTL_MS) {
+    return cachedSettingsRow.data;
+  }
+  const db = getServerDb();
+  const { data } = await db.from('institution_settings').select('*').limit(1).maybeSingle();
+  cachedSettingsRow = { data: (data as Record<string, unknown> | null) ?? null, fetchedAt: now };
+  return cachedSettingsRow.data;
+}
+
+export function invalidateInstitutionSettingsCache(): void {
+  cachedSettingsRow = null;
 }

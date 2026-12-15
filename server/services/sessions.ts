@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { getServerDb } from '../lib/env';
+import { getCachedInstitutionSettings, getServerDb } from '../lib/env';
 import { constantTimeEqualHex, generateOpaqueToken, hashToken, sha256Hex } from '../lib/crypto';
 import {
   buildSessionCookie,
@@ -17,6 +17,7 @@ export interface ActiveSessionContext {
   role: 'admin' | 'teacher' | 'student' | 'hod' | 'parent';
   profileStatus: string;
   aalLevel: 'aal1' | 'aal2';
+  hasVerifiedMfa: boolean;
   isRestricted: boolean;
   pendingChallengeId: string | null;
   csrfToken: string;
@@ -33,17 +34,23 @@ export async function createServerSession(params: {
   isRestricted?: boolean;
   pendingChallengeId?: string | null;
   rememberMe?: boolean;
+  idleMinutes?: number;
+  maxHours?: number;
 }): Promise<{ sessionId: string; csrfToken: string }> {
   const db = getServerDb();
 
-  const { data: settings } = await db
-    .from('institution_settings')
-    .select('auth_session_idle_minutes, auth_session_max_hours')
-    .limit(1)
-    .maybeSingle();
+  let idleMinutes = params.idleMinutes;
+  let maxHours = params.maxHours;
+  if (idleMinutes === undefined || (params.rememberMe !== false && maxHours === undefined)) {
+    const settings = await getCachedInstitutionSettings();
+    idleMinutes = idleMinutes ?? Number(settings?.auth_session_idle_minutes ?? 120);
+    maxHours = params.rememberMe === false ? 8 : (maxHours ?? Number(settings?.auth_session_max_hours ?? 24));
+  } else if (params.rememberMe === false) {
+    maxHours = 8;
+  }
 
-  const idleMinutes = Number(settings?.auth_session_idle_minutes ?? 120);
-  const maxHours = params.rememberMe === false ? 8 : Number(settings?.auth_session_max_hours ?? 24);
+  const effectiveIdle = idleMinutes ?? 120;
+  const effectiveMax = maxHours ?? 24;
 
   const rawToken = generateOpaqueToken(32);
   const tokenHash = hashToken(rawToken);
@@ -53,8 +60,8 @@ export async function createServerSession(params: {
   const ipHash = getIpHash(params.req);
 
   const now = Date.now();
-  const idleExpiresAt = new Date(now + idleMinutes * 60_000).toISOString();
-  const absoluteExpiresAt = new Date(now + maxHours * 3_600_000).toISOString();
+  const idleExpiresAt = new Date(now + effectiveIdle * 60_000).toISOString();
+  const absoluteExpiresAt = new Date(now + effectiveMax * 3_600_000).toISOString();
 
   const { data, error } = await db
     .from('auth_sessions')
@@ -78,7 +85,7 @@ export async function createServerSession(params: {
     throw new Error('Failed to persist session');
   }
 
-  const maxAgeSeconds = params.isRestricted ? 600 : maxHours * 3600;
+  const maxAgeSeconds = params.isRestricted ? 600 : effectiveMax * 3600;
   params.res.setHeader('Set-Cookie', buildSessionCookie(rawToken, maxAgeSeconds, params.req));
   return { sessionId: data.id, csrfToken };
 }
@@ -96,7 +103,7 @@ export async function getSessionFromRequest(
 
   const { data: sessionRow } = await db
     .from('auth_sessions')
-    .select('*')
+    .select('*, profile:profiles(id, email, role, status, mfa_totp_factors(verified_at))')
     .eq('token_hash', tokenHash)
     .maybeSingle();
 
@@ -116,11 +123,25 @@ export async function getSessionFromRequest(
     return null;
   }
 
-  const { data: profile } = await db
-    .from('profiles')
-    .select('id, email, role, status')
-    .eq('id', sessionRow.user_id)
-    .maybeSingle();
+  const embedded = (sessionRow as unknown as {
+    profile?:
+      | {
+          id: string;
+          email: string;
+          role: ActiveSessionContext['role'];
+          status: string;
+          mfa_totp_factors?: { verified_at: string | null } | Array<{ verified_at: string | null }> | null;
+        }
+      | Array<{
+          id: string;
+          email: string;
+          role: ActiveSessionContext['role'];
+          status: string;
+          mfa_totp_factors?: { verified_at: string | null } | Array<{ verified_at: string | null }> | null;
+        }>
+      | null;
+  }).profile;
+  const profile = Array.isArray(embedded) ? embedded[0] : embedded;
 
   if (!profile) return null;
 
@@ -137,11 +158,7 @@ export async function getSessionFromRequest(
     const lastActiveMs = new Date(sessionRow.last_activity_at).getTime();
     // Skip redundant DB write when session activity was updated within the last 5 minutes
     if (now.getTime() - lastActiveMs > 5 * 60_000) {
-      const { data: settings } = await db
-        .from('institution_settings')
-        .select('auth_session_idle_minutes')
-        .limit(1)
-        .maybeSingle();
+      const settings = await getCachedInstitutionSettings();
       const idleMinutes = Number(settings?.auth_session_idle_minutes ?? 120);
       await db
         .from('auth_sessions')
@@ -153,6 +170,11 @@ export async function getSessionFromRequest(
     }
   }
 
+  const mfaNode = profile.mfa_totp_factors;
+  const hasVerifiedMfa = Array.isArray(mfaNode)
+    ? Boolean(mfaNode[0]?.verified_at)
+    : Boolean(mfaNode?.verified_at);
+
   return {
     sessionId: sessionRow.id,
     userId: profile.id,
@@ -160,6 +182,7 @@ export async function getSessionFromRequest(
     role: profile.role,
     profileStatus: profile.status,
     aalLevel: sessionRow.aal_level === 'aal2' ? 'aal2' : 'aal1',
+    hasVerifiedMfa,
     isRestricted: Boolean(sessionRow.is_restricted),
     pendingChallengeId: sessionRow.pending_challenge_id ?? null,
     csrfToken: sessionRow.csrf_token,

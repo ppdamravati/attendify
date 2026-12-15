@@ -135,9 +135,9 @@ export function ProtectedRoute({ allowedRoles, children }: ProtectedRouteProps) 
     );
   }
 
-  // Mandatory Admin TOTP MFA enrollment & AAL2 step-up enforcement
-  const adminMfaRequired = profile.role === 'admin' && settings?.require_admin_mfa === true;
-  if ((adminMfaRequired && (!hasVerifiedMfa || aalLevel !== 'aal2')) || recoveryCodesShown) {
+  // Enforce Admin TOTP MFA step-up only when that admin has enrolled a verified TOTP factor
+  const adminMfaRequired = profile.role === 'admin' && settings?.require_admin_mfa === true && hasVerifiedMfa;
+  if ((adminMfaRequired && aalLevel !== 'aal2') || recoveryCodesShown) {
     const handleStartEnroll = async () => {
       setMfaErr(null);
       setMfaBusy(true);

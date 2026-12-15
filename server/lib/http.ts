@@ -193,6 +193,16 @@ export async function consumeRateLimit(
   return { allowed: true, attemptCount: 1, retryAfterSeconds: 0 };
 }
 
+export function runInBackground(task: Promise<unknown> | (() => Promise<unknown>)): void {
+  const promise = (typeof task === 'function' ? task() : task).catch(() => undefined);
+  const vercelCtxSym = Symbol.for('@vercel/request-context');
+  const ctxStore = (globalThis as Record<symbol, { get?: () => { waitUntil?: (p: Promise<unknown>) => void } } | undefined>)[vercelCtxSym];
+  const waitUntil = ctxStore?.get?.()?.waitUntil;
+  if (typeof waitUntil === 'function') {
+    waitUntil(promise);
+  }
+}
+
 export async function logSecurityEvent(params: {
   actorId?: string | null;
   actorEmail?: string | null;

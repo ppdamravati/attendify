@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { getServerConfig, getServerDb } from '../lib/env';
+import { getServerConfig, getServerDb, invalidateInstitutionSettingsCache } from '../lib/env';
 import { readJsonBody, sendJson } from '../lib/http';
 import { getSessionFromRequest, verifyCsrfHeader } from '../services/sessions';
 
@@ -84,16 +84,14 @@ export async function handleRestGateway(
     return sendJson(res, 403, { error: 'Audit logs are immutable.' }), true;
   }
 
-  // Admin: check AAL2 when TOTP is enrolled
+  // Admin: check AAL2 only when admin explicitly enrolled TOTP
   if (session.role === 'admin') {
-    const { data: factor } = await db
-      .from('mfa_totp_factors')
-      .select('id, verified_at')
-      .eq('user_id', session.userId)
-      .maybeSingle();
-
-    if (factor?.verified_at && session.aalLevel !== 'aal2') {
+    if (session.hasVerifiedMfa && session.aalLevel !== 'aal2') {
       return sendJson(res, 403, { error: 'Administrator MFA (AAL2) step-up required.' }), true;
+    }
+
+    if (targetName === 'institution_settings' && method !== 'GET') {
+      invalidateInstitutionSettingsCache();
     }
 
     return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res);
