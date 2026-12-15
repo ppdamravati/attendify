@@ -22,10 +22,9 @@ import { Modal } from '../../components/ui/Modal';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { TableSkeleton } from '../../components/ui/Skeleton';
 import { EmptyState } from '../../components/ui/EmptyState';
-import { DocumentLinkButton } from '../../components/ui/FileUploadField';
+import { LeaveWorkflowCardDetails, computeInclusiveLeaveDays } from '../../components/shared/LeaveWorkflowCard';
 import { calculateFineFromPolicy } from '../../utils/intelligence';
 import { exportToExcel } from '../../utils/export';
-import { formatDateDisplay } from '../../utils/attendance';
 import type {
   AcademicYear,
   Announcement,
@@ -937,7 +936,12 @@ export function AdminLeavesPage() {
     setLoading(true);
     const { data } = await supabase
       .from('leave_applications')
-      .select('*, student:students(full_name, roll_number, division:divisions(name))')
+      .select(
+        `*, student:students(full_name, roll_number, division:divisions(name), course:courses(code)),
+         assigned_teacher:teachers(id, faculty_id, profile:profiles!teachers_profile_id_fkey(full_name)),
+         teacher_reviewer:profiles!leave_applications_teacher_reviewed_by_fkey(full_name),
+         hod_reviewer:profiles!leave_applications_hod_reviewed_by_fkey(full_name)`
+      )
       .order('created_at', { ascending: false });
     if (data) setLeaves(data as LeaveApplication[]);
     setLoading(false);
@@ -947,23 +951,32 @@ export function AdminLeavesPage() {
     void load();
   }, [load]);
 
-  const handleDecision = async (id: string, decision: 'approved' | 'rejected' | 'under_review') => {
+  const handleDecision = async (leave: LeaveApplication, decision: 'approved' | 'rejected' | 'under_review') => {
+    const days = leave.duration_days ?? computeInclusiveLeaveDays(leave.start_date, leave.end_date);
+    const stage = leave.workflow_stage ?? (leave.status === 'awaiting_hod' ? 'hod_review' : 'teacher_review');
     const { error } = await supabase.rpc('review_leave_application', {
-      p_leave_id: id,
+      p_leave_id: leave.id,
       p_decision: decision,
-      p_remarks: remarks[id]?.trim() || `Marked ${decision.replace('_', ' ')} by Administration`,
+      p_remarks: remarks[leave.id]?.trim() || `Marked ${decision.replace('_', ' ')} by Administration`,
     });
     if (error) {
       showToast('Review failed', { message: error.message, variant: 'error' });
       return;
     }
-    showToast(`Leave ${decision.replace('_', ' ')}`, {
-      message:
-        decision === 'approved'
-          ? 'All subject attendance records for those leave dates are automatically set to Approved Leave.'
-          : undefined,
-      variant: 'success',
-    });
+    if (decision === 'approved' && stage === 'teacher_review' && days > 5) {
+      showToast('Step 1 Approved — Forwarded to HOD (> 5 Days)', {
+        message: 'Waiting for HOD final approval before attendance is marked Approved Leave.',
+        variant: 'info',
+      });
+    } else {
+      showToast(`Leave ${decision.replace('_', ' ')}`, {
+        message:
+          decision === 'approved'
+            ? 'All subject attendance records for those leave dates are automatically set to Approved Leave.'
+            : undefined,
+        variant: decision === 'rejected' ? 'warning' : 'success',
+      });
+    }
     void load();
   };
 
@@ -981,23 +994,12 @@ export function AdminLeavesPage() {
       ) : (
         <div className="space-y-3">
           {leaves.map((l) => {
-            const actionable = l.status === 'pending' || l.status === 'under_review';
+            const actionable = l.status === 'pending' || l.status === 'under_review' || l.status === 'awaiting_hod';
+            const stage = l.workflow_stage ?? (l.status === 'awaiting_hod' ? 'hod_review' : 'teacher_review');
+            const days = l.duration_days ?? computeInclusiveLeaveDays(l.start_date, l.end_date);
             return (
               <div key={l.id} className="card-surface p-5 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <p className="font-semibold text-sm">
-                      {l.student?.full_name} ({l.student?.roll_number}) &middot;{' '}
-                      <span className="capitalize text-[#4F46E5]">{l.leave_type}</span>
-                    </p>
-                    <p className="text-xs text-[#64748B]">
-                      {formatDateDisplay(l.start_date)} to {formatDateDisplay(l.end_date)}
-                    </p>
-                  </div>
-                  <StatusBadge status={l.status} />
-                </div>
-                <p className="text-sm">{l.reason}</p>
-                {l.document_url && <DocumentLinkButton value={l.document_url} label="Supporting Document" />}
+                <LeaveWorkflowCardDetails leave={l} />
                 {actionable && (
                   <div className="flex flex-wrap gap-2 pt-2">
                     <input
@@ -1007,10 +1009,11 @@ export function AdminLeavesPage() {
                       onChange={(e) => setRemarks((p) => ({ ...p, [l.id]: e.target.value }))}
                       className="input-field flex-1 min-w-[200px]"
                     />
-                    <button type="button" onClick={() => void handleDecision(l.id, 'approved')} className="btn-primary bg-[#059669] text-xs">
-                      <CheckCircle2 className="w-3.5 h-3.5" /> Approve
+                    <button type="button" onClick={() => void handleDecision(l, 'approved')} className="btn-primary bg-[#059669] text-xs">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {stage === 'teacher_review' && days > 5 ? 'Approve Step 1 & Forward to HOD' : 'Grant Final Leave'}
                     </button>
-                    <button type="button" onClick={() => void handleDecision(l.id, 'rejected')} className="btn-primary bg-[#DC2626] text-xs">
+                    <button type="button" onClick={() => void handleDecision(l, 'rejected')} className="btn-primary bg-[#DC2626] text-xs">
                       <XCircle className="w-3.5 h-3.5" /> Reject
                     </button>
                   </div>

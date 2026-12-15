@@ -16,6 +16,7 @@ import {
   detectTimetableConflicts,
   evaluateExamEligibility,
 } from '../src/utils/intelligence';
+import { computeInclusiveLeaveDays } from '../src/components/shared/LeaveWorkflowCard';
 import type {
   AttendanceRecord,
   FinePolicy,
@@ -296,5 +297,11 @@ describe('Attendance calculations, Health System, Streaks & Recovery', () => {
       existing
     );
     expect(conflicts.length).toBe(3);
+  });
+
+  it('computes inclusive leave duration accurately for >5 day HOD routing threshold', () => {
+    expect(computeInclusiveLeaveDays('2026-12-15', '2026-12-15')).toBe(1);
+    expect(computeInclusiveLeaveDays('2026-12-15', '2026-12-19')).toBe(5);
+    expect(computeInclusiveLeaveDays('2026-12-15', '2026-12-20')).toBe(6);
   });
 });

@@ -27,7 +27,7 @@ import { EmptyState } from '../../components/ui/EmptyState';
 import { TableSkeleton } from '../../components/ui/Skeleton';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { Modal } from '../../components/ui/Modal';
-import { DocumentLinkButton } from '../../components/ui/FileUploadField';
+import { LeaveWorkflowCardDetails, computeInclusiveLeaveDays } from '../../components/shared/LeaveWorkflowCard';
 import {
   calculateAttendancePercentage,
   formatDateDisplay,
@@ -384,7 +384,7 @@ export function TeacherLeavesPage() {
   const { teacher } = useAuth();
   const { showToast } = useToast();
   const [leaves, setLeaves] = useState<LeaveApplication[]>([]);
-  const [filter, setFilter] = useState<'all' | 'pending' | 'under_review' | 'approved' | 'rejected'>('all');
+  const [filter, setFilter] = useState<'all' | 'pending' | 'under_review' | 'awaiting_hod' | 'approved' | 'rejected'>('all');
   const [remarks, setRemarks] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
 
@@ -393,7 +393,12 @@ export function TeacherLeavesPage() {
     setLoading(true);
     const { data } = await supabase
       .from('leave_applications')
-      .select('*, student:students(full_name, roll_number, prn_number, division:divisions(name))')
+      .select(
+        `*, student:students(full_name, roll_number, prn_number, division:divisions(name), course:courses(code)),
+         assigned_teacher:teachers(id, faculty_id, profile:profiles!teachers_profile_id_fkey(full_name)),
+         teacher_reviewer:profiles!leave_applications_teacher_reviewed_by_fkey(full_name),
+         hod_reviewer:profiles!leave_applications_hod_reviewed_by_fkey(full_name)`
+      )
       .order('created_at', { ascending: false });
     if (data) setLeaves(data as LeaveApplication[]);
     setLoading(false);
@@ -403,23 +408,31 @@ export function TeacherLeavesPage() {
     void load();
   }, [load]);
 
-  const handleDecision = async (id: string, decision: 'approved' | 'rejected' | 'under_review') => {
+  const handleDecision = async (leave: LeaveApplication, decision: 'approved' | 'rejected' | 'under_review') => {
+    const days = leave.duration_days ?? computeInclusiveLeaveDays(leave.start_date, leave.end_date);
     const { error } = await supabase.rpc('review_leave_application', {
-      p_leave_id: id,
+      p_leave_id: leave.id,
       p_decision: decision,
-      p_remarks: remarks[id]?.trim() || `Marked ${decision.replace('_', ' ')} by faculty`,
+      p_remarks: remarks[leave.id]?.trim() || `Reviewed by Class Teacher (${decision.replace('_', ' ')})`,
     });
     if (error) {
       showToast('Review failed', { message: error.message, variant: 'error' });
       return;
     }
-    showToast(`Leave marked ${decision.replace('_', ' ')}`, {
-      message:
-        decision === 'approved'
-          ? 'All subject attendance records for those leave dates are automatically set to Approved Leave.'
-          : undefined,
-      variant: 'success',
-    });
+    if (decision === 'approved' && days > 5) {
+      showToast('Approved by Class Teacher & Forwarded to HOD', {
+        message: 'Because this leave exceeds 5 days, it now awaits final HOD approval before attendance is marked Approved Leave.',
+        variant: 'info',
+      });
+    } else {
+      showToast(`Leave marked ${decision.replace('_', ' ')}`, {
+        message:
+          decision === 'approved'
+            ? 'All subject attendance records for those leave dates are automatically set to Approved Leave.'
+            : undefined,
+        variant: decision === 'rejected' ? 'warning' : 'success',
+      });
+    }
     void load();
   };
 
@@ -431,11 +444,11 @@ export function TeacherLeavesPage() {
         <div>
           <h1 className="font-display text-2xl font-bold">Student Leave Applications</h1>
           <p className="text-sm text-[#64748B]">
-            Review medical, personal, emergency, or event leave requests from students.
+            Leaves up to 5 days receive final approval here; leaves over 5 days forward to HOD after your approval.
           </p>
         </div>
         <div className="flex flex-wrap gap-1.5">
-          {(['all', 'pending', 'under_review', 'approved', 'rejected'] as const).map((st) => (
+          {(['all', 'pending', 'under_review', 'awaiting_hod', 'approved', 'rejected'] as const).map((st) => (
             <button
               key={st}
               type="button"
@@ -466,53 +479,40 @@ export function TeacherLeavesPage() {
       ) : (
         <div className="space-y-3">
           {visible.map((l) => {
-            const canAct = l.status === 'pending' || l.status === 'under_review';
+            const stage = l.workflow_stage ?? (l.status === 'awaiting_hod' ? 'hod_review' : 'teacher_review');
+            const days = l.duration_days ?? computeInclusiveLeaveDays(l.start_date, l.end_date);
+            const canAct = stage === 'teacher_review' && (l.status === 'pending' || l.status === 'under_review');
             return (
               <div key={l.id} className="card-surface p-5 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <p className="font-semibold text-sm">
-                      {l.student?.full_name} ({l.student?.roll_number}) &middot;{' '}
-                      <span className="capitalize text-[#4F46E5]">{l.leave_type} Leave</span>
-                    </p>
-                    <p className="text-xs text-[#64748B]">
-                      {formatDateDisplay(l.start_date)} to {formatDateDisplay(l.end_date)} &middot;{' '}
-                      {(l.student as unknown as { division?: { name: string } })?.division?.name ?? ''}
-                    </p>
-                  </div>
-                  <StatusBadge status={l.status} />
-                </div>
-
-                <p className="text-sm">{l.reason}</p>
-
-                {l.document_url && <DocumentLinkButton value={l.document_url} label="View Supporting Document" />}
+                <LeaveWorkflowCardDetails leave={l} />
 
                 {canAct && (
                   <div className="flex flex-col sm:flex-row gap-2 pt-2">
                     <input
                       type="text"
-                      placeholder="Optional reviewer remarks..."
+                      placeholder="Optional Class Teacher remarks..."
                       value={remarks[l.id] ?? ''}
                       onChange={(e) => setRemarks((p) => ({ ...p, [l.id]: e.target.value }))}
                       className="input-field flex-1"
                     />
                     <button
                       type="button"
-                      onClick={() => void handleDecision(l.id, 'under_review')}
+                      onClick={() => void handleDecision(l, 'under_review')}
                       className="btn-secondary text-xs min-h-[40px]"
                     >
                       <Clock className="w-3.5 h-3.5" /> Under Review
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleDecision(l.id, 'approved')}
+                      onClick={() => void handleDecision(l, 'approved')}
                       className="btn-primary bg-[#059669] hover:bg-emerald-700 text-xs min-h-[40px]"
                     >
-                      <CheckCircle2 className="w-3.5 h-3.5" /> Approve
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {days > 5 ? 'Approve & Forward to HOD' : 'Approve Leave'}
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleDecision(l.id, 'rejected')}
+                      onClick={() => void handleDecision(l, 'rejected')}
                       className="btn-primary bg-[#DC2626] hover:bg-red-700 text-xs min-h-[40px]"
                     >
                       <XCircle className="w-3.5 h-3.5" /> Reject
@@ -520,8 +520,10 @@ export function TeacherLeavesPage() {
                   </div>
                 )}
 
-                {!canAct && l.reviewer_remarks && (
-                  <p className="text-xs text-[#64748B]">Remarks: {l.reviewer_remarks}</p>
+                {l.status === 'awaiting_hod' && (
+                  <p className="text-xs font-semibold text-[#4F46E5] dark:text-[#818CF8]">
+                    Forwarded to Department HOD — awaiting final HOD approval (&gt; 5 days).
+                  </p>
                 )}
               </div>
             );

@@ -29,7 +29,7 @@ export function StatusBadge({ status, label }: { status: string; label?: string 
   } else if (['late', 'warning', 'at_risk', 'pending', 'rescheduled', 'under_review'].includes(normalized)) {
     tone = 'warning';
     Icon = AlertTriangle;
-  } else if (['approved_leave', 'scheduled', 'theory', 'practical', 'tutorial', 'locked', 'attendance'].includes(normalized)) {
+  } else if (['approved_leave', 'awaiting_hod', 'scheduled', 'theory', 'practical', 'tutorial', 'locked', 'attendance'].includes(normalized)) {
     tone = 'info';
     Icon = normalized === 'approved_leave' ? ShieldCheck : Clock;
   }

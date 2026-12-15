@@ -9,7 +9,8 @@ export type CorrectionApprovalStatus = 'pending' | 'under_review' | 'approved' |
 export type LatePolicy = 'count_as_present' | 'count_as_half' | 'count_as_absent';
 export type ApprovedLeavePolicy = 'count_as_present' | 'exclude_from_total';
 export type LeaveType = 'medical' | 'personal' | 'emergency' | 'college_event' | 'sports_cultural';
-export type LeaveStatus = 'pending' | 'under_review' | 'approved' | 'rejected' | 'cancelled';
+export type LeaveStatus = 'pending' | 'under_review' | 'awaiting_hod' | 'approved' | 'rejected' | 'cancelled';
+export type LeaveWorkflowStage = 'teacher_review' | 'hod_review' | 'completed';
 export type FineMethod = 'fixed_per_missed' | 'per_percentage_below' | 'subject_fixed' | 'slab';
 export type FineAssessmentStatus = 'estimated' | 'approved' | 'partially_paid' | 'paid' | 'waived' | 'disputed' | 'rejected';
 
@@ -329,15 +330,28 @@ export interface LeaveApplication {
   leave_type: LeaveType;
   start_date: string;
   end_date: string;
+  duration_days?: number;
+  requires_hod_approval?: boolean;
+  workflow_stage?: LeaveWorkflowStage;
+  assigned_teacher_id?: string | null;
   reason: string;
   document_url: string | null;
   status: LeaveStatus;
   reviewed_by: string | null;
   reviewer_remarks: string | null;
   reviewed_at: string | null;
+  teacher_reviewed_by?: string | null;
+  teacher_remarks?: string | null;
+  teacher_reviewed_at?: string | null;
+  hod_reviewed_by?: string | null;
+  hod_remarks?: string | null;
+  hod_reviewed_at?: string | null;
   created_at: string;
   updated_at: string;
   student?: Student;
+  assigned_teacher?: { id: string; faculty_id?: string; profile?: { full_name: string } | null } | null;
+  teacher_reviewer?: { full_name: string } | null;
+  hod_reviewer?: { full_name: string } | null;
 }
 
 export interface FineSlab {

@@ -18,6 +18,7 @@ import { useToast } from '../../contexts/ToastContext';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { TableSkeleton } from '../../components/ui/Skeleton';
+import { LeaveWorkflowCardDetails } from '../../components/shared/LeaveWorkflowCard';
 import {
   calculateAttendancePercentage,
   formatDateDisplay,
@@ -253,7 +254,12 @@ export function HodReviewsPage() {
         .order('created_at', { ascending: false }),
       supabase
         .from('leave_applications')
-        .select('*, student:students(full_name, roll_number)')
+        .select(
+          `*, student:students(full_name, roll_number, division:divisions(name), course:courses(code)),
+           assigned_teacher:teachers(id, faculty_id, profile:profiles!teachers_profile_id_fkey(full_name)),
+           teacher_reviewer:profiles!leave_applications_teacher_reviewed_by_fkey(full_name),
+           hod_reviewer:profiles!leave_applications_hod_reviewed_by_fkey(full_name)`
+        )
         .order('created_at', { ascending: false }),
     ]);
     if (cRes.data) setCorrections(cRes.data as AttendanceCorrection[]);
@@ -289,7 +295,13 @@ export function HodReviewsPage() {
       showToast('Leave review failed', { message: error.message, variant: 'error' });
       return;
     }
-    showToast(`Leave ${decision}`, { variant: 'success' });
+    showToast(`Leave ${decision}`, {
+      message:
+        decision === 'approved'
+          ? 'Final leave granted and recorded lectures on those dates were automatically set to Approved Leave.'
+          : undefined,
+      variant: decision === 'rejected' ? 'warning' : 'success',
+    });
     void load();
   };
 
@@ -339,30 +351,38 @@ export function HodReviewsPage() {
       </div>
 
       <div className="space-y-3">
-        <h2 className="font-semibold text-base">Leave Applications ({leaves.length})</h2>
-        {leaves.map((l) => (
-          <div key={l.id} className="card-surface p-4 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-sm font-semibold">
-                {l.student?.full_name} ({l.student?.roll_number}) &middot; {l.leave_type}
-              </p>
-              <StatusBadge status={l.status} />
+        <h2 className="font-semibold text-base">
+          Leave Applications ({leaves.length} &middot; {leaves.filter((l) => l.status === 'awaiting_hod' || l.workflow_stage === 'hod_review').length} awaiting HOD final approval)
+        </h2>
+        {leaves.map((l) => {
+          const awaitingHod = l.status === 'awaiting_hod' || l.workflow_stage === 'hod_review';
+          return (
+            <div key={l.id} className="card-surface p-5 space-y-3">
+              <LeaveWorkflowCardDetails leave={l} />
+              {awaitingHod ? (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <input
+                    type="text"
+                    placeholder="Optional HOD final remarks..."
+                    value={notes[l.id] ?? ''}
+                    onChange={(e) => setNotes((p) => ({ ...p, [l.id]: e.target.value }))}
+                    className="input-field flex-1 min-w-[200px]"
+                  />
+                  <button type="button" onClick={() => void handleLeave(l.id, 'approved')} className="btn-primary bg-[#059669] text-xs">
+                    <CheckCircle2 className="w-3.5 h-3.5" /> Grant Final HOD Approval
+                  </button>
+                  <button type="button" onClick={() => void handleLeave(l.id, 'rejected')} className="btn-primary bg-[#DC2626] text-xs">
+                    <XCircle className="w-3.5 h-3.5" /> Reject Leave
+                  </button>
+                </div>
+              ) : (l.status === 'pending' || l.status === 'under_review') ? (
+                <p className="text-xs font-medium text-[#D97706]">
+                  Currently at Step 1 (Class Teacher review). Leaves over 5 days move to HOD automatically after Class Teacher approval.
+                </p>
+              ) : null}
             </div>
-            <p className="text-xs text-[#64748B]">
-              {formatDateDisplay(l.start_date)} to {formatDateDisplay(l.end_date)} &mdash; {l.reason}
-            </p>
-            {(l.status === 'pending' || l.status === 'under_review') && (
-              <div className="flex flex-wrap gap-2 pt-1">
-                <button type="button" onClick={() => void handleLeave(l.id, 'approved')} className="btn-primary bg-[#059669] text-xs">
-                  Approve Leave
-                </button>
-                <button type="button" onClick={() => void handleLeave(l.id, 'rejected')} className="btn-primary bg-[#DC2626] text-xs">
-                  Reject Leave
-                </button>
-              </div>
-            )}
-          </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );
