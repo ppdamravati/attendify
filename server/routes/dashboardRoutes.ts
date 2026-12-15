@@ -1,0 +1,350 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { getServerConfig, getServerDb } from '../lib/env';
+import { sendJson } from '../lib/http';
+import { getApiPerformanceSummary } from '../lib/perf';
+import { getSessionFromRequest } from '../services/sessions';
+
+function getTodayInKolkataServer(): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+  const y = parts.find((p) => p.type === 'year')?.value ?? '2026';
+  const m = parts.find((p) => p.type === 'month')?.value ?? '01';
+  const d = parts.find((p) => p.type === 'day')?.value ?? '01';
+  return `${y}-${m}-${d}`;
+}
+
+function getDowInKolkataServer(): number {
+  const dayStr = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata', weekday: 'short' }).format(new Date());
+  const map: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  return map[dayStr] ?? 1;
+}
+
+function calcPct(attended: number, total: number): number {
+  if (total <= 0) return 0;
+  return Number(((attended / total) * 100).toFixed(1));
+}
+
+export async function handleDashboardRoute(
+  subPath: string,
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<boolean> {
+  if (req.method !== 'GET') return false;
+
+  const cfg = getServerConfig();
+  if (!cfg.statusReport.supabaseConfigured) {
+    return sendJson(res, 503, { error: 'Server database configuration missing.' }), true;
+  }
+
+  const session = await getSessionFromRequest(req);
+  if (!session || session.profileStatus !== 'active') {
+    return sendJson(res, 401, { error: 'Active authenticated session required.' }), true;
+  }
+
+  const db = getServerDb();
+  const today = getTodayInKolkataServer();
+  const dow = getDowInKolkataServer();
+
+  // 1. GET /api/dashboard/admin/overview
+  if (subPath === '/admin/overview') {
+    if (session.role !== 'admin') {
+      return sendJson(res, 403, { error: 'Administrator privileges required.' }), true;
+    }
+    if (session.hasVerifiedMfa && session.aalLevel !== 'aal2') {
+      return sendJson(res, 403, { error: 'Administrator MFA (AAL2) step-up required.' }), true;
+    }
+
+    // Primary path: single PostgreSQL aggregate RPC (migration 016)
+    const { data: rpcData, error: rpcErr } = await db.rpc('get_admin_dashboard_overview', {
+      p_today: today,
+      p_dow: dow,
+    });
+
+    if (!rpcErr && rpcData) {
+      sendJson(res, 200, { ok: true, source: 'rpc', ...(rpcData as Record<string, unknown>) });
+      return true;
+    }
+
+    // Seamless fallback if migration 016 is not yet applied
+    const [
+      stAll,
+      stPend,
+      tAll,
+      tPend,
+      invPend,
+      deptRes,
+      coursesRes,
+      divRes,
+      subRes,
+      ttTodayRes,
+      sessRes,
+      todayRecRes,
+      corrRes,
+      leavesRes,
+      finesRes,
+      recentRecRes,
+      logsRes,
+    ] = await Promise.all([
+      db.from('students').select('id', { count: 'exact', head: true }),
+      db.from('students').select('id', { count: 'exact', head: true }).eq('verification_status', 'pending'),
+      db.from('teachers').select('id', { count: 'exact', head: true }),
+      db.from('teachers').select('id', { count: 'exact', head: true }).eq('approval_status', 'pending'),
+      db.from('teacher_invitations').select('id', { count: 'exact', head: true }).eq('status', 'pending'),
+      db.from('departments').select('id', { count: 'exact', head: true }),
+      db.from('courses').select('id', { count: 'exact', head: true }),
+      db.from('divisions').select('id', { count: 'exact', head: true }),
+      db.from('subjects').select('id', { count: 'exact', head: true }),
+      db.from('timetable_entries').select('id', { count: 'exact', head: true }).eq('day_of_week', dow).neq('status', 'cancelled'),
+      db.from('attendance_sessions').select('id').eq('session_date', today),
+      db.from('attendance_records').select('status, session:attendance_sessions!inner(session_date)').eq('session.session_date', today),
+      db.from('attendance_corrections').select('id', { count: 'exact', head: true }).in('approval_status', ['pending', 'under_review']),
+      db.from('leave_applications').select('id', { count: 'exact', head: true }).in('status', ['pending', 'under_review']),
+      db.from('fine_assessments').select('assessed_amount, waived_amount, status'),
+      db.from('attendance_records').select('status, session:attendance_sessions!inner(session_date)').order('marked_at', { ascending: false }).limit(300),
+      db.from('activity_logs').select('*, actor:profiles(full_name, email)').order('created_at', { ascending: false }).limit(8),
+    ]);
+
+    const todayMarks = (todayRecRes.data as Array<{ status: string }> | null) ?? [];
+    const attendedToday = todayMarks.filter((r) => ['present', 'late', 'approved_leave'].includes(r.status)).length;
+    const conductedToday = (sessRes.data ?? []).length;
+    const scheduledToday = ttTodayRes.count ?? 0;
+
+    const fineRows = (finesRes.data as Array<{ assessed_amount: number; waived_amount: number; status: string }> | null) ?? [];
+    const totalAssessedFines = fineRows
+      .filter((f) => !['disputed', 'estimated', 'rejected'].includes(f.status))
+      .reduce((sum, f) => sum + Math.max(0, Number(f.assessed_amount) - Number(f.waived_amount)), 0);
+
+    const byDay = new Map<string, { attended: number; total: number }>();
+    ((recentRecRes.data as Array<{ status: string; session: { session_date: string } | null }> | null) ?? []).forEach((r) => {
+      const dt = r.session?.session_date;
+      if (!dt) return;
+      const cur = byDay.get(dt) ?? { attended: 0, total: 0 };
+      cur.total += 1;
+      if (['present', 'late', 'approved_leave'].includes(r.status)) cur.attended += 1;
+      byDay.set(dt, cur);
+    });
+
+    const trendData = [...byDay.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .slice(-10)
+      .map(([dt, v]) => ({ day: dt.slice(5), rate: calcPct(v.attended, v.total) }));
+
+    sendJson(res, 200, {
+      ok: true,
+      source: 'fallback',
+      stats: {
+        totalStudents: stAll.count ?? 0,
+        pendingStudents: stPend.count ?? 0,
+        totalTeachers: tAll.count ?? 0,
+        pendingTeachersAndInvites: (tPend.count ?? 0) + (invPend.count ?? 0),
+        activeDepartments: deptRes.count ?? 0,
+        activeCourses: coursesRes.count ?? 0,
+        activeClasses: divRes.count ?? 0,
+        totalSubjects: subRes.count ?? 0,
+        todaySessions: conductedToday,
+        pendingTodaySubmissions: Math.max(0, scheduledToday - conductedToday),
+        todayAttendancePct: calcPct(attendedToday, todayMarks.length),
+        pendingCorrections: corrRes.count ?? 0,
+        pendingLeaves: leavesRes.count ?? 0,
+        totalAssessedFines,
+      },
+      trendData,
+      logs: logsRes.data ?? [],
+    });
+    return true;
+  }
+
+  // 2. GET /api/dashboard/teacher/overview
+  if (subPath === '/teacher/overview') {
+    if (session.role !== 'teacher') {
+      return sendJson(res, 403, { error: 'Teacher privileges required.' }), true;
+    }
+
+    const { data: teacherRow } = await db
+      .from('teachers')
+      .select('id')
+      .eq('profile_id', session.userId)
+      .eq('approval_status', 'approved')
+      .eq('is_active', true)
+      .maybeSingle();
+
+    if (!teacherRow) {
+      return sendJson(res, 403, { error: 'Verified active teacher record required.' }), true;
+    }
+
+    const { data: rpcData, error: rpcErr } = await db.rpc('get_teacher_dashboard_overview', {
+      p_teacher_id: teacherRow.id,
+      p_today: today,
+      p_dow: dow,
+    });
+
+    if (!rpcErr && rpcData) {
+      sendJson(res, 200, { ok: true, source: 'rpc', ...(rpcData as Record<string, unknown>) });
+      return true;
+    }
+
+    const [assignRes, ttRes, sessTodayRes, sessRecentRes, draftRes, corrRes] = await Promise.all([
+      db
+        .from('teacher_subject_assignments')
+        .select('*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*)))')
+        .eq('teacher_id', teacherRow.id),
+      db
+        .from('timetable_entries')
+        .select('*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*))), time_slot:time_slots(*)')
+        .eq('teacher_id', teacherRow.id)
+        .eq('day_of_week', dow),
+      db.from('attendance_sessions').select('*').eq('teacher_id', teacherRow.id).eq('session_date', today),
+      db
+        .from('attendance_sessions')
+        .select('*, subject:subjects(code, name), division:divisions(name)')
+        .eq('teacher_id', teacherRow.id)
+        .order('session_date', { ascending: false })
+        .limit(7),
+      db
+        .from('attendance_drafts')
+        .select('*, subject:subjects(code, name), division:divisions(name), time_slot:time_slots(label)')
+        .eq('teacher_id', teacherRow.id)
+        .order('updated_at', { ascending: false }),
+      db
+        .from('attendance_corrections')
+        .select('id', { count: 'exact', head: true })
+        .eq('teacher_id', teacherRow.id)
+        .in('approval_status', ['pending', 'under_review']),
+    ]);
+
+    const sortedLectures = ((ttRes.data as Array<{ time_slot?: { sort_order?: number } }> | null) ?? []).sort(
+      (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
+    );
+
+    sendJson(res, 200, {
+      ok: true,
+      source: 'fallback',
+      assignments: assignRes.data ?? [],
+      todayLectures: sortedLectures,
+      todaySessions: sessTodayRes.data ?? [],
+      recentSessions: sessRecentRes.data ?? [],
+      drafts: draftRes.data ?? [],
+      pendingCorrections: corrRes.count ?? 0,
+    });
+    return true;
+  }
+
+  // 3. GET /api/dashboard/student/overview
+  if (subPath === '/student/overview') {
+    if (session.role !== 'student') {
+      return sendJson(res, 403, { error: 'Student privileges required.' }), true;
+    }
+
+    const { data: studentRow } = await db
+      .from('students')
+      .select('id, division_id, academic_year_id, semester_id, course_id')
+      .eq('profile_id', session.userId)
+      .eq('verification_status', 'verified')
+      .eq('is_active', true)
+      .maybeSingle();
+
+    if (!studentRow) {
+      return sendJson(res, 403, { error: 'Verified active student record required.' }), true;
+    }
+
+    const { data: rpcData, error: rpcErr } = await db.rpc('get_student_dashboard_overview', {
+      p_student_id: studentRow.id,
+      p_today: today,
+      p_dow: dow,
+    });
+
+    if (!rpcErr && rpcData) {
+      sendJson(res, 200, { ok: true, source: 'rpc', ...(rpcData as Record<string, unknown>) });
+      return true;
+    }
+
+    const [statsRes, recRes, ttRes, calRes, annRes] = await Promise.all([
+      db.rpc('get_student_subject_stats', { p_student_id: studentRow.id }),
+      db
+        .from('attendance_records')
+        .select(
+          'id, session_id, student_id, status, remarks, marked_at, session:attendance_sessions(session_date, lecture_type, subject_id, subject:subjects(code, name), time_slot:time_slots(start_time, end_time), teacher:teachers(profile:profiles!teachers_profile_id_fkey(full_name)))'
+        )
+        .eq('student_id', studentRow.id)
+        .order('marked_at', { ascending: false })
+        .limit(200),
+      db
+        .from('timetable_entries')
+        .select('*, subject:subjects(id, code, name), time_slot:time_slots(*), teacher:teachers(profile:profiles!teachers_profile_id_fkey(full_name))')
+        .eq('division_id', studentRow.division_id)
+        .eq('day_of_week', dow)
+        .neq('status', 'cancelled'),
+      db
+        .from('academic_calendar')
+        .select('*')
+        .eq('academic_year_id', studentRow.academic_year_id)
+        .gte('event_date', today)
+        .order('event_date')
+        .limit(4),
+      db.from('announcements').select('*').order('publish_at', { ascending: false }).limit(5),
+    ]);
+
+    type RecRow = {
+      id: string;
+      status: string;
+      marked_at: string;
+      session?: { session_date?: string; lecture_type?: string } | null;
+    };
+    const allRecs = (recRes.data as RecRow[] | null) ?? [];
+    const theoryList = allRecs.filter((r) => r.session?.lecture_type === 'Theory' || r.session?.lecture_type === 'Tutorial');
+    const practicalList = allRecs.filter((r) => r.session?.lecture_type === 'Practical');
+
+    const nowIso = new Date().toISOString();
+    const announcements = ((annRes.data as Array<Record<string, unknown>> | null) ?? []).filter(
+      (a) =>
+        (!a.expires_at || String(a.expires_at) > nowIso) &&
+        (a.target_scope === 'all' ||
+          a.target_scope === 'students' ||
+          a.target_division_id === studentRow.division_id ||
+          a.target_semester_id === studentRow.semester_id ||
+          a.target_course_id === studentRow.course_id)
+    );
+
+    const sortedLectures = ((ttRes.data as Array<{ time_slot?: { sort_order?: number } }> | null) ?? []).sort(
+      (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
+    );
+
+    sendJson(res, 200, {
+      ok: true,
+      source: 'fallback',
+      subjectStats: statsRes.data ?? [],
+      typeBreakdown: {
+        theoryTotal: theoryList.length,
+        theoryAttended: theoryList.filter((r) => ['present', 'late', 'approved_leave'].includes(r.status)).length,
+        practicalTotal: practicalList.length,
+        practicalAttended: practicalList.filter((r) => ['present', 'late', 'approved_leave'].includes(r.status)).length,
+      },
+      todayLectures: sortedLectures,
+      calendarEvents: calRes.data ?? [],
+      announcements,
+      recentRecords: allRecs.slice(0, 15),
+      compactRecords: allRecs.map((r) => ({
+        id: r.id,
+        status: r.status,
+        marked_at: r.marked_at,
+        session: r.session ? { session_date: r.session.session_date, lecture_type: r.session.lecture_type } : null,
+      })),
+    });
+    return true;
+  }
+
+  // 4. GET /api/dashboard/perf (Admin-only live runtime telemetry without PII)
+  if (subPath === '/perf') {
+    if (session.role !== 'admin') {
+      return sendJson(res, 403, { error: 'Administrator privileges required.' }), true;
+    }
+    sendJson(res, 200, { ok: true, ...getApiPerformanceSummary() });
+    return true;
+  }
+
+  return false;
+}

@@ -43,6 +43,7 @@ import {
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
+import { prefetchRouteChunk } from '../../lib/prefetch';
 import { BrandLogo } from '../ui/BrandLogo';
 import { ConnectivityBanner, usePwaInstall } from '../ui/ConnectivityBanner';
 import { CommandPalette } from '../shared/CommandPalette';
@@ -230,23 +231,27 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const userId = user?.id ?? null;
+
   useEffect(() => {
-    if (!isSupabaseConfigured || !user) return;
+    if (!isSupabaseConfigured || !userId) return;
+    let active = true;
     const loadUnread = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       const { count } = await supabase
         .from('notifications')
         .select('id', { count: 'exact', head: true })
-        .eq('user_id', user.id)
+        .eq('user_id', userId)
         .eq('is_read', false);
-      setUnreadCount(count ?? 0);
+      if (active) setUnreadCount(count ?? 0);
     };
     void loadUnread();
 
     const channel = supabase
-      .channel(`notifications-badge-${user.id}`)
+      .channel(`notifications-badge-${userId}`)
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'notifications', filter: `user_id=eq.${user.id}` },
+        { event: '*', schema: 'public', table: 'notifications', filter: `user_id=eq.${userId}` },
         () => {
           void loadUnread();
         }
@@ -254,9 +259,10 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
       .subscribe();
 
     return () => {
+      active = false;
       void supabase.removeChannel(channel);
     };
-  }, [user]);
+  }, [userId]);
 
   const handleLogout = async () => {
     await signOut();
@@ -297,6 +303,8 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
                   key={item.to}
                   to={item.to}
                   end={item.end}
+                  onMouseEnter={() => prefetchRouteChunk(item.to)}
+                  onFocus={() => prefetchRouteChunk(item.to)}
                   title={collapsed ? item.label : undefined}
                   className={({ isActive }) =>
                     `flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${

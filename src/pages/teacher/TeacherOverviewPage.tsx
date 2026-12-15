@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useMemo } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
 import {
   BookOpen,
   CheckCircle2,
@@ -10,18 +11,16 @@ import {
   GitPullRequest,
   History,
 } from 'lucide-react';
-import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { supabase } from '../../lib/supabase';
+import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
-import { CardSkeleton, TableSkeleton } from '../../components/ui/Skeleton';
+import { TableSkeleton } from '../../components/ui/Skeleton';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { EmptyState } from '../../components/ui/EmptyState';
 import {
   formatDateDisplay,
   formatTime12h,
-  getCurrentDayOfWeekInKolkata,
-  getCurrentTimeHHMMInKolkata,
   getGreetingInKolkata,
+  getCurrentTimeHHMMInKolkata,
   getTodayInKolkata,
 } from '../../utils/attendance';
 import type {
@@ -31,77 +30,48 @@ import type {
   TimetableEntry,
 } from '../../types/database';
 
+const TeacherSessionsBarChart = lazy(() =>
+  import('../../components/charts/OverviewCharts').then((m) => ({ default: m.TeacherSessionsBarChart }))
+);
+
+interface TeacherOverviewResponse {
+  assignments: TeacherSubjectAssignment[];
+  todayLectures: TimetableEntry[];
+  todaySessions: AttendanceSession[];
+  recentSessions: AttendanceSession[];
+  drafts: AttendanceDraft[];
+  pendingCorrections: number;
+}
+
 export function TeacherOverviewPage() {
   const { teacher, profile } = useAuth();
   const navigate = useNavigate();
 
-  const [loading, setLoading] = useState(true);
-  const [assignments, setAssignments] = useState<TeacherSubjectAssignment[]>([]);
-  const [todayLectures, setTodayLectures] = useState<TimetableEntry[]>([]);
-  const [todaySessions, setTodaySessions] = useState<AttendanceSession[]>([]);
-  const [recentSessions, setRecentSessions] = useState<AttendanceSession[]>([]);
-  const [drafts, setDrafts] = useState<AttendanceDraft[]>([]);
-  const [pendingCorrections, setPendingCorrections] = useState(0);
-
-  useEffect(() => {
-    if (!teacher) return;
-    const load = async () => {
-      setLoading(true);
-      const today = getTodayInKolkata();
-      const dayOfWeek = getCurrentDayOfWeekInKolkata();
-
-      const [assignRes, ttRes, sessTodayRes, sessRecentRes, draftRes, corrRes] = await Promise.all([
-        supabase
-          .from('teacher_subject_assignments')
-          .select('*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*)))')
-          .eq('teacher_id', teacher.id),
-        supabase
-          .from('timetable_entries')
-          .select(
-            '*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*))), time_slot:time_slots(*)'
-          )
-          .eq('teacher_id', teacher.id)
-          .eq('day_of_week', dayOfWeek),
-        supabase
-          .from('attendance_sessions')
-          .select('*')
-          .eq('teacher_id', teacher.id)
-          .eq('session_date', today),
-        supabase
-          .from('attendance_sessions')
-          .select('*, subject:subjects(code, name), division:divisions(name)')
-          .eq('teacher_id', teacher.id)
-          .order('session_date', { ascending: false })
-          .limit(7),
-        supabase
-          .from('attendance_drafts')
-          .select('*, subject:subjects(code, name), division:divisions(name), time_slot:time_slots(label)')
-          .eq('teacher_id', teacher.id)
-          .order('updated_at', { ascending: false }),
-        supabase
-          .from('attendance_corrections')
-          .select('id', { count: 'exact', head: true })
-          .eq('teacher_id', teacher.id)
-          .in('approval_status', ['pending', 'under_review']),
-      ]);
-
-      if (assignRes.data) setAssignments(assignRes.data as TeacherSubjectAssignment[]);
-      if (ttRes.data) {
-        setTodayLectures(
-          (ttRes.data as TimetableEntry[]).sort(
-            (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
-          )
-        );
+  const { data, isLoading, isFetching, error, refetch } = useQuery<TeacherOverviewResponse>({
+    queryKey: ['dashboard', 'teacher', 'overview', teacher?.id ?? 'anon'],
+    enabled: Boolean(teacher?.id),
+    staleTime: 25_000,
+    queryFn: async () => {
+      const res = await apiRequest<TeacherOverviewResponse>('/api/dashboard/teacher/overview', { method: 'GET' });
+      if (!res.ok || !res.data) {
+        throw new Error(res.error ?? 'Failed to load teacher overview.');
       }
-      if (sessTodayRes.data) setTodaySessions(sessTodayRes.data as AttendanceSession[]);
-      if (sessRecentRes.data) setRecentSessions(sessRecentRes.data as AttendanceSession[]);
-      if (draftRes.data) setDrafts(draftRes.data as AttendanceDraft[]);
-      setPendingCorrections(corrRes.count ?? 0);
-      setLoading(false);
-    };
+      return res.data;
+    },
+  });
 
-    void load();
-  }, [teacher]);
+  const assignments = useMemo(() => data?.assignments ?? [], [data?.assignments]);
+  const todayLectures = useMemo(
+    () =>
+      [...(data?.todayLectures ?? [])].sort(
+        (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
+      ),
+    [data?.todayLectures]
+  );
+  const todaySessions = useMemo(() => data?.todaySessions ?? [], [data?.todaySessions]);
+  const recentSessions = useMemo(() => data?.recentSessions ?? [], [data?.recentSessions]);
+  const drafts = useMemo(() => data?.drafts ?? [], [data?.drafts]);
+  const pendingCorrections = data?.pendingCorrections ?? 0;
 
   const nowHHMM = getCurrentTimeHHMMInKolkata();
   const activeTodayLectures = todayLectures.filter((l) => l.status !== 'cancelled');
@@ -127,22 +97,17 @@ export function TeacherOverviewPage() {
     return [...map.entries()].map(([division, sessions]) => ({ division, sessions }));
   }, [recentSessions]);
 
-  if (loading) {
-    return (
-      <div className="space-y-6">
-        <CardSkeleton count={4} />
-        <TableSkeleton rows={4} />
-      </div>
-    );
-  }
+  const val = (v: number) =>
+    isLoading && !data ? <span className="inline-block h-7 w-10 rounded bg-slate-200 dark:bg-zinc-800 animate-pulse align-middle" /> : v;
 
   return (
     <div className="space-y-6">
-      {/* Header */}
+      {/* Header renders immediately */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <p className="text-xs font-semibold uppercase tracking-wider text-[#4F46E5] dark:text-[#818CF8]">
             {formatDateDisplay(getTodayInKolkata())} &middot; {teacher?.department?.name}
+            {isFetching && data ? ' · Syncing…' : ''}
           </p>
           <h1 className="font-display text-2xl sm:text-3xl font-bold mt-0.5">
             {getGreetingInKolkata()}, {profile?.full_name}
@@ -153,6 +118,13 @@ export function TeacherOverviewPage() {
           Take Attendance
         </Link>
       </div>
+
+      {error && !data && (
+        <div className="card-surface p-4 border-l-4 border-l-[#DC2626] flex items-center justify-between gap-3">
+          <p className="text-xs text-[#DC2626]">{error instanceof Error ? error.message : 'Failed to load dashboard.'}</p>
+          <button type="button" onClick={() => void refetch()} className="btn-secondary text-xs px-3 py-1.5">Retry</button>
+        </div>
+      )}
 
       {/* Saved Drafts Banner */}
       {drafts.length > 0 && (
@@ -244,19 +216,19 @@ export function TeacherOverviewPage() {
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 tabular-metrics">
         <div className="card-surface p-4">
           <p className="text-xs text-[#64748B] flex items-center gap-1.5"><Clock className="w-3.5 h-3.5 text-[#D97706]" /> Pending Today</p>
-          <p className="mt-1 text-2xl font-bold text-[#D97706]">{pendingCount}</p>
+          <p className="mt-1 text-2xl font-bold text-[#D97706]">{val(pendingCount)}</p>
         </div>
         <div className="card-surface p-4">
           <p className="text-xs text-[#64748B] flex items-center gap-1.5"><CheckCircle2 className="w-3.5 h-3.5 text-[#059669]" /> Completed Today</p>
-          <p className="mt-1 text-2xl font-bold text-[#059669]">{completedCount}</p>
+          <p className="mt-1 text-2xl font-bold text-[#059669]">{val(completedCount)}</p>
         </div>
         <div className="card-surface p-4">
           <p className="text-xs text-[#64748B] flex items-center gap-1.5"><BookOpen className="w-3.5 h-3.5 text-[#4F46E5]" /> Assigned Subjects</p>
-          <p className="mt-1 text-2xl font-bold">{new Set(assignments.map((a) => a.subject_id)).size}</p>
+          <p className="mt-1 text-2xl font-bold">{val(new Set(assignments.map((a) => a.subject_id)).size)}</p>
         </div>
         <div className="card-surface p-4">
           <p className="text-xs text-[#64748B] flex items-center gap-1.5"><GitPullRequest className="w-3.5 h-3.5 text-[#DC2626]" /> Pending Corrections</p>
-          <p className="mt-1 text-2xl font-bold">{pendingCorrections}</p>
+          <p className="mt-1 text-2xl font-bold">{val(pendingCorrections)}</p>
         </div>
       </div>
 
@@ -289,7 +261,9 @@ export function TeacherOverviewPage() {
               Weekly Schedule
             </Link>
           </div>
-          {todayLectures.length === 0 ? (
+          {isLoading && !data ? (
+            <div className="p-4"><TableSkeleton rows={3} /></div>
+          ) : todayLectures.length === 0 ? (
             <div className="p-6">
               <EmptyState title="No lectures scheduled today" description="Use Take Attendance to record an unscheduled or makeup session." />
             </div>
@@ -342,19 +316,15 @@ export function TeacherOverviewPage() {
 
         <div className="card-surface p-5 space-y-4">
           <h2 className="text-base font-semibold">Recent Sessions by Division</h2>
-          {recentChartData.length === 0 ? (
+          {isLoading && !data ? (
+            <div className="h-48 rounded-lg bg-slate-100 dark:bg-zinc-800 animate-pulse" />
+          ) : recentChartData.length === 0 ? (
             <p className="text-xs text-[#64748B]">No submitted sessions yet.</p>
           ) : (
             <div className="h-48">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={recentChartData}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
-                  <XAxis dataKey="division" tick={{ fontSize: 11 }} />
-                  <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
-                  <Tooltip />
-                  <Bar dataKey="sessions" fill="#4F46E5" radius={[6, 6, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
+              <Suspense fallback={<div className="h-48 rounded-lg bg-slate-100 dark:bg-zinc-800 animate-pulse" />}>
+                <TeacherSessionsBarChart data={recentChartData} />
+              </Suspense>
             </div>
           )}
         </div>

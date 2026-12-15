@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   Award,
@@ -13,10 +14,10 @@ import {
   TrendingUp,
   XCircle,
 } from 'lucide-react';
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { supabase } from '../../lib/supabase';
+import { isSupabaseConfigured, supabase } from '../../lib/supabase';
+import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
-import { CardSkeleton, TableSkeleton } from '../../components/ui/Skeleton';
+import { TableSkeleton } from '../../components/ui/Skeleton';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { assessAttendanceRisk } from '../../utils/intelligence';
 import {
@@ -26,7 +27,6 @@ import {
   formatDateDisplay,
   formatTime12h,
   getAttendanceHealth,
-  getCurrentDayOfWeekInKolkata,
   getCurrentTimeHHMMInKolkata,
   getGreetingInKolkata,
   getTodayInKolkata,
@@ -39,103 +39,80 @@ import type {
   TimetableEntry,
 } from '../../types/database';
 
+const StudentWeeklyAreaChart = lazy(() =>
+  import('../../components/charts/OverviewCharts').then((m) => ({ default: m.StudentWeeklyAreaChart }))
+);
+
+interface StudentOverviewResponse {
+  subjectStats: StudentSubjectStat[];
+  typeBreakdown: {
+    theoryTotal: number;
+    theoryAttended: number;
+    practicalTotal: number;
+    practicalAttended: number;
+  };
+  todayLectures: TimetableEntry[];
+  calendarEvents: AcademicCalendarEvent[];
+  announcements: Announcement[];
+  recentRecords: AttendanceRecord[];
+  compactRecords: AttendanceRecord[];
+}
+
 export function StudentOverviewPage() {
   const { student, settings } = useAuth();
-  const [subjectStats, setSubjectStats] = useState<StudentSubjectStat[]>([]);
-  const [records, setRecords] = useState<AttendanceRecord[]>([]);
-  const [todayLectures, setTodayLectures] = useState<TimetableEntry[]>([]);
-  const [calendarEvents, setCalendarEvents] = useState<AcademicCalendarEvent[]>([]);
-  const [announcements, setAnnouncements] = useState<Announcement[]>([]);
-  const [lastUpdated, setLastUpdated] = useState<string>('');
-  const [loading, setLoading] = useState(true);
+  const queryClient = useQueryClient();
   const [showStreaks, setShowStreaks] = useState(true);
 
   const minThreshold = settings?.min_attendance_percentage ?? 75;
   const warningThreshold = settings?.warning_threshold_percentage ?? 80;
+  const studentId = student?.id ?? null;
 
-  const loadData = useCallback(async () => {
-    if (!student) return;
-    setLoading(true);
-    const dayOfWeek = getCurrentDayOfWeekInKolkata();
-    const today = getTodayInKolkata();
-
-    const [statsRes, recRes, ttRes, calRes, annRes] = await Promise.all([
-      supabase.rpc('get_student_subject_stats', { p_student_id: student.id }),
-      supabase
-        .from('attendance_records')
-        .select(
-          '*, session:attendance_sessions(session_date, lecture_type, subject_id, subject:subjects(code, name), time_slot:time_slots(start_time, end_time), teacher:teachers(profile:profiles!teachers_profile_id_fkey(full_name)))'
-        )
-        .eq('student_id', student.id)
-        .order('marked_at', { ascending: false }),
-      supabase
-        .from('timetable_entries')
-        .select('*, subject:subjects(id, code, name), time_slot:time_slots(*), teacher:teachers(profile:profiles!teachers_profile_id_fkey(full_name))')
-        .eq('division_id', student.division_id)
-        .eq('day_of_week', dayOfWeek)
-        .neq('status', 'cancelled'),
-      supabase
-        .from('academic_calendar')
-        .select('*')
-        .eq('academic_year_id', student.academic_year_id)
-        .gte('event_date', today)
-        .order('event_date')
-        .limit(4),
-      supabase
-        .from('announcements')
-        .select('*')
-        .order('publish_at', { ascending: false })
-        .limit(5),
-    ]);
-
-    if (statsRes.data) setSubjectStats(statsRes.data as StudentSubjectStat[]);
-    if (recRes.data) setRecords(recRes.data as AttendanceRecord[]);
-    if (ttRes.data) {
-      setTodayLectures(
-        (ttRes.data as TimetableEntry[]).sort(
-          (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
-        )
-      );
-    }
-    if (calRes.data) setCalendarEvents(calRes.data as AcademicCalendarEvent[]);
-    if (annRes.data) {
-      const nowIso = new Date().toISOString();
-      setAnnouncements(
-        (annRes.data as Announcement[]).filter(
-          (a) =>
-            (!a.expires_at || a.expires_at > nowIso) &&
-            (a.target_scope === 'all' ||
-              a.target_scope === 'students' ||
-              a.target_division_id === student.division_id ||
-              a.target_semester_id === student.semester_id ||
-              a.target_course_id === student.course_id)
-        )
-      );
-    }
-    setLastUpdated(new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' }));
-    setLoading(false);
-  }, [student]);
+  const { data, isLoading, isFetching, dataUpdatedAt, error, refetch } = useQuery<StudentOverviewResponse>({
+    queryKey: ['dashboard', 'student', 'overview', studentId ?? 'anon'],
+    enabled: Boolean(studentId),
+    staleTime: 25_000,
+    queryFn: async () => {
+      const res = await apiRequest<StudentOverviewResponse>('/api/dashboard/student/overview', { method: 'GET' });
+      if (!res.ok || !res.data) {
+        throw new Error(res.error ?? 'Failed to load student overview.');
+      }
+      return res.data;
+    },
+  });
 
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
-
-  useEffect(() => {
-    if (!student) return;
+    if (!isSupabaseConfigured || !studentId) return;
     const channel = supabase
-      .channel(`student-attendance-${student.id}`)
+      .channel(`student-attendance-${studentId}`)
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'attendance_records', filter: `student_id=eq.${student.id}` },
+        { event: '*', schema: 'public', table: 'attendance_records', filter: `student_id=eq.${studentId}` },
         () => {
-          void loadData();
+          if (typeof document !== 'undefined' && document.hidden) return;
+          void queryClient.invalidateQueries({ queryKey: ['dashboard', 'student', 'overview', studentId] });
         }
       )
       .subscribe();
     return () => {
       void supabase.removeChannel(channel);
     };
-  }, [student, loadData]);
+  }, [studentId, queryClient]);
+
+  const subjectStats = useMemo(() => data?.subjectStats ?? [], [data?.subjectStats]);
+  const records = useMemo(() => data?.recentRecords ?? [], [data?.recentRecords]);
+  const compactRecords = useMemo(() => data?.compactRecords ?? data?.recentRecords ?? [], [data?.compactRecords, data?.recentRecords]);
+  const todayLectures = useMemo(
+    () =>
+      [...(data?.todayLectures ?? [])].sort(
+        (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
+      ),
+    [data?.todayLectures]
+  );
+  const calendarEvents = data?.calendarEvents ?? [];
+  const announcements = data?.announcements ?? [];
+  const lastUpdated = dataUpdatedAt
+    ? new Date(dataUpdatedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })
+    : '';
 
   const totals = useMemo(() => {
     const conducted = subjectStats.reduce((sum, s) => sum + Number(s.total_conducted), 0);
@@ -152,16 +129,12 @@ export function StudentOverviewPage() {
 
     const risk = assessAttendanceRisk(pct, minThreshold, conducted, remainingScheduled, effective);
 
-    const theoryList = records.filter((r) => r.session?.lecture_type === 'Theory' || r.session?.lecture_type === 'Tutorial');
-    const practicalList = records.filter((r) => r.session?.lecture_type === 'Practical');
-    const calcTypePct = (arr: AttendanceRecord[]) => {
-      if (arr.length === 0) return null;
-      const att = arr.filter((r) => r.status === 'present' || r.status === 'late' || r.status === 'approved_leave').length;
-      return calculateAttendancePercentage(att, arr.length);
-    };
+    const tb = data?.typeBreakdown;
+    const theoryPct = tb && tb.theoryTotal > 0 ? calculateAttendancePercentage(tb.theoryAttended, tb.theoryTotal) : null;
+    const practicalPct = tb && tb.practicalTotal > 0 ? calculateAttendancePercentage(tb.practicalAttended, tb.practicalTotal) : null;
 
     const todayStr = getTodayInKolkata();
-    const todayMarks = records.filter((r) => r.session?.session_date === todayStr);
+    const todayMarks = compactRecords.filter((r) => r.session?.session_date === todayStr);
 
     const calc = calculateSmartRecovery({
       attended: effective,
@@ -179,12 +152,12 @@ export function StudentOverviewPage() {
       health,
       risk,
       remainingScheduled,
-      theoryPct: calcTypePct(theoryList),
-      practicalPct: calcTypePct(practicalList),
+      theoryPct,
+      practicalPct,
       todayMarks,
       calc,
     };
-  }, [subjectStats, records, minThreshold, warningThreshold]);
+  }, [subjectStats, compactRecords, data?.typeBreakdown, minThreshold, warningThreshold]);
 
   const nextLecture = useMemo(() => {
     const nowHHMM = getCurrentTimeHHMMInKolkata();
@@ -202,7 +175,7 @@ export function StudentOverviewPage() {
 
   const weeklyTrend = useMemo(() => {
     const buckets = new Map<string, { week: string; attended: number; total: number }>();
-    records.forEach((rec) => {
+    compactRecords.forEach((rec) => {
       const dateStr = rec.session?.session_date;
       if (!dateStr) return;
       const d = new Date(`${dateStr}T00:00:00`);
@@ -222,21 +195,12 @@ export function StudentOverviewPage() {
       .sort(([a], [b]) => a.localeCompare(b))
       .slice(-6)
       .map(([, v]) => ({ week: v.week, percentage: calculateAttendancePercentage(v.attended, v.total) }));
-  }, [records]);
+  }, [compactRecords]);
 
   const streaks = useMemo(
-    () => computeAttendanceStreaks(records, totals.conducted > 0 && totals.pct >= minThreshold),
-    [records, totals.conducted, totals.pct, minThreshold]
+    () => computeAttendanceStreaks(compactRecords, totals.conducted > 0 && totals.pct >= minThreshold),
+    [compactRecords, totals.conducted, totals.pct, minThreshold]
   );
-
-  if (loading) {
-    return (
-      <div className="space-y-6">
-        <CardSkeleton count={4} />
-        <TableSkeleton rows={4} />
-      </div>
-    );
-  }
 
   const ringRadius = 54;
   const ringCircumference = 2 * Math.PI * ringRadius;
@@ -250,11 +214,12 @@ export function StudentOverviewPage() {
 
   return (
     <div className="space-y-6">
-      {/* Personalized Greeting Header */}
+      {/* Personalized Greeting Header Renders Immediately */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <p className="text-xs font-semibold uppercase tracking-wider text-[#4F46E5] dark:text-[#818CF8]">
             {formatDateDisplay(getTodayInKolkata())} &middot; {student?.semester?.name} &middot; {student?.division?.name}
+            {isFetching && data ? ' · Syncing…' : ''}
           </p>
           <h1 className="font-display text-2xl sm:text-3xl font-bold mt-0.5">
             {getGreetingInKolkata()}, {student?.full_name.split(' ')[0]}
@@ -278,6 +243,13 @@ export function StudentOverviewPage() {
           </Link>
         </div>
       </div>
+
+      {error && !data && (
+        <div className="card-surface p-4 border-l-4 border-l-[#DC2626] flex items-center justify-between gap-3">
+          <p className="text-xs text-[#DC2626]">{error instanceof Error ? error.message : 'Unable to load dashboard summary.'}</p>
+          <button type="button" onClick={() => void refetch()} className="btn-secondary text-xs px-3 py-1.5">Retry</button>
+        </div>
+      )}
 
       {/* Institutional Announcements */}
       {announcements.length > 0 && (
@@ -463,19 +435,15 @@ export function StudentOverviewPage() {
 
         <div className="card-surface p-5 space-y-4">
           <h2 className="text-base font-semibold">Weekly Attendance Trend</h2>
-          {weeklyTrend.length === 0 ? (
+          {isLoading && !data ? (
+            <div className="h-52 rounded-lg bg-slate-100 dark:bg-zinc-800 animate-pulse" />
+          ) : weeklyTrend.length === 0 ? (
             <div className="h-48 flex items-center justify-center text-xs text-[#64748B]">No recorded lectures yet.</div>
           ) : (
             <div className="h-52">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={weeklyTrend}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
-                  <XAxis dataKey="week" tick={{ fontSize: 11 }} />
-                  <YAxis domain={[0, 100]} tick={{ fontSize: 11 }} />
-                  <Tooltip />
-                  <Area type="monotone" dataKey="percentage" stroke="#4F46E5" fill="#818CF8" fillOpacity={0.22} />
-                </AreaChart>
-              </ResponsiveContainer>
+              <Suspense fallback={<div className="h-52 rounded-lg bg-slate-100 dark:bg-zinc-800 animate-pulse" />}>
+                <StudentWeeklyAreaChart data={weeklyTrend} />
+              </Suspense>
             </div>
           )}
         </div>
@@ -569,7 +537,9 @@ export function StudentOverviewPage() {
             Calendar &amp; Full History
           </Link>
         </div>
-        {records.length === 0 ? (
+        {isLoading && !data ? (
+          <div className="p-4"><TableSkeleton rows={3} /></div>
+        ) : records.length === 0 ? (
           <div className="p-6 text-sm text-[#64748B]">No attendance records yet.</div>
         ) : (
           <div className="overflow-x-auto">

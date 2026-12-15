@@ -213,7 +213,7 @@ export async function promoteRestrictedSession(params: {
     .update({ revoked_at: new Date().toISOString(), revoked_reason: 'Rotated after challenge completion' })
     .eq('id', params.sessionId);
 
-  return createServerSession({
+  const created = await createServerSession({
     req: params.req,
     res: params.res,
     userId: params.userId,
@@ -222,6 +222,7 @@ export async function promoteRestrictedSession(params: {
     pendingChallengeId: null,
     rememberMe: params.rememberMe,
   });
+  return { newSessionId: created.sessionId, csrfToken: created.csrfToken };
 }
 
 export async function revokeCurrentSession(req: IncomingMessage, res: ServerResponse): Promise<void> {

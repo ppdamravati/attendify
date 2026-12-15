@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Navigate, useLocation } from 'react-router-dom';
+import React, { Suspense, useState } from 'react';
+import { Navigate, Outlet, useLocation } from 'react-router-dom';
 import QRCode from 'qrcode';
 import { ShieldAlert, Clock, KeyRound, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
@@ -11,7 +11,7 @@ import { PasswordStrengthField, OtpSixDigitInput } from '../auth/OtpAndPasswordW
 
 interface ProtectedRouteProps {
   allowedRoles: UserRole[];
-  children: React.ReactNode;
+  children?: React.ReactNode;
 }
 
 export function getDashboardPathForRole(role: UserRole | undefined): string {
@@ -319,5 +319,22 @@ export function ProtectedRoute({ allowedRoles, children }: ProtectedRouteProps) 
     return <Navigate to="/account/pending" replace />;
   }
 
-  return <DashboardLayout role={profile.role}>{children}</DashboardLayout>;
+  return (
+    <DashboardLayout role={profile.role}>
+      <Suspense
+        fallback={
+          <div className="space-y-4 py-4">
+            <div className="h-8 w-56 rounded-lg bg-slate-200 dark:bg-zinc-800 animate-pulse" />
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              {Array.from({ length: 4 }).map((_, i) => (
+                <div key={i} className="h-24 rounded-xl bg-slate-200 dark:bg-zinc-800 animate-pulse" />
+              ))}
+            </div>
+          </div>
+        }
+      >
+        {children ?? <Outlet />}
+      </Suspense>
+    </DashboardLayout>
+  );
 }

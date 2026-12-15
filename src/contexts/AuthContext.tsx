@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { clearPrivateQueryCache } from '../lib/queryClient';
 import { apiRequest, setCsrfToken } from '../utils/apiClient';
 import {
   clearSensitiveBrowserState,
@@ -345,11 +346,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     // Hydrate directly in 0ms when server returns profile context instead of an extra /session roundtrip
     if (res.data?.profile) {
+      clearPrivateQueryCache();
       applyServerSession({
         ...res.data,
         authenticated: res.data.profile.status === 'active',
       });
     } else {
+      clearPrivateQueryCache();
       await refreshAuthData();
     }
     return {
@@ -498,6 +501,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     setCsrfToken(null);
     clearSensitiveBrowserState();
+    clearPrivateQueryCache();
     setSession(null);
     setUser(null);
     setProfile(null);

@@ -1,8 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { sendJson } from './lib/http';
 import { getServerConfig } from './lib/env';
+import { recordApiTiming } from './lib/perf';
 import { handleAuthRoute } from './routes/authRoutes';
 import { handleAdminRoute } from './routes/adminRoutes';
+import { handleDashboardRoute } from './routes/dashboardRoutes';
 import { handleDataRoute } from './routes/dataRoutes';
 import { handleRestGateway } from './routes/dbGateway';
 
@@ -12,6 +14,24 @@ export async function dispatchApiRequest(
   res: ServerResponse
 ): Promise<void> {
   const pathOnly = rawUrl.split('?')[0].replace(/^\/api/, '') || '/';
+  const startedAt = performance.now();
+
+  const originalEnd = res.end.bind(res);
+  res.end = ((...args: Parameters<ServerResponse['end']>) => {
+    const durationMs = Number((performance.now() - startedAt).toFixed(1));
+    if (!res.headersSent) {
+      res.setHeader('Server-Timing', `app;dur=${durationMs}`);
+      res.setHeader('X-Response-Time-Ms', String(durationMs));
+    }
+    recordApiTiming({
+      route: pathOnly,
+      method: req.method ?? 'GET',
+      status: res.statusCode || 200,
+      durationMs,
+      recordedAt: new Date().toISOString(),
+    });
+    return originalEnd(...args);
+  }) as ServerResponse['end'];
 
   // Safe health endpoint (never exposes secrets)
   if (pathOnly === '/health' && req.method === 'GET') {
@@ -32,6 +52,11 @@ export async function dispatchApiRequest(
 
     if (pathOnly.startsWith('/admin/')) {
       const handled = await handleAdminRoute(pathOnly.slice('/admin'.length), req, res);
+      if (handled) return;
+    }
+
+    if (pathOnly.startsWith('/dashboard/')) {
+      const handled = await handleDashboardRoute(pathOnly.slice('/dashboard'.length), req, res);
       if (handled) return;
     }
 

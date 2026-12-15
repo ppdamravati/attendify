@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { BookOpen, ArrowUpDown, CheckCircle2, ClipboardCheck, Clock, RotateCcw, Save, Search, ShieldCheck, Trash2, Undo2, Users, WifiOff, XCircle } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
@@ -31,6 +31,105 @@ interface PrefillState {
 }
 
 type FilterMode = 'all' | 'unmarked' | 'present' | 'absent' | 'late';
+
+const StudentMarkRow = memo(function StudentMarkRow({
+  student: st,
+  rowIdx,
+  current,
+  isFocused,
+  hasApprovedLeave,
+  onFocusRow,
+  onUpdateMark,
+}: {
+  student: Student;
+  rowIdx: number;
+  current: AttendanceStatus | null;
+  isFocused: boolean;
+  hasApprovedLeave: boolean;
+  onFocusRow: (idx: number) => void;
+  onUpdateMark: (studentId: string, status: AttendanceStatus) => void;
+}) {
+  return (
+    <div
+      onClick={() => onFocusRow(rowIdx)}
+      className={`p-3.5 sm:p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 transition-colors ${
+        current === null ? 'bg-indigo-50/20 dark:bg-indigo-950/10' : ''
+      } ${isFocused ? 'lg:ring-2 lg:ring-inset lg:ring-[#4F46E5]/40' : ''}`}
+    >
+      <div className="flex items-center gap-3 min-w-0">
+        <div className="w-10 h-10 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-[#4F46E5] dark:text-[#818CF8] font-mono font-bold text-xs flex items-center justify-center shrink-0">
+          {st.roll_number.slice(-3)}
+        </div>
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <p className="font-semibold text-sm truncate">{st.full_name}</p>
+            {hasApprovedLeave && (
+              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-[#4F46E5] dark:bg-indigo-950/60 dark:text-[#818CF8]">
+                Approved Leave
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-[#64748B] font-mono">
+            Roll: {st.roll_number} &middot; PRN: {st.prn_number}
+          </p>
+        </div>
+      </div>
+
+      {/* >= 44px touch targets */}
+      <div className="grid grid-cols-4 gap-2 md:w-[360px]">
+        <button
+          type="button"
+          onClick={() => onUpdateMark(st.id, 'present')}
+          className={`min-h-[44px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 border transition-colors ${
+            current === 'present'
+              ? 'bg-[#059669] text-white border-[#059669]'
+              : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
+          }`}
+        >
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>Present</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onUpdateMark(st.id, 'absent')}
+          className={`min-h-[44px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 border transition-colors ${
+            current === 'absent'
+              ? 'bg-[#DC2626] text-white border-[#DC2626]'
+              : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
+          }`}
+        >
+          <XCircle className="w-4 h-4 shrink-0" />
+          <span>Absent</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onUpdateMark(st.id, 'late')}
+          className={`min-h-[44px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 border transition-colors ${
+            current === 'late'
+              ? 'bg-[#D97706] text-white border-[#D97706]'
+              : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
+          }`}
+        >
+          <Clock className="w-4 h-4 shrink-0" />
+          <span>Late</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onUpdateMark(st.id, 'approved_leave')}
+          title="Approved Leave"
+          className={`min-h-[44px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 border transition-colors ${
+            current === 'approved_leave'
+              ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
+              : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
+          }`}
+        >
+          <ShieldCheck className="w-4 h-4 shrink-0" />
+          <span>Leave</span>
+        </button>
+      </div>
+    </div>
+  );
+});
 
 export function TakeAttendancePage() {
   const { teacher } = useAuth();
@@ -309,11 +408,13 @@ export function TakeAttendancePage() {
     }
   }, [localDraftKey, marks, students.length, hasUnsavedChanges]);
 
-  const updateMark = (studentId: string, status: AttendanceStatus) => {
-    setUndoStack((prev) => [...prev.slice(-19), marks]);
-    setMarks((prev) => ({ ...prev, [studentId]: status }));
+  const updateMark = useCallback((studentId: string, status: AttendanceStatus) => {
+    setMarks((prev) => {
+      setUndoStack((stack) => [...stack.slice(-19), prev]);
+      return { ...prev, [studentId]: status };
+    });
     setHasUnsavedChanges(true);
-  };
+  }, []);
 
   const markAll = (status: AttendanceStatus | null) => {
     setUndoStack((prev) => [...prev.slice(-19), marks]);
@@ -817,91 +918,18 @@ export function TakeAttendancePage() {
             </span>
           </div>
           <div className="card-surface divide-y divide-[#E2E8F0] dark:divide-[#3F3F46]">
-            {displayedStudents.map((st, rowIdx) => {
-              const current = marks[st.id];
-              const isFocused = rowIdx === focusedIdx;
-              return (
-                <div
-                  key={st.id}
-                  onClick={() => setFocusedIdx(rowIdx)}
-                  className={`p-3.5 sm:p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 transition-colors ${
-                    current === null ? 'bg-indigo-50/20 dark:bg-indigo-950/10' : ''
-                  } ${isFocused ? 'lg:ring-2 lg:ring-inset lg:ring-[#4F46E5]/40' : ''}`}
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-10 h-10 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-[#4F46E5] dark:text-[#818CF8] font-mono font-bold text-xs flex items-center justify-center shrink-0">
-                      {st.roll_number.slice(-3)}
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <p className="font-semibold text-sm truncate">{st.full_name}</p>
-                        {approvedLeaveIds.has(st.id) && (
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-[#4F46E5] dark:bg-indigo-950/60 dark:text-[#818CF8]">
-                            Approved Leave
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-xs text-[#64748B] font-mono">
-                        Roll: {st.roll_number} &middot; PRN: {st.prn_number}
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* >= 44px touch targets */}
-                  <div className="grid grid-cols-4 gap-2 md:w-[360px]">
-                    <button
-                      type="button"
-                      onClick={() => updateMark(st.id, 'present')}
-                      className={`min-h-[44px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 border transition-colors ${
-                        current === 'present'
-                          ? 'bg-[#059669] text-white border-[#059669]'
-                          : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
-                      }`}
-                    >
-                      <CheckCircle2 className="w-4 h-4 shrink-0" />
-                      <span>Present</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => updateMark(st.id, 'absent')}
-                      className={`min-h-[44px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 border transition-colors ${
-                        current === 'absent'
-                          ? 'bg-[#DC2626] text-white border-[#DC2626]'
-                          : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
-                      }`}
-                    >
-                      <XCircle className="w-4 h-4 shrink-0" />
-                      <span>Absent</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => updateMark(st.id, 'late')}
-                      className={`min-h-[44px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 border transition-colors ${
-                        current === 'late'
-                          ? 'bg-[#D97706] text-white border-[#D97706]'
-                          : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
-                      }`}
-                    >
-                      <Clock className="w-4 h-4 shrink-0" />
-                      <span>Late</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => updateMark(st.id, 'approved_leave')}
-                      title="Approved Leave"
-                      className={`min-h-[44px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 border transition-colors ${
-                        current === 'approved_leave'
-                          ? 'bg-[#4F46E5] text-white border-[#4F46E5]'
-                          : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B]'
-                      }`}
-                    >
-                      <ShieldCheck className="w-4 h-4 shrink-0" />
-                      <span>Leave</span>
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+            {displayedStudents.map((st, rowIdx) => (
+              <StudentMarkRow
+                key={st.id}
+                student={st}
+                rowIdx={rowIdx}
+                current={marks[st.id] ?? null}
+                isFocused={rowIdx === focusedIdx}
+                hasApprovedLeave={approvedLeaveIds.has(st.id)}
+                onFocusRow={setFocusedIdx}
+                onUpdateMark={updateMark}
+              />
+            ))}
           </div>
 
           {/* Sticky Submit Bar */}
