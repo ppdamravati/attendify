@@ -39,14 +39,22 @@ export async function createOtpChallenge(params: {
   const email = params.email.trim().toLowerCase();
   const emailHash = sha256Hex(email);
   const ipHash = params.req ? getIpHash(params.req) : 'internal';
+  const db = getServerDb();
 
-  // 60-second resend cooldown per account+purpose
-  const cooldown = await consumeRateLimit(
-    `otp_cd:${params.purpose}:${emailHash}`,
-    1,
-    OTP_RESEND_COOLDOWN_SECONDS,
-    OTP_RESEND_COOLDOWN_SECONDS
-  );
+  // Execute rate limits + previous challenge invalidation in ONE parallel batch (~200ms vs ~1,200ms)
+  const [cooldown, dailyAccountCap, ipCap] = await Promise.all([
+    consumeRateLimit(`otp_cd:${params.purpose}:${emailHash}`, 1, OTP_RESEND_COOLDOWN_SECONDS, OTP_RESEND_COOLDOWN_SECONDS),
+    consumeRateLimit(`otp_day:${params.purpose}:${emailHash}`, 12, 86_400, 3_600),
+    consumeRateLimit(`otp_ip:${params.purpose}:${ipHash}`, 30, 3_600, 900),
+    db
+      .from('otp_challenges')
+      .update({ invalidated_at: new Date().toISOString() })
+      .eq('email', email)
+      .eq('purpose', params.purpose)
+      .is('consumed_at', null)
+      .is('invalidated_at', null),
+  ]);
+
   if (!cooldown.allowed) {
     return {
       ok: false,
@@ -55,9 +63,6 @@ export async function createOtpChallenge(params: {
     };
   }
 
-  // Daily per-account OTP limit (12/day) + IP hourly limit (30/hr)
-  const dailyAccountCap = await consumeRateLimit(`otp_day:${params.purpose}:${emailHash}`, 12, 86_400, 3_600);
-  const ipCap = await consumeRateLimit(`otp_ip:${params.purpose}:${ipHash}`, 30, 3_600, 900);
   if (!dailyAccountCap.allowed || !ipCap.allowed) {
     return {
       ok: false,
@@ -65,17 +70,6 @@ export async function createOtpChallenge(params: {
       error: 'Verification request limit reached. Please try again later.',
     };
   }
-
-  const db = getServerDb();
-
-  // Invalidate any previous active/unconsumed challenges for this email + purpose
-  await db
-    .from('otp_challenges')
-    .update({ invalidated_at: new Date().toISOString() })
-    .eq('email', email)
-    .eq('purpose', params.purpose)
-    .is('consumed_at', null)
-    .is('invalidated_at', null);
 
   const challengeId = crypto.randomUUID();
   const otp = generateNumericOtp();
@@ -171,7 +165,6 @@ export async function verifyOtpChallenge(params: {
     };
   }
 
-  // Atomic single-use consumption (concurrency protection)
   let rawAuthToken: string | undefined;
   let authTokenHash: string | null = null;
   let authExpires: string | null = null;

@@ -134,19 +134,23 @@ export async function getSessionFromRequest(
   }
 
   if (options?.touchActivity !== false) {
-    const { data: settings } = await db
-      .from('institution_settings')
-      .select('auth_session_idle_minutes')
-      .limit(1)
-      .maybeSingle();
-    const idleMinutes = Number(settings?.auth_session_idle_minutes ?? 120);
-    await db
-      .from('auth_sessions')
-      .update({
-        last_activity_at: now.toISOString(),
-        idle_expires_at: new Date(now.getTime() + idleMinutes * 60_000).toISOString(),
-      })
-      .eq('id', sessionRow.id);
+    const lastActiveMs = new Date(sessionRow.last_activity_at).getTime();
+    // Skip redundant DB write when session activity was updated within the last 5 minutes
+    if (now.getTime() - lastActiveMs > 5 * 60_000) {
+      const { data: settings } = await db
+        .from('institution_settings')
+        .select('auth_session_idle_minutes')
+        .limit(1)
+        .maybeSingle();
+      const idleMinutes = Number(settings?.auth_session_idle_minutes ?? 120);
+      await db
+        .from('auth_sessions')
+        .update({
+          last_activity_at: now.toISOString(),
+          idle_expires_at: new Date(now.getTime() + idleMinutes * 60_000).toISOString(),
+        })
+        .eq('id', sessionRow.id);
+    }
   }
 
   return {

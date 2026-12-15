@@ -289,17 +289,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setEmailChallengeRequired(null);
 
     const { fingerprint } = getDeviceFingerprint();
-    const res = await apiRequest<{
-      ok?: boolean;
-      role?: UserRole;
-      accountStatus?: string;
-      mfaRequired?: boolean;
-      emailChallengeRequired?: boolean;
-      challengeId?: string;
-      maskedEmail?: string;
-      captchaRequired?: boolean;
-      redirectStatus?: string;
-    }>('/api/auth/login', {
+    const res = await apiRequest<
+      SessionPayload & {
+        ok?: boolean;
+        role?: UserRole;
+        accountStatus?: string;
+        mfaRequired?: boolean;
+        emailChallengeRequired?: boolean;
+        challengeId?: string;
+        maskedEmail?: string;
+        captchaRequired?: boolean;
+        redirectStatus?: string;
+      }
+    >('/api/auth/login', {
       method: 'POST',
       body: {
         email: email.trim().toLowerCase(),
@@ -338,7 +340,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return { error: null, emailChallengeRequired: ch };
     }
 
-    await refreshAuthData();
+    // Hydrate directly in 0ms when server returns profile context instead of an extra /session roundtrip
+    if (res.data?.profile) {
+      applyServerSession({
+        ...res.data,
+        authenticated: res.data.profile.status === 'active',
+      });
+    } else {
+      await refreshAuthData();
+    }
     return {
       error: null,
       role: res.data?.role,
@@ -423,14 +433,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!strength.valid) {
       return { error: strength.feedback };
     }
-    const res = await apiRequest<{ applicationRef?: string }>('/api/auth/register/complete', {
+    const res = await apiRequest<SessionPayload & { applicationRef?: string }>('/api/auth/register/complete', {
       method: 'POST',
       body: { registrationToken, password, ...info },
     });
     if (!res.ok) {
       return { error: res.error ?? 'Unable to complete student registration.' };
     }
-    await refreshAuthData();
+    if (res.data?.profile) {
+      applyServerSession({ ...res.data, authenticated: false, restricted: false });
+    } else {
+      await refreshAuthData();
+    }
     return { error: null, applicationRef: res.data?.applicationRef };
   };
 

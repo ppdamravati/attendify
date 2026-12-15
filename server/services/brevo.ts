@@ -28,7 +28,7 @@ export async function getBrevoQuotaStats(): Promise<{
     db.from('institution_settings').select('daily_email_budget').limit(1).maybeSingle(),
     db
       .from('email_delivery_logs')
-      .select('status, template_category, created_at')
+      .select('status, template_category')
       .gte('created_at', startOfDay.toISOString()),
   ]);
 
@@ -74,21 +74,37 @@ export async function sendTransactionalEmail(params: {
   const email = params.recipientEmail.trim().toLowerCase();
   const rendered = renderAttendifyEmail(params.templateKey, params.variables, cfg.appUrl);
 
-  // 1. Idempotency deduplication
-  if (params.idempotencyKey) {
-    const { data: existing } = await db
+  const startOfDay = new Date();
+  startOfDay.setUTCHours(0, 0, 0, 0);
+  const dayAgo = new Date(Date.now() - 86_400_000).toISOString();
+
+  // Execute deduplication check, global daily count, and per-user daily count in parallel!
+  const [dupRes, quotaCountRes, userTodayRes, budgetSettingRes] = await Promise.all([
+    params.idempotencyKey
+      ? db.from('email_delivery_logs').select('id').eq('idempotency_key', params.idempotencyKey).maybeSingle()
+      : Promise.resolve({ data: null }),
+    db
       .from('email_delivery_logs')
-      .select('id, status')
-      .eq('idempotency_key', params.idempotencyKey)
-      .maybeSingle();
-    if (existing) {
-      return { status: 'suppressed_dedup' };
-    }
+      .select('id', { count: 'exact', head: true })
+      .in('status', ['accepted', 'sent', 'delivered'])
+      .gte('created_at', startOfDay.toISOString()),
+    db
+      .from('email_delivery_logs')
+      .select('id', { count: 'exact', head: true })
+      .eq('recipient_email', email)
+      .in('status', ['accepted', 'sent', 'delivered'])
+      .gte('created_at', dayAgo),
+    db.from('institution_settings').select('daily_email_budget').limit(1).maybeSingle(),
+  ]);
+
+  if (dupRes.data) {
+    return { status: 'suppressed_dedup' };
   }
 
-  // 2. Daily global quota protection (reserve budget for priority 1 security/OTP/recovery!)
-  const quota = await getBrevoQuotaStats();
-  if (quota.remainingEstimated <= 0 || (quota.remainingEstimated <= 25 && rendered.priority >= 3)) {
+  const budget = Number(budgetSettingRes.data?.daily_email_budget ?? 300);
+  const remainingEstimated = Math.max(0, budget - Number(quotaCountRes.count ?? 0));
+
+  if (remainingEstimated <= 0 || (remainingEstimated <= 25 && rendered.priority >= 3)) {
     await db.from('email_delivery_logs').insert({
       recipient_email: email,
       template_key: params.templateKey,
@@ -102,16 +118,7 @@ export async function sendTransactionalEmail(params: {
     return { status: 'suppressed_rate_limit', error: 'Daily email quota budget reached.' };
   }
 
-  // 3. Per-recipient daily anti-flood guard (20 transactional messages/day)
-  const dayAgo = new Date(Date.now() - 86_400_000).toISOString();
-  const { count: userTodayCount } = await db
-    .from('email_delivery_logs')
-    .select('id', { count: 'exact', head: true })
-    .eq('recipient_email', email)
-    .in('status', ['accepted', 'sent', 'delivered'])
-    .gte('created_at', dayAgo);
-
-  if ((userTodayCount ?? 0) >= 20) {
+  if (Number(userTodayRes.count ?? 0) >= 20) {
     await db.from('email_delivery_logs').insert({
       recipient_email: email,
       template_key: params.templateKey,
@@ -125,7 +132,6 @@ export async function sendTransactionalEmail(params: {
     return { status: 'suppressed_rate_limit', error: 'Daily recipient email limit reached.' };
   }
 
-  // 4. Verify server Brevo configuration
   if (!cfg.brevoApiKey || !cfg.brevoSenderEmail) {
     await db.from('email_delivery_logs').insert({
       recipient_email: email,
@@ -140,14 +146,13 @@ export async function sendTransactionalEmail(params: {
     return { status: 'unconfigured', error: 'Brevo server email service is not configured.' };
   }
 
-  // 5. Brevo API call with timeout & controlled retry on transient errors (429 / 5xx)
   let lastError = 'Email delivery failed';
   let lastHttp = 0;
 
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 8000);
+      const timeout = setTimeout(() => controller.abort(), 6500);
 
       const response = await fetch('https://api.brevo.com/v3/smtp/email', {
         method: 'POST',
@@ -190,26 +195,19 @@ export async function sendTransactionalEmail(params: {
         return { status: 'accepted', messageId: resBody.messageId, httpStatus: response.status };
       }
 
-      // Sanitize error message cleanly (never leak secrets)
       let providerErr = `Brevo HTTP ${response.status}`;
       try {
-        const errJson = (await response.json()) as { message?: string; code?: string };
+        const errJson = (await response.json()) as { message?: string };
         if (errJson?.message) providerErr = `${response.status}: ${errJson.message.slice(0, 140)}`;
       } catch {
-        // Ignore parse failure
+        // Ignore
       }
       lastError = providerErr;
-
-      if (response.status < 500 && response.status !== 429) {
-        break;
-      }
+      if (response.status < 500 && response.status !== 429) break;
     } catch (err) {
       lastError = err instanceof Error ? err.message.slice(0, 140) : 'Network timeout contacting Brevo';
     }
-
-    if (attempt < 2) {
-      await new Promise((r) => setTimeout(r, 350));
-    }
+    if (attempt < 2) await new Promise((r) => setTimeout(r, 250));
   }
 
   await db.from('email_delivery_logs').insert({

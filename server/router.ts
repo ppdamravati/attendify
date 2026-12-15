@@ -4,6 +4,7 @@ import { getServerConfig } from './lib/env';
 import { handleAuthRoute } from './routes/authRoutes';
 import { handleAdminRoute } from './routes/adminRoutes';
 import { handleDataRoute } from './routes/dataRoutes';
+import { handleRestGateway } from './routes/dbGateway';
 
 export async function dispatchApiRequest(
   rawUrl: string,
@@ -31,6 +32,11 @@ export async function dispatchApiRequest(
 
     if (pathOnly.startsWith('/admin/')) {
       const handled = await handleAdminRoute(pathOnly.slice('/admin'.length), req, res);
+      if (handled) return;
+    }
+
+    if (pathOnly === '/db/rest') {
+      const handled = await handleRestGateway(req, res);
       if (handled) return;
     }
 

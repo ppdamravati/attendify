@@ -21,7 +21,7 @@ function getServerConfig() {
   ensureServerEnvLoaded();
   const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || "").trim();
   const supabaseSecretKey = (process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY || "").trim();
-  const supabaseAnonKey = (process.env.SUPABASE_PUBLISHABLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || "").trim();
+  const supabaseAnonKey = (process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "").trim();
   const brevoApiKey = (process.env.BREVO_API_KEY || "").trim();
   const brevoSenderEmail = (process.env.BREVO_SENDER_EMAIL || "").trim();
   const brevoSenderName = (process.env.BREVO_SENDER_NAME || "Attendify").trim();
@@ -71,14 +71,15 @@ function getServerDb() {
 
 // server/lib/crypto.ts
 import crypto2 from "node:crypto";
+import argon2 from "argon2";
 import { argon2idAsync } from "@noble/hashes/argon2.js";
 import * as OTPAuth from "otpauth";
-var MAX_CONCURRENT_ARGON2 = 4;
+var MAX_CONCURRENT_ARGON2 = 6;
 var activeHashes = 0;
 var waitQueue = [];
 async function withArgon2Slot(fn) {
   if (activeHashes >= MAX_CONCURRENT_ARGON2) {
-    if (waitQueue.length > 24) {
+    if (waitQueue.length > 32) {
       throw new Error("Password hashing capacity busy; please retry in a moment.");
     }
     await new Promise((resolve) => waitQueue.push(resolve));
@@ -94,50 +95,64 @@ async function withArgon2Slot(fn) {
 }
 var ARGON2ID_PARAMS = {
   m: 19456,
-  // 19 MiB
+  // 19 MiB (OWASP recommended minimum memory for Argon2id)
   t: 2,
   // 2 iterations
   p: 1,
   // 1 lane
   dkLen: 32
 };
-async function hashPasswordArgon2id(password) {
-  if (password.length < 12 || password.length > 128) {
-    throw new Error("Password must be between 12 and 128 characters.");
+async function hashPasswordArgon2id(password, options) {
+  const minLen = options?.allowLegacyLength ? 6 : 12;
+  if (password.length < minLen || password.length > 128) {
+    throw new Error(`Password must be between ${minLen} and 128 characters.`);
   }
   return withArgon2Slot(async () => {
-    const saltBuf = crypto2.randomBytes(16);
-    const salt = new Uint8Array(saltBuf.buffer, saltBuf.byteOffset, saltBuf.byteLength);
-    const safeSalt = Uint8Array.from(salt);
-    const safePwd = new TextEncoder().encode(password);
-    const derived = await argon2idAsync(safePwd, safeSalt, ARGON2ID_PARAMS);
-    const saltB64 = saltBuf.toString("base64").replace(/=+$/, "");
-    const hashB64 = Buffer.from(derived).toString("base64").replace(/=+$/, "");
-    return `$argon2id$v=19$m=${ARGON2ID_PARAMS.m},t=${ARGON2ID_PARAMS.t},p=${ARGON2ID_PARAMS.p}$${saltB64}$${hashB64}`;
+    try {
+      return await argon2.hash(password, {
+        type: argon2.argon2id,
+        memoryCost: ARGON2ID_PARAMS.m,
+        timeCost: ARGON2ID_PARAMS.t,
+        parallelism: ARGON2ID_PARAMS.p,
+        hashLength: ARGON2ID_PARAMS.dkLen
+      });
+    } catch {
+      const saltBuf = crypto2.randomBytes(16);
+      const safeSalt = Uint8Array.from(saltBuf);
+      const safePwd = new TextEncoder().encode(password);
+      const derived = await argon2idAsync(safePwd, safeSalt, ARGON2ID_PARAMS);
+      const saltB64 = saltBuf.toString("base64").replace(/=+$/, "");
+      const hashB64 = Buffer.from(derived).toString("base64").replace(/=+$/, "");
+      return `$argon2id$v=19$m=${ARGON2ID_PARAMS.m},t=${ARGON2ID_PARAMS.t},p=${ARGON2ID_PARAMS.p}$${saltB64}$${hashB64}`;
+    }
   });
 }
 async function verifyPasswordArgon2id(password, phcHash) {
   if (!password || !phcHash.startsWith("$argon2id$")) return false;
-  const parts = phcHash.split("$");
-  if (parts.length !== 6) return false;
-  const paramMap = Object.fromEntries(
-    parts[3].split(",").map((kv) => {
-      const [k, v] = kv.split("=");
-      return [k, Number(v)];
-    })
-  );
-  const m = Number(paramMap.m);
-  const t = Number(paramMap.t);
-  const p = Number(paramMap.p);
-  if (!Number.isFinite(m) || !Number.isFinite(t) || !Number.isFinite(p)) return false;
-  const salt = Uint8Array.from(Buffer.from(parts[4], "base64"));
-  const expected = Buffer.from(parts[5], "base64");
   return withArgon2Slot(async () => {
-    const actual = Buffer.from(
-      await argon2idAsync(new TextEncoder().encode(password), salt, { m, t, p, dkLen: expected.length })
-    );
-    if (actual.length !== expected.length) return false;
-    return crypto2.timingSafeEqual(actual, expected);
+    try {
+      return await argon2.verify(phcHash, password);
+    } catch {
+      const parts = phcHash.split("$");
+      if (parts.length !== 6) return false;
+      const paramMap = Object.fromEntries(
+        parts[3].split(",").map((kv) => {
+          const [k, v] = kv.split("=");
+          return [k, Number(v)];
+        })
+      );
+      const m = Number(paramMap.m);
+      const t = Number(paramMap.t);
+      const p = Number(paramMap.p);
+      if (!Number.isFinite(m) || !Number.isFinite(t) || !Number.isFinite(p)) return false;
+      const salt = Uint8Array.from(Buffer.from(parts[4], "base64"));
+      const expected = Buffer.from(parts[5], "base64");
+      const actual = Buffer.from(
+        await argon2idAsync(new TextEncoder().encode(password), salt, { m, t, p, dkLen: expected.length })
+      );
+      if (actual.length !== expected.length) return false;
+      return crypto2.timingSafeEqual(actual, expected);
+    }
   });
 }
 function generateNumericOtp() {
@@ -411,7 +426,6 @@ async function logSecurityEvent(params) {
 // server/routes/authRoutes.ts
 import crypto4 from "node:crypto";
 import { z } from "zod";
-import { createClient as createClient2 } from "@supabase/supabase-js";
 
 // server/services/otp.ts
 import crypto3 from "node:crypto";
@@ -422,12 +436,13 @@ async function createOtpChallenge(params) {
   const email = params.email.trim().toLowerCase();
   const emailHash = sha256Hex(email);
   const ipHash = params.req ? getIpHash(params.req) : "internal";
-  const cooldown = await consumeRateLimit(
-    `otp_cd:${params.purpose}:${emailHash}`,
-    1,
-    OTP_RESEND_COOLDOWN_SECONDS,
-    OTP_RESEND_COOLDOWN_SECONDS
-  );
+  const db = getServerDb();
+  const [cooldown, dailyAccountCap, ipCap] = await Promise.all([
+    consumeRateLimit(`otp_cd:${params.purpose}:${emailHash}`, 1, OTP_RESEND_COOLDOWN_SECONDS, OTP_RESEND_COOLDOWN_SECONDS),
+    consumeRateLimit(`otp_day:${params.purpose}:${emailHash}`, 12, 86400, 3600),
+    consumeRateLimit(`otp_ip:${params.purpose}:${ipHash}`, 30, 3600, 900),
+    db.from("otp_challenges").update({ invalidated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("email", email).eq("purpose", params.purpose).is("consumed_at", null).is("invalidated_at", null)
+  ]);
   if (!cooldown.allowed) {
     return {
       ok: false,
@@ -435,8 +450,6 @@ async function createOtpChallenge(params) {
       error: `Please wait ${cooldown.retryAfterSeconds} seconds before requesting another verification code.`
     };
   }
-  const dailyAccountCap = await consumeRateLimit(`otp_day:${params.purpose}:${emailHash}`, 12, 86400, 3600);
-  const ipCap = await consumeRateLimit(`otp_ip:${params.purpose}:${ipHash}`, 30, 3600, 900);
   if (!dailyAccountCap.allowed || !ipCap.allowed) {
     return {
       ok: false,
@@ -444,8 +457,6 @@ async function createOtpChallenge(params) {
       error: "Verification request limit reached. Please try again later."
     };
   }
-  const db = getServerDb();
-  await db.from("otp_challenges").update({ invalidated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("email", email).eq("purpose", params.purpose).is("consumed_at", null).is("invalidated_at", null);
   const challengeId = crypto3.randomUUID();
   const otp = generateNumericOtp();
   const otpHmac = computeOtpHmac(params.purpose, email, challengeId, otp);
@@ -1430,7 +1441,7 @@ async function getBrevoQuotaStats() {
   startOfDay.setUTCHours(0, 0, 0, 0);
   const [{ data: settings }, { data: rows }] = await Promise.all([
     db.from("institution_settings").select("daily_email_budget").limit(1).maybeSingle(),
-    db.from("email_delivery_logs").select("status, template_category, created_at").gte("created_at", startOfDay.toISOString())
+    db.from("email_delivery_logs").select("status, template_category").gte("created_at", startOfDay.toISOString())
   ]);
   const budget = Number(settings?.daily_email_budget ?? 300);
   const allRows = rows ?? [];
@@ -1464,14 +1475,21 @@ async function sendTransactionalEmail(params) {
   const db = getServerDb();
   const email = params.recipientEmail.trim().toLowerCase();
   const rendered = renderAttendifyEmail(params.templateKey, params.variables, cfg.appUrl);
-  if (params.idempotencyKey) {
-    const { data: existing } = await db.from("email_delivery_logs").select("id, status").eq("idempotency_key", params.idempotencyKey).maybeSingle();
-    if (existing) {
-      return { status: "suppressed_dedup" };
-    }
+  const startOfDay = /* @__PURE__ */ new Date();
+  startOfDay.setUTCHours(0, 0, 0, 0);
+  const dayAgo = new Date(Date.now() - 864e5).toISOString();
+  const [dupRes, quotaCountRes, userTodayRes, budgetSettingRes] = await Promise.all([
+    params.idempotencyKey ? db.from("email_delivery_logs").select("id").eq("idempotency_key", params.idempotencyKey).maybeSingle() : Promise.resolve({ data: null }),
+    db.from("email_delivery_logs").select("id", { count: "exact", head: true }).in("status", ["accepted", "sent", "delivered"]).gte("created_at", startOfDay.toISOString()),
+    db.from("email_delivery_logs").select("id", { count: "exact", head: true }).eq("recipient_email", email).in("status", ["accepted", "sent", "delivered"]).gte("created_at", dayAgo),
+    db.from("institution_settings").select("daily_email_budget").limit(1).maybeSingle()
+  ]);
+  if (dupRes.data) {
+    return { status: "suppressed_dedup" };
   }
-  const quota = await getBrevoQuotaStats();
-  if (quota.remainingEstimated <= 0 || quota.remainingEstimated <= 25 && rendered.priority >= 3) {
+  const budget = Number(budgetSettingRes.data?.daily_email_budget ?? 300);
+  const remainingEstimated = Math.max(0, budget - Number(quotaCountRes.count ?? 0));
+  if (remainingEstimated <= 0 || remainingEstimated <= 25 && rendered.priority >= 3) {
     await db.from("email_delivery_logs").insert({
       recipient_email: email,
       template_key: params.templateKey,
@@ -1484,9 +1502,7 @@ async function sendTransactionalEmail(params) {
     });
     return { status: "suppressed_rate_limit", error: "Daily email quota budget reached." };
   }
-  const dayAgo = new Date(Date.now() - 864e5).toISOString();
-  const { count: userTodayCount } = await db.from("email_delivery_logs").select("id", { count: "exact", head: true }).eq("recipient_email", email).in("status", ["accepted", "sent", "delivered"]).gte("created_at", dayAgo);
-  if ((userTodayCount ?? 0) >= 20) {
+  if (Number(userTodayRes.count ?? 0) >= 20) {
     await db.from("email_delivery_logs").insert({
       recipient_email: email,
       template_key: params.templateKey,
@@ -1517,7 +1533,7 @@ async function sendTransactionalEmail(params) {
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 8e3);
+      const timeout = setTimeout(() => controller.abort(), 6500);
       const response = await fetch("https://api.brevo.com/v3/smtp/email", {
         method: "POST",
         headers: {
@@ -1563,15 +1579,11 @@ async function sendTransactionalEmail(params) {
       } catch {
       }
       lastError = providerErr;
-      if (response.status < 500 && response.status !== 429) {
-        break;
-      }
+      if (response.status < 500 && response.status !== 429) break;
     } catch (err) {
       lastError = err instanceof Error ? err.message.slice(0, 140) : "Network timeout contacting Brevo";
     }
-    if (attempt < 2) {
-      await new Promise((r) => setTimeout(r, 350));
-    }
+    if (attempt < 2) await new Promise((r) => setTimeout(r, 250));
   }
   await db.from("email_delivery_logs").insert({
     recipient_email: email,
@@ -1648,12 +1660,15 @@ async function getSessionFromRequest(req, options) {
     return null;
   }
   if (options?.touchActivity !== false) {
-    const { data: settings } = await db.from("institution_settings").select("auth_session_idle_minutes").limit(1).maybeSingle();
-    const idleMinutes = Number(settings?.auth_session_idle_minutes ?? 120);
-    await db.from("auth_sessions").update({
-      last_activity_at: now.toISOString(),
-      idle_expires_at: new Date(now.getTime() + idleMinutes * 6e4).toISOString()
-    }).eq("id", sessionRow.id);
+    const lastActiveMs = new Date(sessionRow.last_activity_at).getTime();
+    if (now.getTime() - lastActiveMs > 5 * 6e4) {
+      const { data: settings } = await db.from("institution_settings").select("auth_session_idle_minutes").limit(1).maybeSingle();
+      const idleMinutes = Number(settings?.auth_session_idle_minutes ?? 120);
+      await db.from("auth_sessions").update({
+        last_activity_at: now.toISOString(),
+        idle_expires_at: new Date(now.getTime() + idleMinutes * 6e4).toISOString()
+      }).eq("id", sessionRow.id);
+    }
   }
   return {
     sessionId: sessionRow.id,
@@ -1838,20 +1853,22 @@ async function handleAuthRoute(subPath, req, res) {
     if (!parsed.success) {
       return sendJson(res, 400, { error: "Please complete all required student and academic details accurately." }), true;
     }
-    const turnstile = await verifyTurnstileServer(parsed.data.turnstileToken, req);
+    const email = parsed.data.email.toLowerCase();
+    const prn = parsed.data.prnNumber.trim();
+    const [turnstile, existingProfileRes, existingPrnRes] = await Promise.all([
+      verifyTurnstileServer(parsed.data.turnstileToken, req),
+      db.from("profiles").select("id, status").eq("email", email).maybeSingle(),
+      db.from("students").select("id, profile_id").ilike("prn_number", prn).not("profile_id", "is", null).maybeSingle()
+    ]);
     if (!turnstile.verified) {
       return sendJson(res, 400, { error: turnstile.error }), true;
     }
-    const email = parsed.data.email.toLowerCase();
-    const prn = parsed.data.prnNumber.trim();
-    const { data: existingProfile } = await db.from("profiles").select("id, status").eq("email", email).maybeSingle();
-    if (existingProfile) {
+    if (existingProfileRes.data) {
       return sendJson(res, 409, {
         error: "An account with this institutional email already exists. Please sign in or recover your password."
       }), true;
     }
-    const { data: existingPrn } = await db.from("students").select("id, profile_id").ilike("prn_number", prn).not("profile_id", "is", null).maybeSingle();
-    if (existingPrn?.profile_id) {
+    if (existingPrnRes.data?.profile_id) {
       return sendJson(res, 409, {
         error: "An account is already linked to this PRN number. Contact your administrator if needed."
       }), true;
@@ -2070,10 +2087,62 @@ async function handleAuthRoute(subPath, req, res) {
       await db.from("profiles").delete().eq("id", userId);
       return sendJson(res, 500, { error: "Unable to create student application record." }), true;
     }
-    const { data: admins } = await db.from("profiles").select("id").eq("role", "admin").eq("status", "active");
-    if (admins && admins.length > 0) {
+    const applicationRecord = {
+      id: userId,
+      application_ref: applicationRef,
+      status: "pending_admin_approval",
+      created_at: nowIso,
+      submitted_at: nowIso,
+      email_verified_at: nowIso,
+      password_set_at: nowIso
+    };
+    const profileRecord = {
+      id: userId,
+      email,
+      full_name: parsed.data.fullName,
+      role: "student",
+      status: "pending_admin_approval",
+      email_verified_at: nowIso,
+      password_set_at: nowIso,
+      created_at: nowIso,
+      updated_at: nowIso
+    };
+    const [adminsRes, , , sessionMeta] = await Promise.all([
+      db.from("profiles").select("id").eq("role", "admin").eq("status", "active"),
+      sendTransactionalEmail({
+        recipientEmail: email,
+        recipientName: parsed.data.fullName,
+        templateKey: "registration_submitted",
+        variables: {
+          firstName: parsed.data.fullName.split(/\s+/)[0] || "Student",
+          applicationRef,
+          submittedDate: (/* @__PURE__ */ new Date()).toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata" })
+        },
+        idempotencyKey: `reg_confirm:${userId}`
+      }),
+      logSecurityEvent({
+        actorId: userId,
+        actorEmail: email,
+        actorRole: "student",
+        eventType: "STUDENT_REGISTRATION_SUBMITTED",
+        severity: "info",
+        targetUserId: userId,
+        ipHash,
+        userAgent: ua,
+        metadata: { applicationRef, matchStatus }
+      }),
+      createServerSession({
+        req,
+        res,
+        userId,
+        aalLevel: "aal1",
+        isRestricted: false,
+        rememberMe: true
+      })
+    ]);
+    if (adminsRes.data && adminsRes.data.length > 0) {
       await db.from("notifications").insert(
-        admins.map((a) => ({
+        adminsRes.data.map((a) => ({
           user_id: a.id,
           title: "New Student Application Pending Review",
           message: `${parsed.data.fullName} (PRN ${parsed.data.prnNumber}) verified email via Brevo and awaits enrollment approval.`,
@@ -2082,41 +2151,13 @@ async function handleAuthRoute(subPath, req, res) {
         }))
       );
     }
-    await sendTransactionalEmail({
-      recipientEmail: email,
-      recipientName: parsed.data.fullName,
-      templateKey: "registration_submitted",
-      variables: {
-        firstName: parsed.data.fullName.split(/\s+/)[0] || "Student",
-        applicationRef,
-        submittedDate: (/* @__PURE__ */ new Date()).toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata" })
-      },
-      idempotencyKey: `reg_confirm:${userId}`
-    });
-    await logSecurityEvent({
-      actorId: userId,
-      actorEmail: email,
-      actorRole: "student",
-      eventType: "STUDENT_REGISTRATION_SUBMITTED",
-      severity: "info",
-      targetUserId: userId,
-      ipHash,
-      userAgent: ua,
-      metadata: { applicationRef, matchStatus }
-    });
-    const sessionMeta = await createServerSession({
-      req,
-      res,
-      userId,
-      aalLevel: "aal1",
-      isRestricted: false,
-      rememberMe: true
-    });
     sendJson(res, 201, {
       ok: true,
       applicationRef,
       status: "pending_admin_approval",
-      csrfToken: sessionMeta.csrfToken
+      csrfToken: sessionMeta.csrfToken,
+      profile: profileRecord,
+      application: applicationRecord
     });
     return true;
   }
@@ -2128,8 +2169,12 @@ async function handleAuthRoute(subPath, req, res) {
     }
     const email = parsed.data.email.toLowerCase();
     const emailHash = sha256Hex(`login:${email}`);
-    const ipLimit = await consumeRateLimit(`login5:ip:${ipHash}`, 25, 900, 300);
-    const acctLimit = await consumeRateLimit(`login5:acct:${emailHash}`, 8, 900, 180);
+    const [ipLimit, acctLimit, profileRes, settingsRes] = await Promise.all([
+      consumeRateLimit(`login5:ip:${ipHash}`, 25, 900, 300),
+      consumeRateLimit(`login5:acct:${emailHash}`, 8, 900, 180),
+      db.from("profiles").select("*").eq("email", email).maybeSingle(),
+      db.from("institution_settings").select("*").limit(1).maybeSingle()
+    ]);
     if (!ipLimit.allowed || !acctLimit.allowed) {
       return sendJson(res, 429, {
         error: "Too many sign-in attempts. Please wait a few minutes and try again.",
@@ -2142,17 +2187,23 @@ async function handleAuthRoute(subPath, req, res) {
         return sendJson(res, 400, { error: turnstile.error, captchaRequired: true }), true;
       }
     }
-    const { data: profile } = await db.from("profiles").select("id, email, full_name, role, status, login_email_verification_enabled").eq("email", email).maybeSingle();
+    const profile = profileRes.data;
+    const settings = settingsRes.data;
     const genericFail = "Incorrect email or password. Please verify your credentials and try again.";
     if (!profile) {
-      await hashPasswordArgon2id("TimingSafeDummyPassword!234");
-      await logSecurityEvent({
-        actorEmail: email,
-        eventType: "LOGIN_FAILED_UNKNOWN",
-        severity: "warning",
-        ipHash,
-        userAgent: ua
-      });
+      await Promise.all([
+        verifyPasswordArgon2id(
+          "TimingSafeDummy!23",
+          "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ),
+        logSecurityEvent({
+          actorEmail: email,
+          eventType: "LOGIN_FAILED_UNKNOWN",
+          severity: "warning",
+          ipHash,
+          userAgent: ua
+        })
+      ]);
       return sendJson(res, 401, {
         error: genericFail,
         captchaRequired: acctLimit.attemptCount >= 3
@@ -2162,51 +2213,61 @@ async function handleAuthRoute(subPath, req, res) {
     let passwordValid = false;
     if (cred?.password_hash) {
       passwordValid = await verifyPasswordArgon2id(parsed.data.password, cred.password_hash);
-    } else if (cfg.supabaseUrl && cfg.supabaseAnonKey) {
+    } else if (cfg.supabaseUrl && (cfg.supabaseAnonKey || cfg.supabaseSecretKey)) {
       try {
-        const bridgeClient = createClient2(cfg.supabaseUrl, cfg.supabaseAnonKey, {
-          auth: { persistSession: false, autoRefreshToken: false }
+        const tokenRes = await fetch(`${cfg.supabaseUrl}/auth/v1/token?grant_type=password`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            apikey: cfg.supabaseAnonKey || cfg.supabaseSecretKey
+          },
+          body: JSON.stringify({
+            email,
+            password: parsed.data.password
+          })
         });
-        const { data: legacyAuth, error: legacyErr } = await bridgeClient.auth.signInWithPassword({
-          email,
-          password: parsed.data.password
-        });
-        if (!legacyErr && legacyAuth.user && legacyAuth.user.id === profile.id) {
-          passwordValid = true;
-          const upgradedHash = await hashPasswordArgon2id(parsed.data.password);
-          await db.from("auth_credentials").upsert({
-            user_id: profile.id,
-            password_hash: upgradedHash,
-            hash_algorithm: "argon2id",
-            legacy_supabase_migrated: true,
-            password_updated_at: (/* @__PURE__ */ new Date()).toISOString()
-          });
-          await logSecurityEvent({
-            actorId: profile.id,
-            actorEmail: email,
-            actorRole: profile.role,
-            eventType: "LEGACY_CREDENTIAL_MIGRATED_ARGON2ID",
-            severity: "info",
-            targetUserId: profile.id
-          });
+        if (tokenRes.ok) {
+          const authJson = await tokenRes.json();
+          if (authJson?.user?.id === profile.id) {
+            passwordValid = true;
+            const upgradedHash = await hashPasswordArgon2id(parsed.data.password, { allowLegacyLength: true });
+            await Promise.all([
+              db.from("auth_credentials").upsert({
+                user_id: profile.id,
+                password_hash: upgradedHash,
+                hash_algorithm: "argon2id",
+                legacy_supabase_migrated: true,
+                password_updated_at: (/* @__PURE__ */ new Date()).toISOString()
+              }),
+              logSecurityEvent({
+                actorId: profile.id,
+                actorEmail: email,
+                actorRole: profile.role,
+                eventType: "LEGACY_CREDENTIAL_MIGRATED_ARGON2ID",
+                severity: "info",
+                targetUserId: profile.id
+              })
+            ]);
+          }
         }
       } catch {
         passwordValid = false;
       }
     }
     if (!passwordValid) {
-      const failBucket = await consumeRateLimit(`login_fail5:${emailHash}`, 5, 900, 120);
-      await logSecurityEvent({
-        actorId: profile.id,
-        actorEmail: email,
-        actorRole: profile.role,
-        eventType: "LOGIN_FAILED",
-        severity: failBucket.attemptCount >= 5 ? "high" : "warning",
-        targetUserId: profile.id,
-        ipHash,
-        userAgent: ua,
-        metadata: { attempts: failBucket.attemptCount }
-      });
+      const [failBucket] = await Promise.all([
+        consumeRateLimit(`login_fail5:${emailHash}`, 5, 900, 120),
+        logSecurityEvent({
+          actorId: profile.id,
+          actorEmail: email,
+          actorRole: profile.role,
+          eventType: "LOGIN_FAILED",
+          severity: "warning",
+          targetUserId: profile.id,
+          ipHash,
+          userAgent: ua
+        })
+      ]);
       if (failBucket.attemptCount === 5) {
         await sendTransactionalEmail({
           recipientEmail: email,
@@ -2231,27 +2292,35 @@ async function handleAuthRoute(subPath, req, res) {
       }), true;
     }
     if (profile.status !== "active") {
-      const sess = await createServerSession({
-        req,
-        res,
-        userId: profile.id,
-        deviceFingerprint: parsed.data.deviceFingerprint,
-        aalLevel: "aal1",
-        isRestricted: false,
-        rememberMe: parsed.data.rememberMe
-      });
+      const [sess, appRes] = await Promise.all([
+        createServerSession({
+          req,
+          res,
+          userId: profile.id,
+          deviceFingerprint: parsed.data.deviceFingerprint,
+          aalLevel: "aal1",
+          isRestricted: false,
+          rememberMe: parsed.data.rememberMe
+        }),
+        profile.role === "student" ? db.from("student_registration_applications").select("*").eq("user_id", profile.id).maybeSingle() : Promise.resolve({ data: null })
+      ]);
       return sendJson(res, 200, {
         ok: true,
         role: profile.role,
         accountStatus: profile.status,
-        csrfToken: sess.csrfToken
+        csrfToken: sess.csrfToken,
+        profile,
+        settings,
+        application: appRes.data
       }), true;
     }
-    const [{ data: mfaFactor }, { data: settings }] = await Promise.all([
+    const deviceHash = sha256Hex(`dev:${profile.id}:${parsed.data.deviceFingerprint || ua}`);
+    const [mfaRes, trustedRes, roleSubRes] = await Promise.all([
       db.from("mfa_totp_factors").select("id, verified_at").eq("user_id", profile.id).maybeSingle(),
-      db.from("institution_settings").select("require_admin_mfa, require_login_email_verification_policy").limit(1).maybeSingle()
+      db.from("trusted_devices").select("id").eq("user_id", profile.id).eq("device_hash", deviceHash).maybeSingle(),
+      profile.role === "teacher" ? db.from("teachers").select("*, department:departments(*)").eq("profile_id", profile.id).maybeSingle() : profile.role === "student" ? db.from("students").select("*, course:courses(*), academic_year:academic_years(*), semester:semesters(*), division:divisions(*), batch:batches(*)").eq("profile_id", profile.id).maybeSingle() : profile.role === "hod" ? db.from("hod_departments").select("*, department:departments(*)").eq("profile_id", profile.id) : profile.role === "parent" ? db.from("parent_student_links").select("*, student:students(*, course:courses(*), semester:semesters(*), division:divisions(*))").eq("parent_profile_id", profile.id).eq("verification_status", "verified") : Promise.resolve({ data: null })
     ]);
-    const hasVerifiedMfa = Boolean(mfaFactor?.verified_at);
+    const hasVerifiedMfa = Boolean(mfaRes.data?.verified_at);
     if (hasVerifiedMfa) {
       const restricted = await createServerSession({
         req,
@@ -2268,9 +2337,7 @@ async function handleAuthRoute(subPath, req, res) {
         csrfToken: restricted.csrfToken
       }), true;
     }
-    const deviceHash = sha256Hex(`dev:${profile.id}:${parsed.data.deviceFingerprint || ua}`);
-    const { data: trustedDev } = await db.from("trusted_devices").select("id").eq("user_id", profile.id).eq("device_hash", deviceHash).maybeSingle();
-    const isNewDevice = !trustedDev;
+    const isNewDevice = !trustedRes.data;
     const emailPolicy = settings?.require_login_email_verification_policy ?? "new_device";
     const requireEmailChallenge = emailPolicy === "every_login" || Boolean(profile.login_email_verification_enabled) || emailPolicy === "new_device" && isNewDevice;
     if (requireEmailChallenge && cfg.brevoApiKey && cfg.brevoSenderEmail) {
@@ -2315,26 +2382,47 @@ async function handleAuthRoute(subPath, req, res) {
         }
       }
     }
-    await db.from("trusted_devices").upsert(
-      {
+    const nowDt = /* @__PURE__ */ new Date();
+    const nowIso = nowDt.toISOString();
+    const [fullSess] = await Promise.all([
+      createServerSession({
+        req,
+        res,
+        userId: profile.id,
+        deviceFingerprint: parsed.data.deviceFingerprint,
+        aalLevel: "aal1",
+        isRestricted: false,
+        rememberMe: parsed.data.rememberMe
+      }),
+      db.from("trusted_devices").upsert(
+        {
+          user_id: profile.id,
+          device_hash: deviceHash,
+          device_label: ua,
+          last_ip_hash: ipHash,
+          last_seen_at: nowIso
+        },
+        { onConflict: "user_id,device_hash" }
+      ),
+      db.from("profiles").update({ last_login_at: nowIso }).eq("id", profile.id),
+      db.from("login_history").insert({
         user_id: profile.id,
-        device_hash: deviceHash,
-        device_label: ua,
-        last_ip_hash: ipHash,
-        last_seen_at: (/* @__PURE__ */ new Date()).toISOString()
-      },
-      { onConflict: "user_id,device_hash" }
-    );
-    await db.from("profiles").update({ last_login_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", profile.id);
-    await db.from("login_history").insert({
-      user_id: profile.id,
-      email,
-      event_type: "login",
-      user_agent: ua
-    });
-    if (isNewDevice && cfg.brevoApiKey) {
-      const nowDt = /* @__PURE__ */ new Date();
-      await sendTransactionalEmail({
+        email,
+        event_type: "login",
+        user_agent: ua
+      }),
+      logSecurityEvent({
+        actorId: profile.id,
+        actorEmail: email,
+        actorRole: profile.role,
+        eventType: "LOGIN_SUCCESS",
+        severity: "info",
+        targetUserId: profile.id,
+        ipHash,
+        userAgent: ua,
+        aalLevel: "aal1"
+      }),
+      isNewDevice && cfg.brevoApiKey ? sendTransactionalEmail({
         recipientEmail: email,
         recipientName: profile.full_name,
         templateKey: "new_device_login",
@@ -2345,35 +2433,23 @@ async function handleAuthRoute(subPath, req, res) {
           browser: ua.slice(0, 80),
           deviceType: /mobile|android|iphone/i.test(ua) ? "Mobile Device" : "Desktop Browser"
         },
-        idempotencyKey: `new_dev:${profile.id}:${deviceHash.slice(0, 10)}:${nowDt.toISOString().slice(0, 13)}`
-      });
-    }
-    await logSecurityEvent({
-      actorId: profile.id,
-      actorEmail: email,
-      actorRole: profile.role,
-      eventType: "LOGIN_SUCCESS",
-      severity: "info",
-      targetUserId: profile.id,
-      ipHash,
-      userAgent: ua,
-      aalLevel: "aal1"
-    });
-    const fullSess = await createServerSession({
-      req,
-      res,
-      userId: profile.id,
-      deviceFingerprint: parsed.data.deviceFingerprint,
-      aalLevel: "aal1",
-      isRestricted: false,
-      rememberMe: parsed.data.rememberMe
-    });
+        idempotencyKey: `new_dev:${profile.id}:${deviceHash.slice(0, 10)}:${nowIso.slice(0, 13)}`
+      }) : Promise.resolve()
+    ]);
     sendJson(res, 200, {
       ok: true,
       role: profile.role,
       accountStatus: profile.status,
       requireAdminMfaSetup: Boolean(profile.role === "admin" && settings?.require_admin_mfa !== false && !hasVerifiedMfa),
-      csrfToken: fullSess.csrfToken
+      csrfToken: fullSess.csrfToken,
+      aalLevel: "aal1",
+      hasVerifiedMfa,
+      profile,
+      settings,
+      teacher: profile.role === "teacher" ? roleSubRes.data : null,
+      student: profile.role === "student" ? roleSubRes.data : null,
+      hodDepartments: profile.role === "hod" ? roleSubRes.data ?? [] : [],
+      parentLinks: profile.role === "parent" ? roleSubRes.data ?? [] : []
     });
     return true;
   }
@@ -3192,6 +3268,175 @@ async function handleDataRoute(subPath, req, res) {
   return sendJson(res, 403, { error: "Operation requires specialized authorized endpoint." }), true;
 }
 
+// server/routes/dbGateway.ts
+var HARD_BLOCKED_TABLES = /* @__PURE__ */ new Set([
+  "auth_credentials",
+  "auth_sessions",
+  "otp_challenges",
+  "mfa_totp_factors",
+  "mfa_recovery_codes",
+  "auth_rate_limits"
+]);
+var PUBLIC_GET_TABLES = /* @__PURE__ */ new Set([
+  "departments",
+  "courses",
+  "academic_years",
+  "semesters",
+  "divisions",
+  "institution_settings"
+]);
+var STUDENT_OWNED_TABLES = /* @__PURE__ */ new Set([
+  "attendance_records",
+  "student_enrollments",
+  "fine_assessments",
+  "fine_payments",
+  "leave_applications",
+  "attendance_corrections",
+  "qr_checkins"
+]);
+async function handleRestGateway(req, res) {
+  if (req.method !== "POST") {
+    return false;
+  }
+  const cfg = getServerConfig();
+  if (!cfg.supabaseUrl || !cfg.supabaseSecretKey) {
+    return sendJson(res, 503, { error: "Database configuration missing on server." }), true;
+  }
+  const body = await readJsonBody(req, 512e3);
+  const method = String(body.method ?? "GET").toUpperCase();
+  const pathAndQuery = String(body.pathAndQuery ?? "");
+  const preferHeader = typeof body.prefer === "string" ? body.prefer : void 0;
+  const payload = body.payload;
+  if (!pathAndQuery.startsWith("/rest/v1/")) {
+    return sendJson(res, 400, { error: "Invalid REST path" }), true;
+  }
+  const parsedUrl = new URL(pathAndQuery, "http://localhost");
+  const relPath = parsedUrl.pathname.replace(/^\/rest\/v1\//, "");
+  const isRpc = relPath.startsWith("rpc/");
+  const targetName = isRpc ? relPath.slice(4) : relPath.split("/")[0];
+  if (HARD_BLOCKED_TABLES.has(targetName)) {
+    return sendJson(res, 403, { error: "Direct access to protected security tables is prohibited." }), true;
+  }
+  if (!isRpc && method === "GET" && PUBLIC_GET_TABLES.has(targetName)) {
+    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res);
+  }
+  const session = await getSessionFromRequest(req);
+  if (!session || session.profileStatus !== "active") {
+    return sendJson(res, 401, { error: "Active authenticated session required." }), true;
+  }
+  if (method !== "GET" && !verifyCsrfHeader(req, session)) {
+    return sendJson(res, 403, { error: "Invalid or missing CSRF header." }), true;
+  }
+  const db = getServerDb();
+  if (method !== "GET" && ["security_audit_logs", "email_delivery_logs", "notification_outbox"].includes(targetName)) {
+    return sendJson(res, 403, { error: "Audit logs are immutable." }), true;
+  }
+  if (session.role === "admin") {
+    const { data: factor } = await db.from("mfa_totp_factors").select("id, verified_at").eq("user_id", session.userId).maybeSingle();
+    if (factor?.verified_at && session.aalLevel !== "aal2") {
+      return sendJson(res, 403, { error: "Administrator MFA (AAL2) step-up required." }), true;
+    }
+    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res);
+  }
+  if (session.role === "student") {
+    const { data: st } = await db.from("students").select("id").eq("profile_id", session.userId).eq("verification_status", "verified").eq("is_active", true).maybeSingle();
+    if (!st) {
+      return sendJson(res, 403, { error: "Verified active student record required." }), true;
+    }
+    if (isRpc) {
+      if (targetName === "get_student_subject_stats" && payload && typeof payload === "object") {
+        const safePayload = { ...payload, p_student_id: st.id };
+        return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, safePayload, preferHeader, res);
+      }
+      if (["student_qr_checkin"].includes(targetName)) {
+        return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res);
+      }
+      return sendJson(res, 403, { error: "Unauthorized RPC for student role." }), true;
+    }
+    if (method === "GET") {
+      if (targetName === "students") {
+        parsedUrl.searchParams.set("id", `eq.${st.id}`);
+        return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res);
+      }
+      if (STUDENT_OWNED_TABLES.has(targetName)) {
+        parsedUrl.searchParams.set("student_id", `eq.${st.id}`);
+        return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res);
+      }
+      if (targetName === "notifications" || targetName === "login_history" || targetName === "trusted_devices") {
+        parsedUrl.searchParams.set("user_id", `eq.${session.userId}`);
+        return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res);
+      }
+      if (["subjects", "time_slots", "timetable_entries", "academic_calendar", "batches", "teachers", "announcements", "attendance_sessions", "fine_policies"].includes(targetName)) {
+        return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res);
+      }
+      return sendJson(res, 403, { error: "Access denied for student role." }), true;
+    }
+    if (["leave_applications", "attendance_corrections"].includes(targetName) && method === "POST") {
+      const safeBody = Array.isArray(payload) ? payload.map((row) => ({ ...row, student_id: st.id })) : { ...payload, student_id: st.id };
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, safeBody, preferHeader, res);
+    }
+    if (targetName === "leave_applications" && method === "PATCH") {
+      parsedUrl.searchParams.set("student_id", `eq.${st.id}`);
+      const safePatch = { status: "cancelled" };
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, safePatch, preferHeader, res);
+    }
+    if (targetName === "notifications" && method === "PATCH") {
+      parsedUrl.searchParams.set("user_id", `eq.${session.userId}`);
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res);
+    }
+    if (targetName === "profiles" && method === "PATCH" && payload && typeof payload === "object") {
+      const p = payload;
+      const safePatch = {};
+      for (const k of ["full_name", "phone", "avatar_url", "notification_preferences", "login_email_verification_enabled"]) {
+        if (k in p) safePatch[k] = p[k];
+      }
+      parsedUrl.searchParams.set("id", `eq.${session.userId}`);
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, safePatch, preferHeader, res);
+    }
+    return sendJson(res, 403, { error: "Unauthorized mutation for student role." }), true;
+  }
+  if (["teacher", "hod", "parent"].includes(session.role)) {
+    const blockedWrites = /* @__PURE__ */ new Set(["institution_settings", "departments", "courses", "academic_years", "semesters", "divisions", "fine_policies", "fine_assessments", "fine_payments"]);
+    if (method !== "GET" && blockedWrites.has(targetName)) {
+      return sendJson(res, 403, { error: "Administrator privileges required to modify institutional configuration." }), true;
+    }
+    if (targetName === "profiles" && method !== "GET" && payload && typeof payload === "object") {
+      const p = payload;
+      const safePatch = {};
+      for (const k of ["full_name", "phone", "avatar_url", "notification_preferences", "login_email_verification_enabled"]) {
+        if (k in p) safePatch[k] = p[k];
+      }
+      parsedUrl.searchParams.set("id", `eq.${session.userId}`);
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, safePatch, preferHeader, res);
+    }
+    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res);
+  }
+  return sendJson(res, 403, { error: "Forbidden" }), true;
+}
+async function forwardRest(supabaseUrl, secretKey, method, pathAndQuery, payload, preferHeader, res) {
+  const headers = {
+    apikey: secretKey,
+    Accept: "application/json"
+  };
+  if (preferHeader) headers.Prefer = preferHeader;
+  if (payload !== void 0 && method !== "GET" && method !== "HEAD") {
+    headers["Content-Type"] = "application/json";
+  }
+  const upstream = await fetch(`${supabaseUrl}${pathAndQuery}`, {
+    method,
+    headers,
+    body: payload !== void 0 && method !== "GET" && method !== "HEAD" ? JSON.stringify(payload) : void 0
+  });
+  const text = await upstream.text();
+  res.statusCode = upstream.status;
+  res.setHeader("Content-Type", upstream.headers.get("content-type") || "application/json");
+  res.setHeader("Cache-Control", "no-store");
+  const contentRange = upstream.headers.get("content-range");
+  if (contentRange) res.setHeader("Content-Range", contentRange);
+  res.end(text);
+  return true;
+}
+
 // server/router.ts
 async function dispatchApiRequest(rawUrl, req, res) {
   const pathOnly = rawUrl.split("?")[0].replace(/^\/api/, "") || "/";
@@ -3211,6 +3456,10 @@ async function dispatchApiRequest(rawUrl, req, res) {
     }
     if (pathOnly.startsWith("/admin/")) {
       const handled = await handleAdminRoute(pathOnly.slice("/admin".length), req, res);
+      if (handled) return;
+    }
+    if (pathOnly === "/db/rest") {
+      const handled = await handleRestGateway(req, res);
       if (handled) return;
     }
     if (pathOnly.startsWith("/db/")) {
