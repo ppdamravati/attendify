@@ -112,13 +112,16 @@ export async function handleAuthRoute(
   req: IncomingMessage,
   res: ServerResponse
 ): Promise<boolean> {
-  const db = getServerDb();
   const cfg = getServerConfig();
   const ipHash = getIpHash(req);
   const ua = getUserAgentLabel(req);
 
   // 1. GET /api/auth/session
   if (subPath === '/session' && req.method === 'GET') {
+    if (!cfg.statusReport.supabaseConfigured) {
+      return sendJson(res, 200, { authenticated: false, restricted: false, serverDbMissing: true }), true;
+    }
+    const db = getServerDb();
     const session = await getSessionFromRequest(req, { allowRestricted: true });
     if (!session) {
       return sendJson(res, 200, { authenticated: false, restricted: false }), true;
@@ -195,6 +198,8 @@ export async function handleAuthRoute(
     });
     return true;
   }
+
+  const db = getServerDb();
 
   // 2. POST /api/auth/register/start -> Step 1 sends 6-digit OTP via Brevo API
   if (subPath === '/register/start' && req.method === 'POST') {

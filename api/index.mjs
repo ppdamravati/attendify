@@ -1769,19 +1769,22 @@ var LoginSchema = z.object({
   deviceFingerprint: z.string().max(240).optional()
 });
 async function handleAuthRoute(subPath, req, res) {
-  const db = getServerDb();
   const cfg = getServerConfig();
   const ipHash = getIpHash(req);
   const ua = getUserAgentLabel(req);
   if (subPath === "/session" && req.method === "GET") {
+    if (!cfg.statusReport.supabaseConfigured) {
+      return sendJson(res, 200, { authenticated: false, restricted: false, serverDbMissing: true }), true;
+    }
+    const db2 = getServerDb();
     const session = await getSessionFromRequest(req, { allowRestricted: true });
     if (!session) {
       return sendJson(res, 200, { authenticated: false, restricted: false }), true;
     }
     const [{ data: profile }, { data: settings }, { data: mfaFactor }] = await Promise.all([
-      db.from("profiles").select("*").eq("id", session.userId).maybeSingle(),
-      db.from("institution_settings").select("*").limit(1).maybeSingle(),
-      db.from("mfa_totp_factors").select("id, verified_at").eq("user_id", session.userId).maybeSingle()
+      db2.from("profiles").select("*").eq("id", session.userId).maybeSingle(),
+      db2.from("institution_settings").select("*").limit(1).maybeSingle(),
+      db2.from("mfa_totp_factors").select("id, verified_at").eq("user_id", session.userId).maybeSingle()
     ]);
     if (!profile) {
       return sendJson(res, 200, { authenticated: false }), true;
@@ -1793,20 +1796,20 @@ async function handleAuthRoute(subPath, req, res) {
     let application = null;
     if (profile.status === "active" && !session.isRestricted) {
       if (profile.role === "teacher") {
-        const { data } = await db.from("teachers").select("*, department:departments(*)").eq("profile_id", profile.id).maybeSingle();
+        const { data } = await db2.from("teachers").select("*, department:departments(*)").eq("profile_id", profile.id).maybeSingle();
         teacher = data;
       } else if (profile.role === "student") {
-        const { data } = await db.from("students").select("*, course:courses(*), academic_year:academic_years(*), semester:semesters(*), division:divisions(*), batch:batches(*)").eq("profile_id", profile.id).maybeSingle();
+        const { data } = await db2.from("students").select("*, course:courses(*), academic_year:academic_years(*), semester:semesters(*), division:divisions(*), batch:batches(*)").eq("profile_id", profile.id).maybeSingle();
         student = data;
       } else if (profile.role === "hod") {
-        const { data } = await db.from("hod_departments").select("*, department:departments(*)").eq("profile_id", profile.id);
+        const { data } = await db2.from("hod_departments").select("*, department:departments(*)").eq("profile_id", profile.id);
         hodDepartments = data ?? [];
       } else if (profile.role === "parent") {
-        const { data } = await db.from("parent_student_links").select("*, student:students(*, course:courses(*), semester:semesters(*), division:divisions(*))").eq("parent_profile_id", profile.id).eq("verification_status", "verified");
+        const { data } = await db2.from("parent_student_links").select("*, student:students(*, course:courses(*), semester:semesters(*), division:divisions(*))").eq("parent_profile_id", profile.id).eq("verification_status", "verified");
         parentLinks = data ?? [];
       }
     } else if (profile.role === "student") {
-      const { data } = await db.from("student_registration_applications").select("id, application_ref, status, created_at, submitted_at, reviewed_at, rejection_reason, info_request_note, email_verified_at, password_set_at").eq("user_id", profile.id).maybeSingle();
+      const { data } = await db2.from("student_registration_applications").select("id, application_ref, status, created_at, submitted_at, reviewed_at, rejection_reason, info_request_note, email_verified_at, password_set_at").eq("user_id", profile.id).maybeSingle();
       application = data;
     }
     sendJson(res, 200, {
@@ -1826,6 +1829,7 @@ async function handleAuthRoute(subPath, req, res) {
     });
     return true;
   }
+  const db = getServerDb();
   if (subPath === "/register/start" && req.method === "POST") {
     const body = await readJsonBody(req);
     const parsed = StartRegistrationSchema.safeParse(body);
@@ -3214,6 +3218,13 @@ async function dispatchApiRequest(rawUrl, req, res) {
     sendJson(res, 404, { error: "API endpoint not found." });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Internal server error";
+    console.error("[attendify-api-error]", pathOnly, msg);
+    if (msg.includes("Server database credentials are not configured")) {
+      sendJson(res, 503, {
+        error: "Server environment configuration incomplete: set SUPABASE_URL and SUPABASE_SECRET_KEY (or SUPABASE_SERVICE_ROLE_KEY) in Vercel Server Environment Variables."
+      });
+      return;
+    }
     sendJson(res, 500, { error: msg.includes("JSON") ? "Invalid request payload." : "Unexpected server error." });
   }
 }

@@ -42,6 +42,13 @@ export async function dispatchApiRequest(
     sendJson(res, 404, { error: 'API endpoint not found.' });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Internal server error';
+    console.error('[attendify-api-error]', pathOnly, msg);
+    if (msg.includes('Server database credentials are not configured')) {
+      sendJson(res, 503, {
+        error: 'Server environment configuration incomplete: set SUPABASE_URL and SUPABASE_SECRET_KEY (or SUPABASE_SERVICE_ROLE_KEY) in Vercel Server Environment Variables.',
+      });
+      return;
+    }
     sendJson(res, 500, { error: msg.includes('JSON') ? 'Invalid request payload.' : 'Unexpected server error.' });
   }
 }
