@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useLocation } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
 import { AlertCircle, Calculator, CheckCircle2, Info } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { supabase } from '../../lib/supabase';
+import { attendifyQueryClient } from '../../lib/queryClient';
+import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
 import { calculateSmartRecovery } from '../../utils/attendance';
 import type { LatePolicy, StudentSubjectStat } from '../../types/database';
@@ -12,7 +15,6 @@ export function StudentCalculatorPage() {
   const location = useLocation();
   const initialSubId = (location.state as { subjectId?: string } | null)?.subjectId ?? 'overall';
 
-  const [stats, setStats] = useState<StudentSubjectStat[]>([]);
   const [selectedScope, setSelectedScope] = useState<string>(initialSubId);
 
   const [attended, setAttended] = useState<number>(0);
@@ -26,12 +28,20 @@ export function StudentCalculatorPage() {
   const [includeApprovedLeave, setIncludeApprovedLeave] = useState<boolean>(false);
   const [approvedLeaveCount, setApprovedLeaveCount] = useState<number>(0);
 
-  useEffect(() => {
-    if (!student) return;
-    supabase.rpc('get_student_subject_stats', { p_student_id: student.id }).then(({ data }) => {
-      if (data) setStats(data as StudentSubjectStat[]);
-    });
-  }, [student]);
+  const { data: stats = [] } = useQuery<StudentSubjectStat[]>(
+    {
+      queryKey: ['student', 'subjects', student?.id ?? 'anon'],
+      enabled: Boolean(student?.id),
+      staleTime: 60_000,
+      queryFn: async () => {
+        const res = await apiRequest<{ subjects: StudentSubjectStat[] }>('/api/dashboard/student/subjects', { method: 'GET' });
+        if (res.ok && res.data) return res.data.subjects;
+        const { data } = await supabase.rpc('get_student_subject_stats', { p_student_id: student!.id });
+        return (data as StudentSubjectStat[] | null) ?? [];
+      },
+    },
+    attendifyQueryClient
+  );
 
   useEffect(() => {
     if (selectedScope === 'custom') return;

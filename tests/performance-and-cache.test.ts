@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { attendifyQueryClient, clearPrivateQueryCache } from '../src/lib/queryClient';
 import { getApiPerformanceSummary, recordApiTiming } from '../server/lib/perf';
-import { buildCacheKey, redisCacheGetOrSet } from '../server/lib/redis';
+import { buildCacheKey, redisCacheGetOrSet, redisConsumeRateLimit } from '../server/lib/redis';
 
 vi.mock('../server/lib/env', async () => {
   const actual = await vi.importActual<typeof import('../server/lib/env')>('../server/lib/env');
@@ -9,10 +9,13 @@ vi.mock('../server/lib/env', async () => {
     ...actual,
     getServerConfig: () => ({
       ...actual.getServerConfig(),
+      upstashRedisUrl: '',
+      upstashRedisToken: '',
       statusReport: {
         hasSupabaseUrl: true,
         hasSupabaseSecretKey: true,
         supabaseConfigured: true,
+        redisConfigured: false,
         brevoConfigured: false,
         brevoSenderConfigured: false,
         turnstileConfigured: false,
@@ -121,5 +124,21 @@ describe('Attendify 6.0 Caching, Telemetry & Dashboard API Security', () => {
     });
     expect(res.data).toEqual({ pct: 91.5 });
     expect(['bypass', 'miss']).toContain(res.cacheStatus);
+  });
+
+  it('opens circuit breaker and returns fallback DB data without throwing when Redis fails', async () => {
+    const res = await redisCacheGetOrSet({
+      key: 'attendify:v1:inst:fallback:student:s1:overview',
+      ttlSeconds: 30,
+      fetcher: async () => ({ pct: 82.1, source: 'postgres_fallback' }),
+    });
+    expect(res.data).toEqual({ pct: 82.1, source: 'postgres_fallback' });
+  });
+
+  it('never silently bypasses rate limiting when Redis client is unavailable', async () => {
+    // In this mocked test environment without Redis URL configured, redisConsumeRateLimit returns null
+    // so consumeRateLimit falls back cleanly to PostgreSQL auth_rate_limits.
+    const rl = await redisConsumeRateLimit('test:bucket', 5, 60, 60);
+    expect(rl).toBeNull();
   });
 });

@@ -1,7 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useMemo } from 'react';
 import { Link } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
 import { AlertTriangle, CalendarCheck, CheckCircle2, TrendingUp } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
+import { attendifyQueryClient } from '../../lib/queryClient';
+import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
 import { CardSkeleton } from '../../components/ui/Skeleton';
 import { EmptyState } from '../../components/ui/EmptyState';
@@ -18,27 +21,45 @@ const DAY_LABELS = ['', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 
 
 export function StudentRecoveryPlannerPage() {
   const { student, settings } = useAuth();
-  const [stats, setStats] = useState<StudentSubjectStat[]>([]);
-  const [timetable, setTimetable] = useState<TimetableEntry[]>([]);
-  const [loading, setLoading] = useState(true);
 
   const minThreshold = settings?.min_attendance_percentage ?? 75;
 
-  useEffect(() => {
-    if (!student) return;
-    Promise.all([
-      supabase.rpc('get_student_subject_stats', { p_student_id: student.id }),
-      supabase
-        .from('timetable_entries')
-        .select('*, time_slot:time_slots(*)')
-        .eq('division_id', student.division_id)
-        .neq('status', 'cancelled'),
-    ]).then(([statsRes, ttRes]) => {
-      if (statsRes.data) setStats(statsRes.data as StudentSubjectStat[]);
-      if (ttRes.data) setTimetable(ttRes.data as TimetableEntry[]);
-      setLoading(false);
-    });
-  }, [student]);
+  const { data: stats = [], isLoading: loadingStats } = useQuery<StudentSubjectStat[]>(
+    {
+      queryKey: ['student', 'subjects', student?.id ?? 'anon'],
+      enabled: Boolean(student?.id),
+      staleTime: 60_000,
+      queryFn: async () => {
+        const res = await apiRequest<{ subjects: StudentSubjectStat[] }>('/api/dashboard/student/subjects', { method: 'GET' });
+        if (res.ok && res.data) return res.data.subjects;
+        const { data } = await supabase.rpc('get_student_subject_stats', { p_student_id: student!.id });
+        return (data as StudentSubjectStat[] | null) ?? [];
+      },
+    },
+    attendifyQueryClient
+  );
+
+  const { data: ttData, isLoading: loadingTt } = useQuery<{ entries: TimetableEntry[] }>(
+    {
+      queryKey: ['dashboard', 'timetable', 'student', student?.division_id ?? 'none'],
+      enabled: Boolean(student?.division_id),
+      staleTime: 300_000,
+      queryFn: async () => {
+        const res = await apiRequest<{ entries: TimetableEntry[] }>('/api/dashboard/timetable', { method: 'GET' });
+        if (res.ok && res.data) return { entries: res.data.entries };
+        const { data } = await supabase
+          .from('timetable_entries')
+          .select('*, time_slot:time_slots(*)')
+          .eq('division_id', student!.division_id)
+          .neq('status', 'cancelled');
+        return { entries: (data as TimetableEntry[] | null) ?? [] };
+      },
+    },
+    attendifyQueryClient
+  );
+
+  const timetable = useMemo(() => (ttData?.entries ?? []).filter((e) => e.status !== 'cancelled'), [ttData?.entries]);
+  const loading = loadingStats || loadingTt;
 
   const affected = stats.filter(
     (s) => Number(s.total_conducted) > 0 && Number(s.percentage) < minThreshold
