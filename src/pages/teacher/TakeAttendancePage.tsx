@@ -548,7 +548,12 @@ export function TakeAttendancePage() {
     return (
       <EmptyState
         title="No Subject Allocations Found"
-        description="Ask your institution administrator to assign subjects and divisions to your faculty profile."
+        description="Add or claim your subject in My Subjects, or ask your institution administrator to assign classes to your profile."
+        action={
+          <button type="button" onClick={() => navigate('/teacher/subjects')} className="btn-primary">
+            Add / Claim Subject
+          </button>
+        }
       />
     );
   }

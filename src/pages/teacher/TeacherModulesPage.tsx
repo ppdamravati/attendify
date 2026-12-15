@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { BookOpen, CheckCircle2, Clock, Edit3, Users, XCircle } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { BookOpen, CheckCircle2, ClipboardCheck, Clock, Edit3, Plus, Trash2, Users, XCircle } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
@@ -9,62 +10,459 @@ import { TableSkeleton } from '../../components/ui/Skeleton';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { formatDateDisplay, formatTime12h } from '../../utils/attendance';
 import type {
+  AcademicYear,
   AttendanceCorrection,
   AttendanceRecord,
   AttendanceSession,
   AttendanceStatus,
+  Course,
+  Division,
+  LectureType,
+  Semester,
+  Subject,
   TeacherSubjectAssignment,
 } from '../../types/database';
 
 export function TeacherSubjectsPage() {
   const { teacher } = useAuth();
+  const { showToast } = useToast();
+  const navigate = useNavigate();
+
   const [assignments, setAssignments] = useState<TeacherSubjectAssignment[]>([]);
+  const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [courses, setCourses] = useState<Course[]>([]);
+  const [years, setYears] = useState<AcademicYear[]>([]);
+  const [semesters, setSemesters] = useState<Semester[]>([]);
+  const [divisions, setDivisions] = useState<Division[]>([]);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
+  const [addOpen, setAddOpen] = useState(false);
+  const [mode, setMode] = useState<'existing' | 'create'>('existing');
+  const [saving, setSaving] = useState(false);
+  const [removeTarget, setRemoveTarget] = useState<TeacherSubjectAssignment | null>(null);
+  const [form, setForm] = useState({
+    subject_id: '',
+    course_id: '',
+    academic_year_id: '',
+    semester_id: '',
+    division_id: '',
+    code: '',
+    name: '',
+    credits: 4,
+    lecture_type: 'Theory' as LectureType,
+    total_planned_lectures: 40,
+  });
+
+  const load = useCallback(async () => {
     if (!teacher) return;
-    supabase
-      .from('teacher_subject_assignments')
-      .select('*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*))), academic_year:academic_years(*)')
-      .eq('teacher_id', teacher.id)
-      .then(({ data }) => {
-        if (data) setAssignments(data as TeacherSubjectAssignment[]);
-        setLoading(false);
-      });
+    setLoading(true);
+    const [aRes, subRes, cRes, yRes, sRes, dRes] = await Promise.all([
+      supabase
+        .from('teacher_subject_assignments')
+        .select('*, subject:subjects(*), division:divisions(*, semester:semesters(*, course:courses(*))), academic_year:academic_years(*)')
+        .eq('teacher_id', teacher.id)
+        .order('created_at', { ascending: false }),
+      supabase.from('subjects').select('*').order('code'),
+      supabase.from('courses').select('*').order('name'),
+      supabase.from('academic_years').select('*').order('label', { ascending: false }),
+      supabase.from('semesters').select('*').order('semester_number'),
+      supabase.from('divisions').select('*').order('name'),
+    ]);
+    if (aRes.data) setAssignments(aRes.data as TeacherSubjectAssignment[]);
+    if (subRes.data) setSubjects(subRes.data as Subject[]);
+    if (cRes.data) setCourses(cRes.data as Course[]);
+    if (yRes.data) setYears(yRes.data as AcademicYear[]);
+    if (sRes.data) setSemesters(sRes.data as Semester[]);
+    if (dRes.data) setDivisions(dRes.data as Division[]);
+    setLoading(false);
   }, [teacher]);
 
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const openAddModal = () => {
+    const defaultCourseId = courses[0]?.id ?? '';
+    const defaultYearId = years.find((y) => y.is_current)?.id ?? years[0]?.id ?? '';
+    const matchingSem = semesters.find(
+      (s) => (!defaultCourseId || s.course_id === defaultCourseId) && (!defaultYearId || s.academic_year_id === defaultYearId)
+    );
+    const defaultSemId = matchingSem?.id ?? semesters[0]?.id ?? '';
+    const matchingDiv = divisions.find((d) => !defaultSemId || d.semester_id === defaultSemId);
+    setMode(subjects.length > 0 ? 'existing' : 'create');
+    setForm({
+      subject_id: subjects[0]?.id ?? '',
+      course_id: defaultCourseId,
+      academic_year_id: defaultYearId,
+      semester_id: defaultSemId,
+      division_id: matchingDiv?.id ?? divisions[0]?.id ?? '',
+      code: '',
+      name: '',
+      credits: 4,
+      lecture_type: 'Theory',
+      total_planned_lectures: 40,
+    });
+    setAddOpen(true);
+  };
+
+  const handleAddSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!teacher || !form.division_id || !form.academic_year_id || !form.semester_id) {
+      showToast('Select class division, academic year, and semester', { variant: 'warning' });
+      return;
+    }
+    if (mode === 'existing' && !form.subject_id) {
+      showToast('Select a subject to claim', { variant: 'warning' });
+      return;
+    }
+    if (mode === 'create' && (!form.code.trim() || !form.name.trim())) {
+      showToast('Enter subject code and subject name', { variant: 'warning' });
+      return;
+    }
+
+    setSaving(true);
+    const { error } = await supabase.rpc('teacher_add_own_subject_allocation', {
+      p_division_id: form.division_id,
+      p_academic_year_id: form.academic_year_id,
+      p_semester_id: form.semester_id,
+      p_existing_subject_id: mode === 'existing' ? form.subject_id : null,
+      p_department_id: teacher.department_id,
+      p_course_id: form.course_id || null,
+      p_code: mode === 'create' ? form.code.trim().toUpperCase() : null,
+      p_name: mode === 'create' ? form.name.trim() : null,
+      p_credits: mode === 'create' ? Number(form.credits) : 4,
+      p_lecture_type: mode === 'create' ? form.lecture_type : 'Theory',
+      p_total_planned_lectures: mode === 'create' ? Number(form.total_planned_lectures) : 40,
+    });
+    setSaving(false);
+
+    if (error) {
+      const needsMigration = error.message.toLowerCase().includes('could not find the function');
+      showToast('Could not add subject', {
+        message: needsMigration
+          ? 'Please run migration 007_teacher_self_subjects.sql in Supabase SQL Editor first.'
+          : error.message,
+        variant: 'error',
+      });
+      return;
+    }
+
+    showToast('Subject added to your teaching workspace', {
+      message: 'Administrators can also review or adjust this allocation anytime.',
+      variant: 'success',
+    });
+    setAddOpen(false);
+    void load();
+  };
+
+  const handleRemoveAllocation = async () => {
+    if (!removeTarget) return;
+    const { error } = await supabase.from('teacher_subject_assignments').delete().eq('id', removeTarget.id);
+    if (error) {
+      showToast('Remove failed', { message: error.message, variant: 'error' });
+      return;
+    }
+    showToast('Subject removed from your list', { variant: 'info' });
+    setRemoveTarget(null);
+    void load();
+  };
+
+  const modalSemesters = semesters.filter(
+    (s) => (!form.course_id || s.course_id === form.course_id) && (!form.academic_year_id || s.academic_year_id === form.academic_year_id)
+  );
+  const modalDivisions = divisions.filter((d) => !form.semester_id || d.semester_id === form.semester_id);
+
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="font-display text-2xl font-bold">My Assigned Subjects</h1>
-        <p className="text-sm text-[#64748B]">Subjects and divisions authorized for your faculty account.</p>
+    <div className="space-y-6 pb-20 lg:pb-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl font-bold">My Subjects &amp; Allocations</h1>
+          <p className="text-sm text-[#64748B]">
+            Add your own subjects or class allocations, and view subjects assigned by your administrator.
+          </p>
+        </div>
+        <button type="button" onClick={openAddModal} className="btn-primary">
+          <Plus className="w-4 h-4" /> Add / Claim Subject
+        </button>
       </div>
+
       {loading ? (
         <TableSkeleton rows={4} />
       ) : assignments.length === 0 ? (
-        <EmptyState title="No subjects assigned" description="Contact an administrator to allocate subjects." />
+        <EmptyState
+          title="No subjects assigned yet"
+          description="Add a subject yourself or ask your institution administrator to assign one."
+          action={
+            <button type="button" onClick={openAddModal} className="btn-primary">
+              <Plus className="w-4 h-4" /> Add Your First Subject
+            </button>
+          }
+        />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {assignments.map((a) => (
-            <div key={a.id} className="card-surface p-5 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-xs font-bold px-2.5 py-1 rounded bg-indigo-50 text-[#4F46E5] dark:bg-indigo-950/60 dark:text-[#818CF8]">
-                  {a.subject?.code}
-                </span>
-                <StatusBadge status={a.subject?.lecture_type ?? 'Theory'} />
+            <div key={a.id} className="card-surface p-5 space-y-3 flex flex-col justify-between">
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-xs font-bold px-2.5 py-1 rounded bg-indigo-50 text-[#4F46E5] dark:bg-indigo-950/60 dark:text-[#818CF8]">
+                    {a.subject?.code}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <StatusBadge status={a.subject?.lecture_type ?? 'Theory'} />
+                    <button
+                      type="button"
+                      onClick={() => setRemoveTarget(a)}
+                      title="Remove assignment"
+                      className="p-1.5 rounded-lg text-[#DC2626] hover:bg-red-50 dark:hover:bg-red-950/40"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+                <h3 className="text-base font-semibold flex items-center gap-2">
+                  <BookOpen className="w-4 h-4 text-[#4F46E5] shrink-0" />
+                  <span>{a.subject?.name}</span>
+                </h3>
+                <p className="text-xs text-[#64748B]">
+                  {a.division?.semester?.course?.name} &middot; {a.division?.semester?.name} &middot;{' '}
+                  <strong>{a.division?.name}</strong>
+                </p>
+                <p className="text-xs text-[#64748B]">
+                  Academic Year: {a.academic_year?.label}
+                  {a.subject?.created_by_teacher_id === teacher?.id ? ' • Self-Added' : ' • Assigned'}
+                </p>
               </div>
-              <h3 className="text-base font-semibold flex items-center gap-2">
-                <BookOpen className="w-4 h-4 text-[#4F46E5]" />
-                {a.subject?.name}
-              </h3>
-              <p className="text-xs text-[#64748B]">
-                {a.division?.semester?.course?.name} &middot; {a.division?.semester?.name} &middot; <strong>{a.division?.name}</strong>
-              </p>
-              <p className="text-xs text-[#64748B]">Academic Year: {a.academic_year?.label}</p>
+              <button
+                type="button"
+                onClick={() =>
+                  navigate('/teacher/take-attendance', {
+                    state: {
+                      courseId: a.division?.semester?.course_id,
+                      academicYearId: a.academic_year_id,
+                      semesterId: a.semester_id,
+                      divisionId: a.division_id,
+                      subjectId: a.subject_id,
+                      lectureType: a.subject?.lecture_type,
+                    },
+                  })
+                }
+                className="btn-secondary w-full text-xs py-2 min-h-[38px]"
+              >
+                <ClipboardCheck className="w-3.5 h-3.5" /> Take Attendance
+              </button>
             </div>
           ))}
         </div>
       )}
+
+      {/* Add / Claim Subject Modal */}
+      <Modal
+        isOpen={addOpen}
+        onClose={() => !saving && setAddOpen(false)}
+        title="Add or Claim Subject"
+        subtitle="Create a new subject or assign an existing one to your class. Administrators can review and edit anytime."
+      >
+        <form onSubmit={handleAddSubmit} className="space-y-4">
+          <div className="grid grid-cols-2 gap-2 p-1 rounded-xl elevated-surface text-xs font-semibold">
+            <button
+              type="button"
+              onClick={() => setMode('existing')}
+              className={`py-2 rounded-lg transition-colors ${
+                mode === 'existing' ? 'bg-[#4F46E5] text-white' : 'text-[#64748B]'
+              }`}
+            >
+              Claim Existing Subject
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('create')}
+              className={`py-2 rounded-lg transition-colors ${
+                mode === 'create' ? 'bg-[#4F46E5] text-white' : 'text-[#64748B]'
+              }`}
+            >
+              Create New Subject
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-semibold mb-1">Course</label>
+              <select
+                required
+                value={form.course_id}
+                onChange={(e) => setForm((f) => ({ ...f, course_id: e.target.value, semester_id: '', division_id: '' }))}
+                className="input-field"
+              >
+                <option value="">Select Course</option>
+                {courses.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.code} — {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Academic Year</label>
+              <select
+                required
+                value={form.academic_year_id}
+                onChange={(e) => setForm((f) => ({ ...f, academic_year_id: e.target.value, semester_id: '', division_id: '' }))}
+                className="input-field"
+              >
+                <option value="">Select Year</option>
+                {years.map((y) => (
+                  <option key={y.id} value={y.id}>
+                    {y.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Semester</label>
+              <select
+                required
+                value={form.semester_id}
+                onChange={(e) => setForm((f) => ({ ...f, semester_id: e.target.value, division_id: '' }))}
+                className="input-field"
+              >
+                <option value="">Select Semester</option>
+                {modalSemesters.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Division</label>
+              <select
+                required
+                value={form.division_id}
+                onChange={(e) => setForm((f) => ({ ...f, division_id: e.target.value }))}
+                className="input-field"
+              >
+                <option value="">Select Division</option>
+                {modalDivisions.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {mode === 'existing' ? (
+            <div>
+              <label className="block text-xs font-semibold mb-1">Subject</label>
+              <select
+                required
+                value={form.subject_id}
+                onChange={(e) => setForm((f) => ({ ...f, subject_id: e.target.value }))}
+                className="input-field"
+              >
+                <option value="">Select Subject</option>
+                {subjects.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.code} — {s.name} ({s.lecture_type})
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : (
+            <div className="space-y-3 pt-1">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Subject Code</label>
+                  <input
+                    type="text"
+                    required
+                    value={form.code}
+                    onChange={(e) => setForm((f) => ({ ...f, code: e.target.value }))}
+                    placeholder="CS505"
+                    className="input-field"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Lecture Type</label>
+                  <select
+                    value={form.lecture_type}
+                    onChange={(e) => setForm((f) => ({ ...f, lecture_type: e.target.value as LectureType }))}
+                    className="input-field"
+                  >
+                    <option value="Theory">Theory</option>
+                    <option value="Practical">Practical</option>
+                    <option value="Tutorial">Tutorial</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1">Subject Name</label>
+                <input
+                  type="text"
+                  required
+                  value={form.name}
+                  onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
+                  placeholder="Cloud Computing"
+                  className="input-field"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Credits</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={form.credits}
+                    onChange={(e) => setForm((f) => ({ ...f, credits: Number(e.target.value) }))}
+                    className="input-field"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Planned Lectures</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={form.total_planned_lectures}
+                    onChange={(e) => setForm((f) => ({ ...f, total_planned_lectures: Number(e.target.value) }))}
+                    className="input-field"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button type="button" disabled={saving} onClick={() => setAddOpen(false)} className="btn-secondary">
+              Cancel
+            </button>
+            <button type="submit" disabled={saving} className="btn-primary">
+              {saving ? 'Saving...' : mode === 'create' ? 'Create & Assign to Me' : 'Assign to Me'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Remove Allocation Modal */}
+      <Modal
+        isOpen={Boolean(removeTarget)}
+        onClose={() => setRemoveTarget(null)}
+        title="Remove Subject Allocation"
+        footer={
+          <>
+            <button type="button" onClick={() => setRemoveTarget(null)} className="btn-secondary">
+              Cancel
+            </button>
+            <button type="button" onClick={() => void handleRemoveAllocation()} className="btn-primary bg-[#DC2626] hover:bg-red-700">
+              Remove
+            </button>
+          </>
+        }
+      >
+        <p className="text-sm text-[#64748B]">
+          Remove <strong>{removeTarget?.subject?.code} — {removeTarget?.subject?.name}</strong> ({removeTarget?.division?.name}) from your teaching list?
+        </p>
+      </Modal>
     </div>
   );
 }

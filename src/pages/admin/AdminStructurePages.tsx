@@ -894,6 +894,7 @@ export function AdminSubjectsPage() {
   const [semesters, setSemesters] = useState<Semester[]>([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
+  const [editing, setEditing] = useState<Subject | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Subject | null>(null);
   const [form, setForm] = useState({
     department_id: '',
@@ -927,17 +928,21 @@ export function AdminSubjectsPage() {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    const { error } = await supabase.from('subjects').insert({
+    const payload = {
       ...form,
       code: form.code.trim().toUpperCase(),
       name: form.name.trim(),
-    });
+    };
+    const { error } = editing
+      ? await supabase.from('subjects').update(payload).eq('id', editing.id)
+      : await supabase.from('subjects').insert(payload);
     if (error) {
-      showToast('Failed to create subject', { message: error.message, variant: 'error' });
+      showToast(editing ? 'Failed to update subject' : 'Failed to create subject', { message: error.message, variant: 'error' });
       return;
     }
-    showToast('Subject created', { variant: 'success' });
+    showToast(editing ? 'Subject updated' : 'Subject created', { variant: 'success' });
     setModalOpen(false);
+    setEditing(null);
     void load();
   };
 
@@ -946,11 +951,12 @@ export function AdminSubjectsPage() {
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-bold">Manage Subjects</h1>
-          <p className="text-sm text-[#64748B]">Create subject codes, lecture types, and planned lecture counts.</p>
+          <p className="text-sm text-[#64748B]">View, create, and update subjects (including faculty-added subjects).</p>
         </div>
         <button
           type="button"
           onClick={() => {
+            setEditing(null);
             setForm({
               department_id: departments[0]?.id ?? '',
               course_id: courses[0]?.id ?? '',
@@ -987,11 +993,39 @@ export function AdminSubjectsPage() {
               {subjects.map((sub) => (
                 <tr key={sub.id}>
                   <td className="px-5 py-3 font-mono font-semibold text-xs">{sub.code}</td>
-                  <td className="px-5 py-3 font-medium">{sub.name}</td>
+                  <td className="px-5 py-3 font-medium">
+                    {sub.name}
+                    {sub.created_by_teacher_id && (
+                      <span className="ml-2 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-[#4F46E5] dark:bg-indigo-950/60">
+                        Faculty Added
+                      </span>
+                    )}
+                  </td>
                   <td className="px-5 py-3 text-xs text-[#64748B]">{sub.course?.code} &middot; {sub.semester?.name}</td>
                   <td className="px-5 py-3"><StatusBadge status={sub.lecture_type} /></td>
                   <td className="px-5 py-3">{sub.total_planned_lectures ?? 'Not set'}</td>
-                  <td className="px-5 py-3 text-right">
+                  <td className="px-5 py-3 text-right space-x-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditing(sub);
+                        setForm({
+                          department_id: sub.department_id,
+                          course_id: sub.course_id,
+                          semester_id: sub.semester_id,
+                          code: sub.code,
+                          name: sub.name,
+                          credits: sub.credits,
+                          lecture_type: sub.lecture_type,
+                          total_planned_lectures: sub.total_planned_lectures ?? 40,
+                        });
+                        setModalOpen(true);
+                      }}
+                      title="Edit subject"
+                      className="p-1.5 rounded-lg text-[#64748B] hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <Edit3 className="w-4 h-4" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => setDeleteTarget(sub)}
@@ -1016,7 +1050,7 @@ export function AdminSubjectsPage() {
         onDeleted={() => void load()}
       />
 
-      <Modal isOpen={modalOpen} onClose={() => setModalOpen(false)} title="Add Subject">
+      <Modal isOpen={modalOpen} onClose={() => { setModalOpen(false); setEditing(null); }} title={editing ? 'Edit Subject' : 'Add Subject'}>
         <form onSubmit={handleSave} className="space-y-4">
           <div className="grid grid-cols-2 gap-3">
             <select required value={form.department_id} onChange={(e) => setForm((f) => ({ ...f, department_id: e.target.value }))} className="input-field">
@@ -1054,8 +1088,8 @@ export function AdminSubjectsPage() {
             </div>
           </div>
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setModalOpen(false)} className="btn-secondary">Cancel</button>
-            <button type="submit" className="btn-primary">Create Subject</button>
+            <button type="button" onClick={() => { setModalOpen(false); setEditing(null); }} className="btn-secondary">Cancel</button>
+            <button type="submit" className="btn-primary">{editing ? 'Save Changes' : 'Create Subject'}</button>
           </div>
         </form>
       </Modal>

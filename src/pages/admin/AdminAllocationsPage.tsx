@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Plus, Trash2, Users } from 'lucide-react';
+import { Edit3, Plus, Trash2, Users } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { useToast } from '../../contexts/ToastContext';
 import { Modal } from '../../components/ui/Modal';
@@ -25,6 +25,7 @@ export function AdminAllocationsPage() {
   const [loading, setLoading] = useState(true);
 
   const [allocModalOpen, setAllocModalOpen] = useState(false);
+  const [editingAlloc, setEditingAlloc] = useState<TeacherSubjectAssignment | null>(null);
   const [allocForm, setAllocForm] = useState({
     teacher_id: '',
     subject_id: '',
@@ -68,13 +69,16 @@ export function AdminAllocationsPage() {
 
   const handleAssignTeacher = async (e: React.FormEvent) => {
     e.preventDefault();
-    const { error } = await supabase.from('teacher_subject_assignments').insert(allocForm);
+    const { error } = editingAlloc
+      ? await supabase.from('teacher_subject_assignments').update(allocForm).eq('id', editingAlloc.id)
+      : await supabase.from('teacher_subject_assignments').insert(allocForm);
     if (error) {
-      showToast('Allocation failed', { message: error.message, variant: 'error' });
+      showToast(editingAlloc ? 'Update failed' : 'Allocation failed', { message: error.message, variant: 'error' });
       return;
     }
-    showToast('Teacher assigned to subject and class', { variant: 'success' });
+    showToast(editingAlloc ? 'Allocation updated' : 'Teacher assigned to subject and class', { variant: 'success' });
     setAllocModalOpen(false);
+    setEditingAlloc(null);
     void load();
   };
 
@@ -147,6 +151,7 @@ export function AdminAllocationsPage() {
           <button
             type="button"
             onClick={() => {
+              setEditingAlloc(null);
               setAllocForm({
                 teacher_id: teachers[0]?.id ?? '',
                 subject_id: subjects[0]?.id ?? '',
@@ -175,7 +180,7 @@ export function AdminAllocationsPage() {
                 <th className="px-5 py-3">Subject</th>
                 <th className="px-5 py-3">Division</th>
                 <th className="px-5 py-3">Semester / Year</th>
-                <th className="px-5 py-3 text-right">Remove</th>
+                <th className="px-5 py-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E2E8F0] dark:divide-slate-800">
@@ -193,7 +198,25 @@ export function AdminAllocationsPage() {
                   <td className="px-5 py-3 text-xs text-[#64748B]">
                     {a.semester?.name} &middot; {a.academic_year?.label}
                   </td>
-                  <td className="px-5 py-3 text-right">
+                  <td className="px-5 py-3 text-right space-x-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingAlloc(a);
+                        setAllocForm({
+                          teacher_id: a.teacher_id,
+                          subject_id: a.subject_id,
+                          division_id: a.division_id,
+                          academic_year_id: a.academic_year_id,
+                          semester_id: a.semester_id,
+                        });
+                        setAllocModalOpen(true);
+                      }}
+                      title="Edit or reassign"
+                      className="p-1.5 rounded-lg text-[#64748B] hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <Edit3 className="w-4 h-4" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => setDeleteTarget(a)}
@@ -209,7 +232,14 @@ export function AdminAllocationsPage() {
         </div>
       )}
 
-      <Modal isOpen={allocModalOpen} onClose={() => setAllocModalOpen(false)} title="Assign Teacher to Subject & Class">
+      <Modal
+        isOpen={allocModalOpen}
+        onClose={() => {
+          setAllocModalOpen(false);
+          setEditingAlloc(null);
+        }}
+        title={editingAlloc ? 'Edit / Reassign Subject Allocation' : 'Assign Teacher to Subject & Class'}
+      >
         <form onSubmit={handleAssignTeacher} className="space-y-4">
           <select required value={allocForm.teacher_id} onChange={(e) => setAllocForm((f) => ({ ...f, teacher_id: e.target.value }))} className="input-field">
             <option value="">Select Approved Teacher</option>
@@ -234,8 +264,17 @@ export function AdminAllocationsPage() {
             ))}
           </select>
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setAllocModalOpen(false)} className="btn-secondary">Cancel</button>
-            <button type="submit" className="btn-primary">Assign</button>
+            <button
+              type="button"
+              onClick={() => {
+                setAllocModalOpen(false);
+                setEditingAlloc(null);
+              }}
+              className="btn-secondary"
+            >
+              Cancel
+            </button>
+            <button type="submit" className="btn-primary">{editingAlloc ? 'Save Changes' : 'Assign'}</button>
           </div>
         </form>
       </Modal>

@@ -168,6 +168,7 @@ export interface Subject {
   credits: number;
   lecture_type: LectureType;
   total_planned_lectures: number | null;
+  created_by_teacher_id?: string | null;
   created_at: string;
   updated_at: string;
   department?: Department;
