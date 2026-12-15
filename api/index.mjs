@@ -3326,7 +3326,9 @@ async function handleDashboardRoute(subPath, req, res) {
       p_dow: dow
     });
     if (!rpcErr && rpcData) {
-      sendJson(res, 200, { ok: true, source: "rpc", ...rpcData });
+      const payload = rpcData;
+      const normalizedLogs = Array.isArray(payload.logs) ? payload.logs.map((l) => ({ ...l, actor_role: l.actor_role ?? "system" })) : [];
+      sendJson(res, 200, { ok: true, source: "rpc", ...payload, logs: normalizedLogs });
       return true;
     }
     const [

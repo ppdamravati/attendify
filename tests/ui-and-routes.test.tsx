@@ -9,6 +9,7 @@ import { LoginPage } from '../src/pages/auth/LoginPage';
 import { ProtectedRoute, getDashboardPathForRole } from '../src/components/routes/ProtectedRoute';
 import { StudentCalculatorPage } from '../src/pages/student/StudentCalculatorPage';
 import { StudentRegisterPage } from '../src/pages/auth/StudentRegisterPage';
+import { StatusBadge } from '../src/components/ui/StatusBadge';
 
 const mockUseAuth = vi.fn();
 
@@ -149,5 +150,15 @@ describe('Attendify 2.0 Homepage, Universal Login, RBAC & Calculator', () => {
 
     expect(screen.getAllByText('65%').length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText('8 lecture(s)')).toBeInTheDocument();
+  });
+
+  it('safely renders StatusBadge when status is undefined or null', () => {
+    render(
+      <>
+        <StatusBadge status={undefined} />
+        <StatusBadge status={null} />
+      </>
+    );
+    expect(screen.getAllByText('system').length).toBe(2);
   });
 });

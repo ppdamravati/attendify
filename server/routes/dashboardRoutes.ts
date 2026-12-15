@@ -65,7 +65,11 @@ export async function handleDashboardRoute(
     });
 
     if (!rpcErr && rpcData) {
-      sendJson(res, 200, { ok: true, source: 'rpc', ...(rpcData as Record<string, unknown>) });
+      const payload = rpcData as { stats?: unknown; trendData?: unknown; logs?: Array<Record<string, unknown>> };
+      const normalizedLogs = Array.isArray(payload.logs)
+        ? payload.logs.map((l) => ({ ...l, actor_role: l.actor_role ?? 'system' }))
+        : [];
+      sendJson(res, 200, { ok: true, source: 'rpc', ...payload, logs: normalizedLogs });
       return true;
     }
 

@@ -15,8 +15,9 @@ const toneClasses: Record<BadgeTone, string> = {
     'bg-slate-100 text-[#64748B] border-[#E2E8F0] dark:bg-[#27272A] dark:text-[#A1A1AA] dark:border-[#3F3F46]',
 };
 
-export function StatusBadge({ status, label }: { status: string; label?: string }) {
-  const normalized = status.toLowerCase();
+export function StatusBadge({ status, label }: { status?: string | null; label?: string }) {
+  const safeStatus = typeof status === 'string' && status.trim() ? status : 'system';
+  const normalized = safeStatus.toLowerCase();
   let tone: BadgeTone = 'neutral';
   let Icon = Info;
 
@@ -34,7 +35,7 @@ export function StatusBadge({ status, label }: { status: string; label?: string 
     Icon = normalized === 'approved_leave' ? ShieldCheck : Clock;
   }
 
-  const displayLabel = (label ?? status).replace(/_/g, ' ');
+  const displayLabel = (label ?? safeStatus).replace(/_/g, ' ');
 
   return (
     <span
