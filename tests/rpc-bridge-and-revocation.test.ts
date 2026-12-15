@@ -115,13 +115,22 @@ describe('RPC Bridge & Concurrency Coalescing Integration', () => {
     const { res, getResult } = createMockRes();
     const handled = await handleGatewayRpc(
       'submit_attendance_atomic',
-      { p_subject_id: 'sub-1', p_division_id: 'div-1' },
+      {
+        p_subject_id: 'sub-1',
+        p_division_id: 'div-1',
+        p_academic_year_id: 'ay-1',
+        p_semester_id: 'sem-1',
+        p_session_date: '2026-12-15',
+        p_time_slot_id: 'slot-1',
+        p_lecture_type: 'Theory',
+        p_records: [{ student_id: 'stud-1', status: 'present' }],
+      },
       studentSession,
       res
     );
     expect(handled).toBe(true);
     expect(getResult().status).toBe(403);
-    expect(getResult().json?.message).toMatch(/approved teachers/i);
+    expect(getResult().json?.message).toMatch(/approved active teachers/i);
   });
 
   it('rejects attendance edit reasons shorter than 5 characters', async () => {
@@ -141,7 +150,7 @@ describe('RPC Bridge & Concurrency Coalescing Integration', () => {
     const deleteSessionEq = vi.fn().mockResolvedValue({ data: null, error: null });
     mockDb.from.mockImplementation((table: string) => {
       if (table === 'teachers') {
-        return makeQueryBuilder({ data: { id: 'teach-1' }, error: null });
+        return makeQueryBuilder({ data: { id: 'teach-1', approval_status: 'approved', is_active: true }, error: null });
       }
       if (table === 'teacher_subject_assignments') {
         return makeQueryBuilder({ data: { id: 'assign-1' }, error: null });
@@ -181,7 +190,7 @@ describe('RPC Bridge & Concurrency Coalescing Integration', () => {
     );
 
     expect(handled).toBe(true);
-    expect(getResult().status).toBe(400);
+    expect(getResult().status).toBe(409);
     expect(deleteSessionEq).toHaveBeenCalledWith('id', 'sess-atomic-1');
   });
 
