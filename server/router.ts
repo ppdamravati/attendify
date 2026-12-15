@@ -44,8 +44,9 @@ export async function dispatchApiRequest(
     const msg = err instanceof Error ? err.message : 'Internal server error';
     console.error('[attendify-api-error]', pathOnly, msg);
     if (msg.includes('Server database credentials are not configured')) {
+      const cfg = getServerConfig();
       sendJson(res, 503, {
-        error: 'Server environment configuration incomplete: set SUPABASE_URL and SUPABASE_SECRET_KEY (or SUPABASE_SERVICE_ROLE_KEY) in Vercel Server Environment Variables.',
+        error: `Server environment configuration incomplete (SUPABASE_URL=${cfg.statusReport.hasSupabaseUrl ? 'set' : 'MISSING'}, SUPABASE_SECRET_KEY=${cfg.statusReport.hasSupabaseSecretKey ? 'set' : 'MISSING'}). If you just added them in Vercel, click Deployments -> Redeploy so Vercel injects the new variables.`,
       });
       return;
     }

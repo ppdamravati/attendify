@@ -19,8 +19,8 @@ function hkdfFallback(domain) {
 }
 function getServerConfig() {
   ensureServerEnvLoaded();
-  const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "").trim();
-  const supabaseSecretKey = (process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || "").trim();
+  const supabaseSecretKey = (process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY || "").trim();
   const supabaseAnonKey = (process.env.SUPABASE_PUBLISHABLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || "").trim();
   const brevoApiKey = (process.env.BREVO_API_KEY || "").trim();
   const brevoSenderEmail = (process.env.BREVO_SENDER_EMAIL || "").trim();
@@ -43,6 +43,8 @@ function getServerConfig() {
     sessionSecret,
     mfaEncryptionKey,
     statusReport: {
+      hasSupabaseUrl: Boolean(supabaseUrl),
+      hasSupabaseSecretKey: Boolean(supabaseSecretKey),
       supabaseConfigured: Boolean(supabaseUrl && supabaseSecretKey),
       brevoConfigured: Boolean(brevoApiKey && brevoSenderEmail),
       brevoSenderConfigured: Boolean(brevoSenderEmail),
@@ -3220,8 +3222,9 @@ async function dispatchApiRequest(rawUrl, req, res) {
     const msg = err instanceof Error ? err.message : "Internal server error";
     console.error("[attendify-api-error]", pathOnly, msg);
     if (msg.includes("Server database credentials are not configured")) {
+      const cfg = getServerConfig();
       sendJson(res, 503, {
-        error: "Server environment configuration incomplete: set SUPABASE_URL and SUPABASE_SECRET_KEY (or SUPABASE_SERVICE_ROLE_KEY) in Vercel Server Environment Variables."
+        error: `Server environment configuration incomplete (SUPABASE_URL=${cfg.statusReport.hasSupabaseUrl ? "set" : "MISSING"}, SUPABASE_SECRET_KEY=${cfg.statusReport.hasSupabaseSecretKey ? "set" : "MISSING"}). If you just added them in Vercel, click Deployments -> Redeploy so Vercel injects the new variables.`
       });
       return;
     }

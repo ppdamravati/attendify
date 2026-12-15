@@ -25,10 +25,16 @@ function hkdfFallback(domain: string): Buffer {
 
 export function getServerConfig() {
   ensureServerEnvLoaded();
-  const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const supabaseUrl = (
+    process.env.SUPABASE_URL ||
+    process.env.VITE_SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    ''
+  ).trim();
   const supabaseSecretKey = (
     process.env.SUPABASE_SECRET_KEY ||
     process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SERVICE_KEY ||
     ''
   ).trim();
   const supabaseAnonKey = (
@@ -66,6 +72,8 @@ export function getServerConfig() {
     sessionSecret,
     mfaEncryptionKey,
     statusReport: {
+      hasSupabaseUrl: Boolean(supabaseUrl),
+      hasSupabaseSecretKey: Boolean(supabaseSecretKey),
       supabaseConfigured: Boolean(supabaseUrl && supabaseSecretKey),
       brevoConfigured: Boolean(brevoApiKey && brevoSenderEmail),
       brevoSenderConfigured: Boolean(brevoSenderEmail),
