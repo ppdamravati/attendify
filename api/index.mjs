@@ -2030,15 +2030,19 @@ async function handleAuthRoute(subPath, req, res) {
       password_set_at: nowIso
     });
     if (profErr) {
-      return sendJson(res, 500, { error: "Unable to create student registration profile." }), true;
+      return sendJson(res, 500, { error: `Unable to create student registration profile (${profErr.message}).` }), true;
     }
-    await db.from("auth_credentials").insert({
+    const { error: credErr } = await db.from("auth_credentials").insert({
       user_id: userId,
       password_hash: argonHash,
       hash_algorithm: "argon2id",
       password_updated_at: nowIso
     });
-    await db.from("student_registration_applications").insert({
+    if (credErr) {
+      await db.from("profiles").delete().eq("id", userId);
+      return sendJson(res, 500, { error: "Unable to store secure credentials. Contact administrator." }), true;
+    }
+    const { error: appErr } = await db.from("student_registration_applications").insert({
       user_id: userId,
       application_ref: applicationRef,
       full_name: parsed.data.fullName,
@@ -2056,6 +2060,10 @@ async function handleAuthRoute(subPath, req, res) {
       enrollment_match_status: matchStatus,
       matched_student_id: matchedStudentId
     });
+    if (appErr) {
+      await db.from("profiles").delete().eq("id", userId);
+      return sendJson(res, 500, { error: "Unable to create student application record." }), true;
+    }
     const { data: admins } = await db.from("profiles").select("id").eq("role", "admin").eq("status", "active");
     if (admins && admins.length > 0) {
       await db.from("notifications").insert(
