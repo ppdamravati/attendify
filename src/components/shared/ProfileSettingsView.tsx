@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Award, History, KeyRound, Laptop, Monitor, Moon, Save, ShieldCheck, Smartphone, Sun, User } from 'lucide-react';
+import QRCode from 'qrcode';
+import { Award, History, KeyRound, Laptop, MailCheck, Monitor, Moon, Save, ShieldCheck, Smartphone, Sun, Trash2, User } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme, type ThemeMode } from '../../contexts/ThemeContext';
@@ -7,8 +8,10 @@ import { useToast } from '../../contexts/ToastContext';
 import { Modal } from '../ui/Modal';
 import { StatusBadge } from '../ui/StatusBadge';
 import { FileUploadField } from '../ui/FileUploadField';
+import { PasswordStrengthField } from '../auth/OtpAndPasswordWidgets';
+import { evaluatePasswordStrength } from '../../utils/security';
 import { formatStudyYearLabel, getYearOfStudyFromSemester } from '../../utils/attendance';
-import type { Course, LoginHistoryItem, NotificationPreferences, Teacher } from '../../types/database';
+import type { Course, LoginHistoryItem, NotificationPreferences, Teacher, TrustedDevice } from '../../types/database';
 
 export function ProfileView() {
   const { profile, teacher, student, hodDepartments, parentLinks, user, refreshAuthData } = useAuth();
@@ -342,22 +345,36 @@ export function ProfileView() {
 }
 
 export function AccountSettingsView() {
-  const { profile, session, user, updatePassword, signOut, refreshAuthData } = useAuth();
+  const {
+    profile,
+    session,
+    settings,
+    user,
+    hasVerifiedMfa,
+    updatePassword,
+    signOut,
+    revokeOtherSessions,
+    setupMfaFactor,
+    confirmMfaFactor,
+    refreshAuthData,
+  } = useAuth();
   const { theme, setTheme } = useTheme();
   const { showToast } = useToast();
 
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [saving, setSaving] = useState(false);
+  const [revokingSessions, setRevokingSessions] = useState(false);
 
-  // Login history
+  // Login history & Trusted devices
   const [loginHistory, setLoginHistory] = useState<LoginHistoryItem[]>([]);
+  const [trustedDevices, setTrustedDevices] = useState<TrustedDevice[]>([]);
 
-  // Optional Two-Factor Authentication (TOTP)
-  const [mfaEnabled, setMfaEnabled] = useState(false);
-  const [mfaFactorId, setMfaFactorId] = useState<string | null>(null);
+  // Two-Factor Authentication (Encrypted Server TOTP + Recovery Codes)
+  const [mfaEnabled, setMfaEnabled] = useState(Boolean(hasVerifiedMfa));
   const [enrollingQr, setEnrollingQr] = useState<string | null>(null);
-  const [enrollFactorId, setEnrollFactorId] = useState<string | null>(null);
+  const [manualSecret, setManualSecret] = useState<string | null>(null);
+  const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [totpCode, setTotpCode] = useState('');
 
   const [prefs, setPrefs] = useState<NotificationPreferences>(
@@ -368,6 +385,10 @@ export function AccountSettingsView() {
       browser_push: false,
     }
   );
+
+  useEffect(() => {
+    setMfaEnabled(Boolean(hasVerifiedMfa));
+  }, [hasVerifiedMfa]);
 
   useEffect(() => {
     if (!user) return;
@@ -381,58 +402,87 @@ export function AccountSettingsView() {
         if (data) setLoginHistory(data as LoginHistoryItem[]);
       });
 
-    supabase.auth.mfa.listFactors().then(({ data }) => {
-      const verified = data?.totp?.find((f) => f.status === 'verified');
-      setMfaEnabled(Boolean(verified));
-      setMfaFactorId(verified?.id ?? null);
-    });
+    supabase
+      .from('trusted_devices')
+      .select('*')
+      .eq('user_id', user.id)
+      .order('last_seen_at', { ascending: false })
+      .then(({ data }) => {
+        if (data) setTrustedDevices(data as TrustedDevice[]);
+      });
   }, [user]);
 
   const startMfaEnrollment = async () => {
-    const { data, error } = await supabase.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'Attendify Authenticator' });
-    if (error || !data) {
-      showToast('Unable to start 2FA setup', { message: error?.message, variant: 'error' });
+    const res = await setupMfaFactor();
+    if (res.error || !res.otpauthUri) {
+      showToast('Unable to start 2FA setup', { message: res.error ?? 'Error initializing authenticator', variant: 'error' });
       return;
     }
-    setEnrollFactorId(data.id);
-    setEnrollingQr(data.totp.qr_code);
+    const qrData = await QRCode.toDataURL(res.otpauthUri, { width: 200, margin: 1 });
+    setEnrollingQr(qrData);
+    setManualSecret(res.secretManual ?? null);
   };
 
   const confirmMfaEnrollment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!enrollFactorId) return;
-    const { data: challenge, error: cErr } = await supabase.auth.mfa.challenge({ factorId: enrollFactorId });
-    if (cErr || !challenge) {
-      showToast('2FA challenge failed', { message: cErr?.message, variant: 'error' });
-      return;
-    }
-    const { error: vErr } = await supabase.auth.mfa.verify({
-      factorId: enrollFactorId,
-      challengeId: challenge.id,
-      code: totpCode.trim(),
-    });
-    if (vErr) {
-      showToast('Invalid authenticator code', { message: vErr.message, variant: 'error' });
+    const res = await confirmMfaFactor(totpCode.trim());
+    if (res.error) {
+      showToast('Invalid authenticator code', { message: res.error, variant: 'error' });
       return;
     }
     setMfaEnabled(true);
-    setMfaFactorId(enrollFactorId);
     setEnrollingQr(null);
-    setEnrollFactorId(null);
+    setManualSecret(null);
     setTotpCode('');
+    if (res.recoveryCodes) setRecoveryCodes(res.recoveryCodes);
     showToast('Two-Factor Authentication enabled', { variant: 'success' });
   };
 
   const disableMfa = async () => {
-    if (!mfaFactorId) return;
-    const { error } = await supabase.auth.mfa.unenroll({ factorId: mfaFactorId });
-    if (error) {
-      showToast('Unable to disable 2FA', { message: error.message, variant: 'error' });
+    if (profile?.role === 'admin' && settings?.require_admin_mfa) {
+      showToast('Mandatory policy active', {
+        message: 'Administrators cannot disable TOTP 2FA while institutional policy enforces it.',
+        variant: 'warning',
+      });
       return;
     }
-    setMfaEnabled(false);
-    setMfaFactorId(null);
-    showToast('Two-Factor Authentication disabled', { variant: 'info' });
+    showToast('Contact administrator for factor reset', {
+      message: 'Encrypted TOTP factors require administrative verification or re-enrollment to reset.',
+      variant: 'info',
+    });
+  };
+
+  const toggleLoginEmailVerification = async (enabled: boolean) => {
+    if (!profile) return;
+    const { error } = await supabase
+      .from('profiles')
+      .update({ login_email_verification_enabled: enabled })
+      .eq('id', profile.id);
+    if (error) {
+      showToast('Update failed', { message: error.message, variant: 'error' });
+      return;
+    }
+    await refreshAuthData();
+    showToast(enabled ? 'Login email verification enabled' : 'Per-login email challenge turned off', { variant: 'success' });
+  };
+
+  const handleRevokeOtherSessions = async () => {
+    setRevokingSessions(true);
+    const { error } = await revokeOtherSessions();
+    setRevokingSessions(false);
+    if (error) {
+      showToast('Failed to revoke other sessions', { message: error, variant: 'error' });
+      return;
+    }
+    showToast('Signed out from all other devices', { variant: 'success' });
+  };
+
+  const removeTrustedDevice = async (deviceId: string) => {
+    const { error } = await supabase.from('trusted_devices').delete().eq('id', deviceId);
+    if (!error) {
+      setTrustedDevices((prev) => prev.filter((d) => d.id !== deviceId));
+      showToast('Device removed from trusted list', { variant: 'info' });
+    }
   };
 
   const savePrefs = async (next: NotificationPreferences) => {
@@ -447,8 +497,10 @@ export function AccountSettingsView() {
 
   const handlePasswordChange = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (newPassword.length < 8) {
-      showToast('Password too short', { message: 'Use at least 8 characters.', variant: 'warning' });
+    const minLen = settings?.password_min_length ?? 12;
+    const strength = evaluatePasswordStrength(newPassword, minLen);
+    if (!strength.valid) {
+      showToast('Weak password', { message: strength.feedback, variant: 'warning' });
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -512,14 +564,20 @@ export function AccountSettingsView() {
           <div>
             <h2 className="text-sm font-semibold flex items-center gap-2">
               <Smartphone className="w-4 h-4 text-[#4F46E5]" />
-              Two-Factor Authentication (Optional)
+              Two-Factor Authentication ({profile?.role === 'admin' && settings?.require_admin_mfa ? 'Mandatory for Admin' : 'Authenticator App TOTP'})
             </h2>
-            <p className="text-xs text-[#64748B]">Protect your account with an authenticator app (TOTP).</p>
+            <p className="text-xs text-[#64748B]">Protect your account with Google Authenticator, Microsoft Authenticator, or Authy.</p>
           </div>
           {mfaEnabled ? (
-            <button type="button" onClick={() => void disableMfa()} className="btn-secondary text-xs text-[#DC2626]">
-              Disable 2FA
-            </button>
+            <div className="flex items-center gap-2">
+              <span className="px-2.5 py-1 rounded-full bg-emerald-50 text-[#059669] text-xs font-semibold">TOTP Active</span>
+              <button type="button" onClick={() => void startMfaEnrollment()} className="btn-secondary text-xs">
+                Re-enroll QR
+              </button>
+              <button type="button" onClick={() => void disableMfa()} className="btn-secondary text-xs text-[#DC2626]">
+                Reset Policy Info
+              </button>
+            </div>
           ) : (
             <button type="button" onClick={() => void startMfaEnrollment()} className="btn-secondary text-xs">
               Enable 2FA
@@ -529,8 +587,11 @@ export function AccountSettingsView() {
 
         {enrollingQr && (
           <form onSubmit={confirmMfaEnrollment} className="p-4 rounded-xl elevated-surface space-y-3">
-            <p className="text-xs text-[#64748B]">Scan this QR code with Google Authenticator / Authy, then enter the 6-digit code:</p>
+            <p className="text-xs text-[#64748B]">Scan this QR code with Google Authenticator / Microsoft Authenticator, then enter the 6-digit code:</p>
             <img src={enrollingQr} alt="2FA QR Code" className="w-40 h-40 rounded-lg bg-white p-2" />
+            {manualSecret && (
+              <p className="text-[11px] font-mono text-[#64748B] break-all">Manual setup key: {manualSecret}</p>
+            )}
             <div className="flex gap-2">
               <input
                 type="text"
@@ -545,6 +606,19 @@ export function AccountSettingsView() {
               <button type="submit" className="btn-primary">Verify &amp; Activate</button>
             </div>
           </form>
+        )}
+
+        {recoveryCodes && (
+          <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 space-y-2">
+            <p className="text-xs font-semibold text-[#059669]">Save your single-use backup recovery codes (shown once):</p>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-xs">
+              {recoveryCodes.map((rc) => (
+                <div key={rc} className="px-2 py-1 rounded bg-white dark:bg-[#18181B] text-center border border-emerald-200 dark:border-emerald-800">
+                  {rc}
+                </div>
+              ))}
+            </div>
+          </div>
         )}
       </div>
 
@@ -570,20 +644,99 @@ export function AccountSettingsView() {
         ))}
       </div>
 
+      {/* Login Email Verification Challenge Toggle */}
+      <div className="card-surface p-6 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-sm font-semibold flex items-center gap-2">
+            <MailCheck className="w-4 h-4 text-[#4F46E5]" />
+            Login Email Verification Challenge
+          </h2>
+          <p className="text-xs text-[#64748B] dark:text-[#A1A1AA]">
+            Require a 6-digit single-use Brevo email code on every sign-in (in addition to new-device verification).
+          </p>
+        </div>
+        <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-semibold">
+          <input
+            type="checkbox"
+            checked={Boolean(profile?.login_email_verification_enabled)}
+            onChange={(e) => void toggleLoginEmailVerification(e.target.checked)}
+            className="w-4 h-4 accent-[#4F46E5]"
+          />
+          <span>{profile?.login_email_verification_enabled ? 'Enabled' : 'Disabled'}</span>
+        </label>
+      </div>
+
       {/* Password Change */}
       <form onSubmit={handlePasswordChange} className="card-surface p-6 space-y-4">
         <h2 className="text-sm font-semibold flex items-center gap-2">
           <KeyRound className="w-4 h-4 text-[#4F46E5]" />
           Change Password
         </h2>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <input type="password" required minLength={8} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="New password" className="input-field" />
-          <input type="password" required value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="Confirm password" className="input-field" />
-        </div>
+        <PasswordStrengthField
+          id="account-new-password"
+          label="New Password"
+          value={newPassword}
+          onChange={setNewPassword}
+          confirmValue={confirmPassword}
+          onConfirmChange={setConfirmPassword}
+          minLength={settings?.password_min_length ?? 12}
+        />
         <button type="submit" disabled={saving} className="btn-primary">
-          {saving ? 'Updating...' : 'Update Password'}
+          {saving ? 'Updating Password...' : 'Update Password & Revoke Other Sessions'}
         </button>
       </form>
+
+      {/* Trusted Devices & Active Sessions */}
+      <div className="card-surface p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold flex items-center gap-2">
+              <Laptop className="w-4 h-4 text-[#059669]" />
+              Trusted Devices &amp; Active Sessions
+            </h2>
+            <p className="text-xs text-[#64748B] flex items-center gap-1.5 mt-0.5">
+              <ShieldCheck className="w-3.5 h-3.5 text-[#059669]" />
+              {session ? `Signed in as ${profile?.email}` : 'No active session'}
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={revokingSessions}
+              onClick={() => void handleRevokeOtherSessions()}
+              className="btn-secondary text-xs"
+            >
+              {revokingSessions ? 'Revoking...' : 'Log Out All Other Devices'}
+            </button>
+            <button type="button" onClick={() => void signOut()} className="btn-secondary text-xs text-[#DC2626]">
+              Sign Out Here
+            </button>
+          </div>
+        </div>
+
+        {trustedDevices.length > 0 && (
+          <div className="divide-y divide-[#E2E8F0] dark:divide-[#3F3F46] text-xs pt-2">
+            {trustedDevices.map((dev) => (
+              <div key={dev.id} className="py-2 flex items-center justify-between gap-3">
+                <div>
+                  <p className="font-medium truncate max-w-xs sm:max-w-md">{dev.device_label || 'Browser Device'}</p>
+                  <p className="text-[11px] text-[#64748B]">
+                    Last seen {new Date(dev.last_seen_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void removeTrustedDevice(dev.id)}
+                  className="p-1.5 rounded-lg text-[#64748B] hover:text-[#DC2626] hover:bg-red-50 dark:hover:bg-red-950/30"
+                  title="Remove trusted device"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       {/* Login Activity History */}
       <div className="card-surface p-6 space-y-3">
@@ -608,22 +761,7 @@ export function AccountSettingsView() {
         )}
       </div>
 
-      {/* Active Session */}
-      <div className="card-surface p-6 flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1">
-          <h2 className="text-sm font-semibold flex items-center gap-2">
-            <Laptop className="w-4 h-4 text-[#059669]" />
-            Active Session
-          </h2>
-          <p className="text-xs text-[#64748B] flex items-center gap-1.5">
-            <ShieldCheck className="w-3.5 h-3.5 text-[#059669]" />
-            {session ? `Signed in as ${profile?.email}` : 'No active session'}
-          </p>
-        </div>
-        <button type="button" onClick={() => void signOut()} className="btn-secondary text-[#DC2626]">
-          Sign Out
-        </button>
-      </div>
+      {/* Active Session Footer (Legacy summary replaced above by Trusted Devices panel) */}
     </div>
   );
 }

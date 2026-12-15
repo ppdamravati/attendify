@@ -1,0 +1,45 @@
+name: Attendify Security & Quality Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@60edb5dd545a775178f52524783378180af9a1f8 # v4.0.2
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies cleanly
+        run: npm ci
+
+      - name: Scan frontend source for forbidden secret patterns
+        run: |
+          if grep -rnE "VITE_.*(SECRET|SERVICE_ROLE|BREVO)|xkeysib-|service_role" src/; then
+            echo "ERROR: Potential server secret reference detected in frontend src/"
+            exit 1
+          fi
+
+      - name: TypeScript typecheck
+        run: npx tsc -b
+
+      - name: ESLint security and quality check
+        run: npm run lint
+
+      - name: Run automated unit and security tests
+        run: npm test
+
+      - name: Production Vite build
+        run: npm run build

@@ -1,9 +1,35 @@
-import { defineConfig } from 'vitest/config';
+import { defineConfig, type Plugin } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 
+function attendifyLocalApiPlugin(): Plugin {
+  return {
+    name: 'attendify-local-api',
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        if (!req.url || !req.url.startsWith('/api/')) {
+          return next();
+        }
+        try {
+          const mod = await server.ssrLoadModule('/server/router.ts');
+          await mod.dispatchApiRequest(req.url, req, res);
+        } catch (err) {
+          res.statusCode = 500;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(
+            JSON.stringify({
+              error: err instanceof Error ? err.message : 'Local API execution failed',
+            })
+          );
+        }
+      });
+    },
+  };
+}
+
 export default defineConfig({
   plugins: [
+    attendifyLocalApiPlugin(),
     react(),
     VitePWA({
       registerType: 'autoUpdate',
@@ -43,14 +69,19 @@ export default defineConfig({
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
         navigateFallback: '/index.html',
-        // Security: Never cache Supabase API, auth tokens, or private attendance data in service worker
+        navigateFallbackDenylist: [/^\/api\//, /^\/functions\//],
+        // Security: Never cache API routes, auth cookies, tokens, or private student records
         runtimeCaching: [
           {
             urlPattern: ({ url }) =>
+              url.pathname.startsWith('/api/') ||
               url.hostname.includes('supabase.co') ||
+              url.hostname.includes('brevo.com') ||
               url.pathname.startsWith('/rest/') ||
               url.pathname.startsWith('/auth/') ||
-              url.pathname.startsWith('/realtime/'),
+              url.pathname.startsWith('/realtime/') ||
+              url.pathname.startsWith('/functions/') ||
+              url.pathname.startsWith('/storage/'),
             handler: 'NetworkOnly',
           },
         ],

@@ -1,5 +1,14 @@
 export type UserRole = 'admin' | 'teacher' | 'student' | 'hod' | 'parent';
-export type AccountStatus = 'active' | 'inactive' | 'suspended';
+export type AccountStatus =
+  | 'active'
+  | 'inactive'
+  | 'suspended'
+  | 'disabled'
+  | 'rejected'
+  | 'pending'
+  | 'pending_email_verification'
+  | 'pending_password_setup'
+  | 'pending_admin_approval';
 export type TeacherApprovalStatus = 'pending' | 'approved' | 'rejected';
 export type StudentVerificationStatus = 'pending' | 'verified' | 'rejected';
 export type AttendanceStatus = 'present' | 'absent' | 'late' | 'approved_leave';
@@ -31,6 +40,13 @@ export interface Profile {
   status: AccountStatus;
   must_change_password?: boolean;
   last_login_at?: string | null;
+  email_verified_at?: string | null;
+  password_set_at?: string | null;
+  login_email_verification_enabled?: boolean;
+  mfa_enrolled_at?: string | null;
+  approved_at?: string | null;
+  rejected_reason?: string | null;
+  suspended_reason?: string | null;
   notification_preferences?: NotificationPreferences;
   created_at: string;
   updated_at: string;
@@ -539,6 +555,15 @@ export interface InstitutionSettings {
   enable_fine_module?: boolean;
   require_correction_approval: boolean;
   allow_student_self_registration: boolean;
+  require_admin_mfa?: boolean;
+  require_teacher_mfa?: boolean;
+  require_login_email_verification_policy?: 'off' | 'new_device' | 'every_login';
+  password_min_length?: number;
+  enable_turnstile?: boolean;
+  data_retention_days?: number;
+  daily_email_budget?: number;
+  auth_session_idle_minutes?: number;
+  auth_session_max_hours?: number;
   timezone: string;
   updated_at: string;
 }
@@ -584,4 +609,89 @@ export interface BackupLog {
   backup_type: 'manual_json' | 'scheduled' | 'archive';
   record_summary: Record<string, number>;
   created_at: string;
+}
+
+export type RegistrationApplicationStatus =
+  | 'pending_email_verification'
+  | 'pending_password_setup'
+  | 'pending_admin_approval'
+  | 'approved'
+  | 'rejected'
+  | 'suspended';
+
+export interface StudentRegistrationApplication {
+  id: string;
+  user_id: string;
+  full_name: string;
+  institutional_email: string;
+  roll_number: string;
+  prn_number: string;
+  course_id: string;
+  academic_year_id: string;
+  semester_id: string;
+  division_id: string;
+  status: RegistrationApplicationStatus;
+  email_verified_at: string | null;
+  password_set_at: string | null;
+  submitted_at: string | null;
+  reviewed_at: string | null;
+  reviewed_by: string | null;
+  rejection_reason: string | null;
+  info_request_note: string | null;
+  enrollment_match_status: 'unverified' | 'matched' | 'new_record' | 'duplicate_prn' | 'duplicate_roll';
+  matched_student_id: string | null;
+  created_at: string;
+  updated_at: string;
+  course?: { name: string; code: string } | null;
+  academic_year?: { label: string } | null;
+  semester?: { name: string; semester_number: number } | null;
+  division?: { name: string } | null;
+}
+
+export interface SecurityAuditLog {
+  id: string;
+  actor_id: string | null;
+  actor_email: string | null;
+  actor_role: string | null;
+  event_type: string;
+  severity: 'info' | 'warning' | 'high' | 'critical';
+  target_user_id: string | null;
+  target_resource: string | null;
+  ip_hash: string | null;
+  user_agent: string | null;
+  aal_level: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface EmailDeliveryLog {
+  id: string;
+  recipient_email: string;
+  template_key: string;
+  subject: string;
+  status:
+    | 'queued'
+    | 'accepted'
+    | 'sent'
+    | 'delivered'
+    | 'failed'
+    | 'bounced'
+    | 'suppressed_rate_limit'
+    | 'suppressed_dedup'
+    | 'unconfigured';
+  provider: string;
+  provider_message_id: string | null;
+  error_message: string | null;
+  attempts: number;
+  created_at: string;
+}
+
+export interface TrustedDevice {
+  id: string;
+  user_id: string;
+  device_hash: string;
+  device_label: string | null;
+  first_seen_at: string;
+  last_seen_at: string;
+  is_trusted: boolean;
 }

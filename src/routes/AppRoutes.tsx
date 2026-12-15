@@ -9,6 +9,8 @@ const LandingPage = lazy(() => import('../pages/LandingPage').then((m) => ({ def
 const LoginPage = lazy(() => import('../pages/auth/LoginPage').then((m) => ({ default: m.LoginPage })));
 const StudentRegisterPage = lazy(() => import('../pages/auth/StudentRegisterPage').then((m) => ({ default: m.StudentRegisterPage })));
 const TeacherInvitePage = lazy(() => import('../pages/auth/TeacherInvitePage').then((m) => ({ default: m.TeacherInvitePage })));
+const AccountPendingPage = lazy(() => import('../pages/auth/AccountStatusPages').then((m) => ({ default: m.AccountPendingPage })));
+const AccountRestrictedPage = lazy(() => import('../pages/auth/AccountStatusPages').then((m) => ({ default: m.AccountRestrictedPage })));
 const ForgotPasswordPage = lazy(() => import('../pages/auth/PasswordPages').then((m) => ({ default: m.ForgotPasswordPage })));
 const ResetPasswordPage = lazy(() => import('../pages/auth/PasswordPages').then((m) => ({ default: m.ResetPasswordPage })));
 
@@ -40,6 +42,9 @@ const StudentEligibilityPage = lazy(() => import('../pages/student/StudentEligib
 const StudentQrCheckinPage = lazy(() => import('../pages/student/StudentEligibilityAndQrPage').then((m) => ({ default: m.StudentQrCheckinPage })));
 
 const AdminOverviewPage = lazy(() => import('../pages/admin/AdminOverviewPage').then((m) => ({ default: m.AdminOverviewPage })));
+const AdminSecurityCenterPage = lazy(() => import('../pages/admin/AdminSecurityCenterPage').then((m) => ({ default: m.AdminSecurityCenterPage })));
+const AdminEmailCenterPage = lazy(() => import('../pages/admin/AdminEmailCenterPage').then((m) => ({ default: m.AdminEmailCenterPage })));
+const AdminPendingRegistrationsPage = lazy(() => import('../pages/admin/AdminPendingRegistrationsPage').then((m) => ({ default: m.AdminPendingRegistrationsPage })));
 const AdminStudentsPage = lazy(() => import('../pages/admin/AdminStudentsPage').then((m) => ({ default: m.AdminStudentsPage })));
 const AdminTeachersPage = lazy(() => import('../pages/admin/AdminTeachersPage').then((m) => ({ default: m.AdminTeachersPage })));
 const AdminDepartmentsPage = lazy(() => import('../pages/admin/AdminStructurePages').then((m) => ({ default: m.AdminDepartmentsPage })));
@@ -91,6 +96,8 @@ export function AppRoutes() {
         <Route path="/invite/teacher" element={<TeacherInvitePage />} />
         <Route path="/forgot-password" element={<ForgotPasswordPage />} />
         <Route path="/reset-password" element={<ResetPasswordPage />} />
+        <Route path="/account/pending" element={<AccountPendingPage />} />
+        <Route path="/account/restricted" element={<AccountRestrictedPage />} />
 
         {/* Info Pages */}
         <Route path="/privacy" element={<PrivacyPage />} />
@@ -138,6 +145,9 @@ export function AppRoutes() {
         {/* Admin Routes */}
         <Route path="/admin" element={<Navigate to="/admin/dashboard" replace />} />
         <Route path="/admin/dashboard" element={<ProtectedRoute allowedRoles={['admin']}><AdminOverviewPage /></ProtectedRoute>} />
+        <Route path="/admin/security-center" element={<ProtectedRoute allowedRoles={['admin']}><AdminSecurityCenterPage /></ProtectedRoute>} />
+        <Route path="/admin/email-center" element={<ProtectedRoute allowedRoles={['admin']}><AdminEmailCenterPage /></ProtectedRoute>} />
+        <Route path="/admin/registrations" element={<ProtectedRoute allowedRoles={['admin']}><AdminPendingRegistrationsPage /></ProtectedRoute>} />
         <Route path="/admin/students" element={<ProtectedRoute allowedRoles={['admin']}><AdminStudentsPage /></ProtectedRoute>} />
         <Route path="/admin/teachers" element={<ProtectedRoute allowedRoles={['admin']}><AdminTeachersPage /></ProtectedRoute>} />
         <Route path="/admin/departments" element={<ProtectedRoute allowedRoles={['admin']}><AdminDepartmentsPage /></ProtectedRoute>} />

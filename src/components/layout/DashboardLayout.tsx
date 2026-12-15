@@ -91,6 +91,9 @@ const STUDENT_NAV: NavItem[] = [
 
 const ADMIN_NAV: NavItem[] = [
   { label: 'Overview', to: '/admin/dashboard', icon: LayoutDashboard, end: true },
+  { label: 'Security Center', to: '/admin/security-center', icon: ShieldCheck },
+  { label: 'Email Studio & Quota', to: '/admin/email-center', icon: Megaphone },
+  { label: 'Pending Registrations', to: '/admin/registrations', icon: UserCheck },
   { label: 'Manage Students', to: '/admin/students', icon: GraduationCap },
   { label: 'Manage Teachers', to: '/admin/teachers', icon: UserCheck },
   { label: 'Departments', to: '/admin/departments', icon: Building2 },

@@ -1,17 +1,24 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { apiRequest, setCsrfToken } from '../utils/apiClient';
+import {
+  clearSensitiveBrowserState,
+  evaluatePasswordStrength,
+  getDeviceFingerprint,
+} from '../utils/security';
 import type {
   HodDepartmentLink,
   InstitutionSettings,
   ParentStudentLink,
   Profile,
   Student,
+  StudentRegistrationApplication,
   Teacher,
   UserRole,
 } from '../types/database';
 
-export interface StudentSignupPayload {
+export interface StudentInfoPayload {
   fullName: string;
   rollNumber: string;
   prnNumber: string;
@@ -20,6 +27,9 @@ export interface StudentSignupPayload {
   academicYearId: string;
   semesterId: string;
   divisionId: string;
+}
+
+export interface StudentSignupPayload extends StudentInfoPayload {
   password: string;
 }
 
@@ -30,47 +40,114 @@ export interface TeacherInviteSignupPayload {
   password: string;
 }
 
+export interface EmailChallengeState {
+  challengeId: string;
+  maskedEmail: string;
+}
+
+interface SessionPayload {
+  authenticated: boolean;
+  restricted?: boolean;
+  pendingChallengeId?: string | null;
+  csrfToken?: string;
+  aalLevel?: 'aal1' | 'aal2';
+  hasVerifiedMfa?: boolean;
+  profile?: Profile | null;
+  teacher?: Teacher | null;
+  student?: Student | null;
+  hodDepartments?: HodDepartmentLink[];
+  parentLinks?: ParentStudentLink[];
+  settings?: InstitutionSettings | null;
+  application?: Partial<StudentRegistrationApplication> & { application_ref?: string } | null;
+}
+
 interface AuthContextValue {
   session: Session | null;
   user: User | null;
   profile: Profile | null;
   teacher: Teacher | null;
   student: Student | null;
+  application: (Partial<StudentRegistrationApplication> & { application_ref?: string }) | null;
   hodDepartments: HodDepartmentLink[];
   parentLinks: ParentStudentLink[];
   settings: InstitutionSettings | null;
   loading: boolean;
   sessionExpired: boolean;
   mfaFactorIdRequired: string | null;
+  emailChallengeRequired: EmailChallengeState | null;
+  aalLevel: 'aal1' | 'aal2';
+  hasVerifiedMfa: boolean;
+  loginCaptchaRequired: boolean;
   signIn: (
     email: string,
     password: string,
-    rememberMe?: boolean
-  ) => Promise<{ error: string | null; role?: UserRole; mfaRequired?: boolean }>;
-  verifyMfaLogin: (code: string) => Promise<{ error: string | null; role?: UserRole }>;
+    rememberMe?: boolean,
+    turnstileToken?: string
+  ) => Promise<{
+    error: string | null;
+    role?: UserRole;
+    accountStatus?: string;
+    mfaRequired?: boolean;
+    emailChallengeRequired?: EmailChallengeState;
+    captchaRequired?: boolean;
+  }>;
+  verifyMfaLogin: (code: string) => Promise<{
+    error: string | null;
+    role?: UserRole;
+    emailChallengeRequired?: EmailChallengeState;
+  }>;
+  verifyLoginEmailOtp: (code: string) => Promise<{ error: string | null; role?: UserRole }>;
+  startStudentOtpSignup: (
+    payload: StudentInfoPayload,
+    turnstileToken?: string
+  ) => Promise<{
+    error: string | null;
+    challengeId?: string;
+    maskedEmail?: string;
+    expiresInSeconds?: number;
+    resendCooldownSeconds?: number;
+  }>;
+  verifyStudentSignupOtp: (
+    challengeId: string,
+    email: string,
+    code: string
+  ) => Promise<{ error: string | null; registrationToken?: string; statusCode?: number; code?: string; attemptsRemaining?: number }>;
+  completeStudentSignupPassword: (
+    registrationToken: string,
+    password: string,
+    info: StudentInfoPayload
+  ) => Promise<{ error: string | null; applicationRef?: string }>;
+  resendStudentOtp: (
+    email: string,
+    firstName: string,
+    turnstileToken?: string
+  ) => Promise<{ error: string | null; challengeId?: string; maskedEmail?: string }>;
   signUpStudent: (payload: StudentSignupPayload) => Promise<{ error: string | null; requiresEmailVerification?: boolean }>;
   acceptTeacherInvite: (payload: TeacherInviteSignupPayload) => Promise<{ error: string | null; requiresEmailVerification?: boolean }>;
   signOut: () => Promise<void>;
-  sendPasswordReset: (email: string) => Promise<{ error: string | null }>;
+  revokeOtherSessions: () => Promise<{ error: string | null }>;
+  sendPasswordReset: (email: string, turnstileToken?: string) => Promise<{ error: string | null; challengeId?: string; maskedEmail?: string }>;
+  verifyRecoveryOtp: (challengeId: string, email: string, otp: string) => Promise<{ error: string | null; recoveryToken?: string }>;
+  completeRecoveryReset: (email: string, recoveryToken: string, newPassword: string) => Promise<{ error: string | null }>;
   updatePassword: (newPassword: string) => Promise<{ error: string | null }>;
+  setupMfaFactor: () => Promise<{ error: string | null; otpauthUri?: string; secretManual?: string }>;
+  confirmMfaFactor: (code: string) => Promise<{ error: string | null; recoveryCodes?: string[] }>;
   refreshAuthData: () => Promise<void>;
   clearSessionExpired: () => void;
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
-function mapFriendlyAuthError(message: string): string {
-  const lower = message.toLowerCase();
-  if (lower.includes('invalid login credentials')) {
-    return 'Incorrect email or password. Please check your credentials and try again.';
-  }
-  if (lower.includes('email not confirmed')) {
-    return 'Please verify your email address using the link sent to your institutional inbox before signing in.';
-  }
-  if (lower.includes('rate limit') || lower.includes('too many requests')) {
-    return 'Too many sign-in attempts. Please wait a moment before trying again.';
-  }
-  return message;
+function syntheticUserFromProfile(profile: Profile): User {
+  return {
+    id: profile.id,
+    email: profile.email,
+    email_confirmed_at: profile.email_verified_at ?? undefined,
+    app_metadata: { role: profile.role },
+    user_metadata: { full_name: profile.full_name },
+    aud: 'authenticated',
+    created_at: profile.created_at,
+  } as User;
 }
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
@@ -79,364 +156,405 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [teacher, setTeacher] = useState<Teacher | null>(null);
   const [student, setStudent] = useState<Student | null>(null);
+  const [application, setApplication] = useState<(Partial<StudentRegistrationApplication> & { application_ref?: string }) | null>(null);
   const [hodDepartments, setHodDepartments] = useState<HodDepartmentLink[]>([]);
   const [parentLinks, setParentLinks] = useState<ParentStudentLink[]>([]);
   const [settings, setSettings] = useState<InstitutionSettings | null>(null);
-  const [loading, setLoading] = useState<boolean>(isSupabaseConfigured);
+  const [loading, setLoading] = useState<boolean>(true);
   const [sessionExpired, setSessionExpired] = useState<boolean>(false);
   const [mfaFactorIdRequired, setMfaFactorIdRequired] = useState<string | null>(null);
+  const [emailChallengeRequired, setEmailChallengeRequired] = useState<EmailChallengeState | null>(null);
+  const [aalLevel, setAalLevel] = useState<'aal1' | 'aal2'>('aal1');
+  const [hasVerifiedMfa, setHasVerifiedMfa] = useState<boolean>(false);
+  const [loginCaptchaRequired, setLoginCaptchaRequired] = useState<boolean>(false);
 
-  const loadUserContext = useCallback(async (currentUser: User | null) => {
+  const applyServerSession = useCallback((payload: SessionPayload | null) => {
+    if (!payload || !payload.profile) {
+      return false;
+    }
+    if (payload.csrfToken) {
+      setCsrfToken(payload.csrfToken);
+    }
+    if (payload.settings) {
+      setSettings(payload.settings);
+    }
+
+    const prof = payload.profile;
+    setProfile(prof);
+    setUser(syntheticUserFromProfile(prof));
+    setTeacher(payload.teacher ?? null);
+    setStudent(payload.student ?? null);
+    setApplication(payload.application ?? null);
+    setHodDepartments(payload.hodDepartments ?? []);
+    setParentLinks(payload.parentLinks ?? []);
+    setAalLevel(payload.aalLevel ?? 'aal1');
+    setHasVerifiedMfa(Boolean(payload.hasVerifiedMfa));
+    return true;
+  }, []);
+
+  const loadLegacySupabaseContext = useCallback(async (currentUser: User | null) => {
     if (!isSupabaseConfigured) {
-      setLoading(false);
       return;
     }
 
-    try {
-      const { data: settingsData } = await supabase
-        .from('institution_settings')
-        .select('*')
-        .limit(1)
-        .maybeSingle();
+    const { data: settingsData } = await supabase.from('institution_settings').select('*').limit(1).maybeSingle();
+    if (settingsData) setSettings(settingsData as InstitutionSettings);
 
-      if (settingsData) {
-        setSettings(settingsData as InstitutionSettings);
-      }
+    if (!currentUser) {
+      setProfile(null);
+      setTeacher(null);
+      setStudent(null);
+      setHodDepartments([]);
+      setParentLinks([]);
+      return;
+    }
 
-      if (!currentUser) {
-        setProfile(null);
-        setTeacher(null);
-        setStudent(null);
-        setHodDepartments([]);
-        setParentLinks([]);
-        return;
-      }
+    const [{ data: aalData }, { data: factorsData }, { data: profileData }] = await Promise.all([
+      supabase.auth.mfa.getAuthenticatorAssuranceLevel(),
+      supabase.auth.mfa.listFactors(),
+      supabase.from('profiles').select('*').eq('id', currentUser.id).maybeSingle(),
+    ]);
 
-      const { data: profileData } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('id', currentUser.id)
-        .maybeSingle();
+    setAalLevel(aalData?.currentLevel === 'aal2' ? 'aal2' : 'aal1');
+    setHasVerifiedMfa(Boolean(factorsData?.totp?.some((f) => f.status === 'verified')));
 
-      const typedProfile = (profileData as Profile | null) ?? null;
-      setProfile(typedProfile);
+    const typedProfile = (profileData as Profile | null) ?? null;
+    setProfile(typedProfile);
 
-      if (typedProfile?.role === 'teacher') {
-        const { data: teacherData } = await supabase
-          .from('teachers')
-          .select('*, department:departments(*)')
-          .eq('profile_id', currentUser.id)
-          .maybeSingle();
-        setTeacher((teacherData as Teacher | null) ?? null);
-        setStudent(null);
-        setHodDepartments([]);
-        setParentLinks([]);
-      } else if (typedProfile?.role === 'student') {
-        const { data: studentData } = await supabase
+    if (typedProfile?.status === 'active') {
+      if (typedProfile.role === 'teacher') {
+        const { data } = await supabase.from('teachers').select('*, department:departments(*)').eq('profile_id', currentUser.id).maybeSingle();
+        setTeacher((data as Teacher | null) ?? null);
+      } else if (typedProfile.role === 'student') {
+        const { data } = await supabase
           .from('students')
           .select('*, course:courses(*), academic_year:academic_years(*), semester:semesters(*), division:divisions(*), batch:batches(*)')
           .eq('profile_id', currentUser.id)
           .maybeSingle();
-        setStudent((studentData as Student | null) ?? null);
-        setTeacher(null);
-        setHodDepartments([]);
-        setParentLinks([]);
-      } else if (typedProfile?.role === 'hod') {
-        const { data: hodData } = await supabase
-          .from('hod_departments')
-          .select('*, department:departments(*)')
-          .eq('profile_id', currentUser.id);
-        setHodDepartments((hodData as HodDepartmentLink[] | null) ?? []);
-        setTeacher(null);
-        setStudent(null);
-        setParentLinks([]);
-      } else if (typedProfile?.role === 'parent') {
-        const { data: pData } = await supabase
-          .from('parent_student_links')
-          .select('*, student:students(*, course:courses(*), semester:semesters(*), division:divisions(*))')
-          .eq('parent_profile_id', currentUser.id)
-          .eq('verification_status', 'verified');
-        setParentLinks((pData as ParentStudentLink[] | null) ?? []);
-        setTeacher(null);
-        setStudent(null);
-        setHodDepartments([]);
-      } else {
-        setTeacher(null);
-        setStudent(null);
-        setHodDepartments([]);
-        setParentLinks([]);
+        setStudent((data as Student | null) ?? null);
       }
-    } finally {
-      setLoading(false);
     }
   }, []);
 
-  useEffect(() => {
-    if (!isSupabaseConfigured) {
-      setLoading(false);
-      return;
-    }
-
-    let isMounted = true;
-    let hadSession = false;
-
-    supabase.auth.getSession().then(({ data }) => {
-      if (!isMounted) return;
-      hadSession = Boolean(data.session);
-      setSession(data.session);
-      setUser(data.session?.user ?? null);
-      void loadUserContext(data.session?.user ?? null);
-    });
-
-    const { data: authListener } = supabase.auth.onAuthStateChange((event, nextSession) => {
-      if (!isMounted) return;
-      if (event === 'SIGNED_OUT' && hadSession && !localStorage.getItem('attendify-manual-signout')) {
-        setSessionExpired(true);
-      }
-      localStorage.removeItem('attendify-manual-signout');
-      hadSession = Boolean(nextSession);
-      setSession(nextSession);
-      setUser(nextSession?.user ?? null);
-      void loadUserContext(nextSession?.user ?? null);
-    });
-
-    return () => {
-      isMounted = false;
-      authListener.subscription.unsubscribe();
-    };
-  }, [loadUserContext]);
-
   const refreshAuthData = useCallback(async () => {
     setLoading(true);
-    const { data } = await supabase.auth.getUser();
-    setUser(data.user ?? null);
-    await loadUserContext(data.user ?? null);
-  }, [loadUserContext]);
-
-  const recordLoginEvent = async (
-    userId: string,
-    email: string,
-    eventType: 'login' | 'logout' | 'password_reset' | 'mfa_verified'
-  ) => {
     try {
-      await supabase.from('login_history').insert({
-        user_id: userId,
-        email: email.toLowerCase(),
-        event_type: eventType,
-        user_agent: typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 220) : null,
-      });
-      if (eventType === 'login' || eventType === 'mfa_verified') {
-        await supabase.from('profiles').update({ last_login_at: new Date().toISOString() }).eq('id', userId);
+      // 1. Primary Attendify 5.0 Independent HttpOnly Cookie Session
+      const res = await apiRequest<SessionPayload>('/api/auth/session', { method: 'GET' });
+      if (res.ok && res.data && (res.data.authenticated || res.data.restricted) && res.data.profile) {
+        applyServerSession(res.data);
+        setLoading(false);
+        return;
       }
-    } catch {
-      // Non-fatal if migration 005 has not been applied yet
+
+      // 2. Fallback preservation bridge for pre-existing Supabase Auth sessions (until final cutover)
+      if (isSupabaseConfigured) {
+        const { data: sessData } = await supabase.auth.getSession();
+        if (sessData.session?.user) {
+          setSession(sessData.session);
+          setUser(sessData.session.user);
+          await loadLegacySupabaseContext(sessData.session.user);
+          setLoading(false);
+          return;
+        }
+      }
+
+      // Unauthenticated: still load institution settings cleanly for branding/policies
+      if (isSupabaseConfigured) {
+        const { data: sData } = await supabase.from('institution_settings').select('*').limit(1).maybeSingle();
+        if (sData) setSettings(sData as InstitutionSettings);
+      }
+      setUser(null);
+      setProfile(null);
+      setTeacher(null);
+      setStudent(null);
+      setApplication(null);
+    } finally {
+      setLoading(false);
     }
-  };
+  }, [applyServerSession, loadLegacySupabaseContext]);
+
+  useEffect(() => {
+    void refreshAuthData();
+  }, [refreshAuthData]);
 
   const signIn = async (
     email: string,
     password: string,
-    rememberMe = true
-  ): Promise<{ error: string | null; role?: UserRole; mfaRequired?: boolean }> => {
-    if (!isSupabaseConfigured) {
-      return { error: 'Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to .env.' };
-    }
-
+    rememberMe = true,
+    turnstileToken?: string
+  ) => {
     setSessionExpired(false);
     setMfaFactorIdRequired(null);
-    localStorage.setItem('attendify-remember-me', rememberMe ? '1' : '0');
+    setEmailChallengeRequired(null);
 
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email: email.trim().toLowerCase(),
-      password,
-    });
-
-    if (error) {
-      return { error: mapFriendlyAuthError(error.message) };
-    }
-
-    if (data.user) {
-      // Check if MFA (TOTP) is enrolled & required
-      const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
-      if (aal?.nextLevel === 'aal2' && aal.currentLevel !== 'aal2') {
-        const { data: factors } = await supabase.auth.mfa.listFactors();
-        const verifiedTotp = factors?.totp?.find((f) => f.status === 'verified');
-        if (verifiedTotp) {
-          setMfaFactorIdRequired(verifiedTotp.id);
-          return { error: null, mfaRequired: true };
-        }
-      }
-
-      const { data: profileData, error: profErr } = await supabase
-        .from('profiles')
-        .select('role, status')
-        .eq('id', data.user.id)
-        .maybeSingle();
-
-      if (profErr || !profileData) {
-        await supabase.auth.signOut();
-        return { error: 'Unable to verify your institutional profile. Please contact your administrator.' };
-      }
-
-      if (profileData.status === 'suspended' || profileData.status === 'inactive') {
-        localStorage.setItem('attendify-manual-signout', '1');
-        await supabase.auth.signOut();
-        return { error: 'Your account has been disabled by your administrator.' };
-      }
-
-      await recordLoginEvent(data.user.id, data.user.email ?? email, 'login');
-      await loadUserContext(data.user);
-      return { error: null, role: profileData.role as UserRole };
-    }
-
-    return { error: null };
-  };
-
-  const verifyMfaLogin = async (code: string): Promise<{ error: string | null; role?: UserRole }> => {
-    if (!mfaFactorIdRequired) return { error: 'No MFA challenge active.' };
-    const { data: challenge, error: chErr } = await supabase.auth.mfa.challenge({ factorId: mfaFactorIdRequired });
-    if (chErr || !challenge) return { error: chErr?.message ?? 'MFA challenge failed.' };
-
-    const { error: verErr } = await supabase.auth.mfa.verify({
-      factorId: mfaFactorIdRequired,
-      challengeId: challenge.id,
-      code: code.trim(),
-    });
-    if (verErr) return { error: verErr.message };
-
-    setMfaFactorIdRequired(null);
-    const { data: userData } = await supabase.auth.getUser();
-    if (!userData.user) return { error: 'Session verification failed.' };
-
-    const { data: profileData } = await supabase
-      .from('profiles')
-      .select('role')
-      .eq('id', userData.user.id)
-      .maybeSingle();
-
-    await recordLoginEvent(userData.user.id, userData.user.email ?? '', 'mfa_verified');
-    await loadUserContext(userData.user);
-    return { error: null, role: profileData?.role as UserRole | undefined };
-  };
-
-  const signUpStudent = async (payload: StudentSignupPayload) => {
-    if (!isSupabaseConfigured) {
-      return { error: 'Supabase is not configured. Configure .env before registering.' };
-    }
-
-    const redirectTo = `${window.location.origin}/login`;
-    const { data, error } = await supabase.auth.signUp({
-      email: payload.email.trim().toLowerCase(),
-      password: payload.password,
-      options: {
-        emailRedirectTo: redirectTo,
-        data: {
-          full_name: payload.fullName.trim(),
-          requested_role: 'student',
-          roll_number: payload.rollNumber.trim(),
-          prn_number: payload.prnNumber.trim(),
-          course_id: payload.courseId,
-          academic_year_id: payload.academicYearId,
-          semester_id: payload.semesterId,
-          division_id: payload.divisionId,
-        },
+    const { fingerprint } = getDeviceFingerprint();
+    const res = await apiRequest<{
+      ok?: boolean;
+      role?: UserRole;
+      accountStatus?: string;
+      mfaRequired?: boolean;
+      emailChallengeRequired?: boolean;
+      challengeId?: string;
+      maskedEmail?: string;
+      captchaRequired?: boolean;
+      redirectStatus?: string;
+    }>('/api/auth/login', {
+      method: 'POST',
+      body: {
+        email: email.trim().toLowerCase(),
+        password,
+        rememberMe,
+        turnstileToken,
+        deviceFingerprint: fingerprint,
       },
     });
 
-    if (error) {
-      return { error: mapFriendlyAuthError(error.message) };
+    if (res.data?.captchaRequired) {
+      setLoginCaptchaRequired(true);
     }
 
-    if (data.user && data.session) {
-      const { error: rpcError } = await supabase.rpc('register_student_profile', {
-        p_full_name: payload.fullName.trim(),
-        p_roll_number: payload.rollNumber.trim(),
-        p_prn_number: payload.prnNumber.trim(),
-        p_course_id: payload.courseId,
-        p_academic_year_id: payload.academicYearId,
-        p_semester_id: payload.semesterId,
-        p_division_id: payload.divisionId,
-      });
-      if (rpcError) {
-        return { error: rpcError.message };
-      }
-      await loadUserContext(data.user);
-      return { error: null, requiresEmailVerification: false };
+    if (!res.ok) {
+      return {
+        error: res.error ?? 'Incorrect email or password.',
+        captchaRequired: Boolean(res.data?.captchaRequired),
+        accountStatus: res.data?.redirectStatus,
+      };
     }
 
-    return { error: null, requiresEmailVerification: true };
+    setLoginCaptchaRequired(false);
+
+    if (res.data?.mfaRequired) {
+      setMfaFactorIdRequired('totp-server');
+      return { error: null, mfaRequired: true };
+    }
+
+    if (res.data?.emailChallengeRequired && res.data.challengeId) {
+      const ch = {
+        challengeId: res.data.challengeId,
+        maskedEmail: res.data.maskedEmail ?? 'your email',
+      };
+      setEmailChallengeRequired(ch);
+      return { error: null, emailChallengeRequired: ch };
+    }
+
+    await refreshAuthData();
+    return {
+      error: null,
+      role: res.data?.role,
+      accountStatus: res.data?.accountStatus,
+    };
+  };
+
+  const verifyMfaLogin = async (code: string) => {
+    const res = await apiRequest<{ role?: UserRole; error?: string }>('/api/auth/mfa/verify', {
+      method: 'POST',
+      body: { code: code.trim() },
+    });
+    if (!res.ok) {
+      return { error: res.error ?? 'Invalid verification code.' };
+    }
+    setMfaFactorIdRequired(null);
+    await refreshAuthData();
+    return { error: null, role: res.data?.role };
+  };
+
+  const verifyLoginEmailOtp = async (code: string) => {
+    const res = await apiRequest<{ role?: UserRole }>('/api/auth/login-email-verify', {
+      method: 'POST',
+      body: { otp: code.trim() },
+    });
+    if (!res.ok) {
+      return { error: res.error ?? 'Invalid or expired login code.' };
+    }
+    setEmailChallengeRequired(null);
+    await refreshAuthData();
+    return { error: null, role: res.data?.role };
+  };
+
+  const startStudentOtpSignup = async (payload: StudentInfoPayload, turnstileToken?: string) => {
+    const res = await apiRequest<{
+      challengeId: string;
+      maskedEmail: string;
+      expiresInSeconds: number;
+      resendCooldownSeconds: number;
+    }>('/api/auth/register/start', {
+      method: 'POST',
+      body: { ...payload, turnstileToken },
+    });
+    if (!res.ok) {
+      return { error: res.error ?? 'Unable to start student registration.' };
+    }
+    return {
+      error: null,
+      challengeId: res.data?.challengeId,
+      maskedEmail: res.data?.maskedEmail,
+      expiresInSeconds: res.data?.expiresInSeconds,
+      resendCooldownSeconds: res.data?.resendCooldownSeconds,
+    };
+  };
+
+  const verifyStudentSignupOtp = async (challengeId: string, email: string, code: string) => {
+    const res = await apiRequest<{
+      registrationToken?: string;
+      code?: string;
+      attemptsRemaining?: number;
+    }>('/api/auth/register/verify-otp', {
+      method: 'POST',
+      body: { challengeId, email: email.trim().toLowerCase(), otp: code.trim() },
+    });
+    if (!res.ok) {
+      return {
+        error: res.error ?? 'Verification failed.',
+        statusCode: res.status,
+        code: res.data?.code,
+        attemptsRemaining: res.data?.attemptsRemaining,
+      };
+    }
+    return { error: null, registrationToken: res.data?.registrationToken };
+  };
+
+  const completeStudentSignupPassword = async (
+    registrationToken: string,
+    password: string,
+    info: StudentInfoPayload
+  ) => {
+    const strength = evaluatePasswordStrength(password, settings?.password_min_length ?? 12);
+    if (!strength.valid) {
+      return { error: strength.feedback };
+    }
+    const res = await apiRequest<{ applicationRef?: string }>('/api/auth/register/complete', {
+      method: 'POST',
+      body: { registrationToken, password, ...info },
+    });
+    if (!res.ok) {
+      return { error: res.error ?? 'Unable to complete student registration.' };
+    }
+    await refreshAuthData();
+    return { error: null, applicationRef: res.data?.applicationRef };
+  };
+
+  const resendStudentOtp = async (email: string, firstName: string, turnstileToken?: string) => {
+    const res = await apiRequest<{ challengeId: string; maskedEmail: string }>('/api/auth/register/resend', {
+      method: 'POST',
+      body: { email: email.trim().toLowerCase(), firstName, turnstileToken },
+    });
+    if (!res.ok) {
+      return { error: res.error ?? 'Failed to resend verification code.' };
+    }
+    return { error: null, challengeId: res.data?.challengeId, maskedEmail: res.data?.maskedEmail };
+  };
+
+  const signUpStudent = async (payload: StudentSignupPayload) => {
+    const startRes = await startStudentOtpSignup(payload);
+    return { error: startRes.error, requiresEmailVerification: true };
   };
 
   const acceptTeacherInvite = async (payload: TeacherInviteSignupPayload) => {
-    if (!isSupabaseConfigured) {
-      return { error: 'Supabase is not configured.' };
-    }
+    if (!isSupabaseConfigured) return { error: 'Supabase is not configured.' };
+    const strength = evaluatePasswordStrength(payload.password, settings?.password_min_length ?? 12);
+    if (!strength.valid) return { error: strength.feedback };
 
     const { data, error } = await supabase.auth.signUp({
       email: payload.email.trim().toLowerCase(),
       password: payload.password,
       options: {
         emailRedirectTo: `${window.location.origin}/invite/teacher?token=${encodeURIComponent(payload.token)}`,
-        data: {
-          full_name: payload.fullName.trim(),
-          requested_role: 'teacher',
-        },
+        data: { full_name: payload.fullName.trim(), requested_role: 'teacher' },
       },
     });
-
-    if (error) {
-      return { error: mapFriendlyAuthError(error.message) };
-    }
-
+    if (error) return { error: error.message };
     if (data.user && data.session) {
       const { error: rpcErr } = await supabase.rpc('accept_teacher_invitation', { p_token: payload.token });
       if (rpcErr) return { error: rpcErr.message };
-      await loadUserContext(data.user);
+      await refreshAuthData();
       return { error: null, requiresEmailVerification: false };
     }
-
     return { error: null, requiresEmailVerification: true };
   };
 
   const signOut = async () => {
     localStorage.setItem('attendify-manual-signout', '1');
+    await apiRequest('/api/auth/logout', { method: 'POST', body: {} });
     if (isSupabaseConfigured) {
-      if (user) {
-        await recordLoginEvent(user.id, user.email ?? '', 'logout');
-      }
-      await supabase.auth.signOut();
+      await supabase.auth.signOut().catch(() => undefined);
     }
+    setCsrfToken(null);
+    clearSensitiveBrowserState();
     setSession(null);
     setUser(null);
     setProfile(null);
     setTeacher(null);
     setStudent(null);
+    setApplication(null);
     setHodDepartments([]);
     setParentLinks([]);
     setMfaFactorIdRequired(null);
+    setEmailChallengeRequired(null);
+    setAalLevel('aal1');
+    setHasVerifiedMfa(false);
   };
 
-  const sendPasswordReset = async (email: string) => {
-    if (!isSupabaseConfigured) {
-      return { error: 'Supabase is not configured.' };
-    }
-    const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
-      redirectTo: `${window.location.origin}/reset-password`,
+  const revokeOtherSessions = async () => {
+    const res = await apiRequest('/api/auth/revoke-others', { method: 'POST', body: {} });
+    if (!res.ok) return { error: res.error ?? 'Failed to revoke sessions.' };
+    return { error: null };
+  };
+
+  const sendPasswordReset = async (email: string, turnstileToken?: string) => {
+    const res = await apiRequest<{ challengeId?: string; maskedEmail?: string }>('/api/auth/recovery/start', {
+      method: 'POST',
+      body: { email: email.trim().toLowerCase(), turnstileToken },
     });
-    return { error: error ? mapFriendlyAuthError(error.message) : null };
+    if (!res.ok) return { error: res.error ?? 'Unable to send recovery code.' };
+    return { error: null, challengeId: res.data?.challengeId, maskedEmail: res.data?.maskedEmail };
+  };
+
+  const verifyRecoveryOtp = async (challengeId: string, email: string, otp: string) => {
+    const res = await apiRequest<{ recoveryToken?: string }>('/api/auth/recovery/verify-otp', {
+      method: 'POST',
+      body: { challengeId, email: email.trim().toLowerCase(), otp: otp.trim() },
+    });
+    if (!res.ok) return { error: res.error ?? 'Invalid recovery code.' };
+    return { error: null, recoveryToken: res.data?.recoveryToken };
+  };
+
+  const completeRecoveryReset = async (email: string, recoveryToken: string, newPassword: string) => {
+    const res = await apiRequest('/api/auth/recovery/reset', {
+      method: 'POST',
+      body: { email: email.trim().toLowerCase(), recoveryToken, newPassword },
+    });
+    if (!res.ok) return { error: res.error ?? 'Unable to update password.' };
+    return { error: null };
   };
 
   const updatePassword = async (newPassword: string) => {
-    if (!isSupabaseConfigured) {
-      return { error: 'Supabase is not configured.' };
-    }
-    const { error } = await supabase.auth.updateUser({ password: newPassword });
-    if (!error && user) {
-      await supabase.from('profiles').update({ must_change_password: false }).eq('id', user.id);
-      await recordLoginEvent(user.id, user.email ?? '', 'password_reset');
-      await loadUserContext(user);
-    }
-    return { error: error ? mapFriendlyAuthError(error.message) : null };
+    const res = await apiRequest('/api/auth/password/change', {
+      method: 'POST',
+      body: { newPassword },
+    });
+    if (!res.ok) return { error: res.error ?? 'Unable to update password.' };
+    await refreshAuthData();
+    return { error: null };
+  };
+
+  const setupMfaFactor = async () => {
+    const res = await apiRequest<{ otpauthUri?: string; secretManual?: string }>('/api/auth/mfa/setup', {
+      method: 'POST',
+      body: {},
+    });
+    if (!res.ok) return { error: res.error ?? 'Unable to initialize authenticator setup.' };
+    return { error: null, otpauthUri: res.data?.otpauthUri, secretManual: res.data?.secretManual };
+  };
+
+  const confirmMfaFactor = async (code: string) => {
+    const res = await apiRequest<{ recoveryCodes?: string[] }>('/api/auth/mfa/confirm-enroll', {
+      method: 'POST',
+      body: { code: code.trim() },
+    });
+    if (!res.ok) return { error: res.error ?? 'Invalid authenticator verification code.' };
+    await refreshAuthData();
+    return { error: null, recoveryCodes: res.data?.recoveryCodes };
   };
 
   return (
@@ -447,19 +565,34 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         profile,
         teacher,
         student,
+        application,
         hodDepartments,
         parentLinks,
         settings,
         loading,
         sessionExpired,
         mfaFactorIdRequired,
+        emailChallengeRequired,
+        aalLevel,
+        hasVerifiedMfa,
+        loginCaptchaRequired,
         signIn,
         verifyMfaLogin,
+        verifyLoginEmailOtp,
+        startStudentOtpSignup,
+        verifyStudentSignupOtp,
+        completeStudentSignupPassword,
+        resendStudentOtp,
         signUpStudent,
         acceptTeacherInvite,
         signOut,
+        revokeOtherSessions,
         sendPasswordReset,
+        verifyRecoveryOtp,
+        completeRecoveryReset,
         updatePassword,
+        setupMfaFactor,
+        confirmMfaFactor,
         refreshAuthData,
         clearSessionExpired: () => setSessionExpired(false),
       }}

@@ -1,48 +1,68 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, CheckCircle2, Eye, EyeOff, Lock, Mail, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Eye, EyeOff, Lock, Mail, MailCheck, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { BrandLogo } from '../../components/ui/BrandLogo';
 import { ConnectivityBanner } from '../../components/ui/ConnectivityBanner';
+import { TurnstileWidget } from '../../components/ui/TurnstileWidget';
+import { OtpSixDigitInput } from '../../components/auth/OtpAndPasswordWidgets';
 import { getDashboardPathForRole } from '../../components/routes/ProtectedRoute';
 
 export function LoginPage() {
-  const { signIn, verifyMfaLogin, mfaFactorIdRequired, user, profile, sessionExpired, clearSessionExpired } = useAuth();
+  const {
+    signIn,
+    verifyMfaLogin,
+    verifyLoginEmailOtp,
+    mfaFactorIdRequired,
+    emailChallengeRequired,
+    loginCaptchaRequired,
+    user,
+    profile,
+    sessionExpired,
+    clearSessionExpired,
+  } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [mfaCode, setMfaCode] = useState('');
+  const [emailOtpCode, setEmailOtpCode] = useState('');
   const [rememberMe, setRememberMe] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
+  const [turnstileToken, setTurnstileToken] = useState<string | undefined>(undefined);
+  const [turnstileResetSignal, setTurnstileResetSignal] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
-  useEffect(() => {
-    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-    const searchParams = new URLSearchParams(window.location.search);
-    const errDesc = hashParams.get('error_description') || searchParams.get('error_description');
-    const authType = hashParams.get('type') || searchParams.get('type');
-    if (errDesc) {
-      setErrorMsg(decodeURIComponent(errDesc.replace(/\+/g, ' ')));
-    } else if (authType === 'signup' || authType === 'email') {
-      setInfoMsg('Your email address is verified. Sign in below to access your account.');
-    }
-  }, []);
+  const routeByStatusAndRole = useCallback(
+    (role?: string, status?: string) => {
+      if (status && status !== 'active') {
+        if (['suspended', 'inactive', 'disabled', 'rejected'].includes(status)) {
+          return '/account/restricted';
+        }
+        return '/account/pending';
+      }
+      return getDashboardPathForRole(role as Parameters<typeof getDashboardPathForRole>[0]);
+    },
+    []
+  );
 
   useEffect(() => {
-    if (user && profile) {
-      navigate(getDashboardPathForRole(profile.role), { replace: true });
+    if (user && profile && !mfaFactorIdRequired && !emailChallengeRequired) {
+      navigate(routeByStatusAndRole(profile.role, profile.status), { replace: true });
     }
-  }, [user, profile, navigate]);
+  }, [user, profile, mfaFactorIdRequired, emailChallengeRequired, navigate, routeByStatusAndRole]);
+
+  const handleTurnstileVerify = useCallback((token: string) => setTurnstileToken(token), []);
+  const handleTurnstileExpire = useCallback(() => setTurnstileToken(undefined), []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    clearSessionExpired();
+    clearSessionExpired?.();
 
     if (!email.trim() || !password) {
       setErrorMsg('Please enter both your email address and password.');
@@ -50,35 +70,63 @@ export function LoginPage() {
     }
 
     setSubmitting(true);
-    const { error, role, mfaRequired } = await signIn(email, password, rememberMe);
+    const res = await signIn(email, password, rememberMe, turnstileToken);
     setSubmitting(false);
+    setTurnstileResetSignal((c) => c + 1);
+    setTurnstileToken(undefined);
 
-    if (error) {
-      setErrorMsg(error);
+    if (res.error) {
+      setErrorMsg(res.error);
+      if (res.accountStatus === 'suspended') {
+        navigate('/account/restricted');
+      }
       return;
     }
 
-    if (mfaRequired) {
-      setInfoMsg('Two-factor authentication is enabled. Enter the 6-digit code from your authenticator app.');
+    if (res.mfaRequired) {
+      setInfoMsg('Enter the 6-digit code from your authenticator app or a single-use recovery code.');
+      return;
+    }
+
+    if (res.emailChallengeRequired) {
+      setInfoMsg(`Verification code sent to ${res.emailChallengeRequired.maskedEmail}.`);
       return;
     }
 
     showToast('Welcome back', { variant: 'success' });
-    navigate(getDashboardPathForRole(role), { replace: true });
+    navigate(routeByStatusAndRole(res.role, res.accountStatus), { replace: true });
   };
 
   const handleMfaSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setSubmitting(true);
-    const { error, role } = await verifyMfaLogin(mfaCode);
+    const res = await verifyMfaLogin(mfaCode);
     setSubmitting(false);
-    if (error) {
-      setErrorMsg(error);
+    if (res.error) {
+      setErrorMsg(res.error);
+      return;
+    }
+    if (res.emailChallengeRequired) {
+      setInfoMsg(`Security verification sent to ${res.emailChallengeRequired.maskedEmail}.`);
       return;
     }
     showToast('Two-factor verification passed', { variant: 'success' });
-    navigate(getDashboardPathForRole(role), { replace: true });
+    navigate(getDashboardPathForRole(res.role), { replace: true });
+  };
+
+  const handleEmailChallengeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setSubmitting(true);
+    const res = await verifyLoginEmailOtp(emailOtpCode);
+    setSubmitting(false);
+    if (res.error) {
+      setErrorMsg(res.error);
+      return;
+    }
+    showToast('Device verified', { variant: 'success' });
+    navigate(getDashboardPathForRole(res.role), { replace: true });
   };
 
   return (
@@ -86,7 +134,6 @@ export function LoginPage() {
       <ConnectivityBanner />
 
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-2">
-        {/* Desktop Split-Screen Left Showcase (Hidden on mobile for instant reachability) */}
         <div className="hidden lg:flex flex-col justify-between p-12 bg-[#0F172A] dark:bg-[#18181B] text-white border-r border-slate-800 dark:border-[#3F3F46]">
           <div className="flex items-center justify-between">
             <Link to="/" className="inline-flex items-center gap-2.5">
@@ -106,21 +153,20 @@ export function LoginPage() {
           <div className="max-w-md space-y-6">
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-500/15 border border-indigo-400/30 text-[#818CF8] text-xs font-medium">
               <ShieldCheck className="w-3.5 h-3.5" />
-              Role-Verified Institutional Access
+              Independent Argon2id &amp; HttpOnly Cookie Security
             </div>
             <h2 className="font-display text-3xl font-bold leading-tight">
               Attendance, intelligently simplified.
             </h2>
             <p className="text-sm text-slate-300 leading-relaxed">
-              Sign in once with your institutional email and password. Attendify automatically routes you to your authorized academic workspace.
+              Sign in once with your institutional email and password. Attendify verifies your credentials, account status, device trust, and authorized role automatically.
             </p>
 
-            {/* Subtle connected education preview card */}
             <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-5 space-y-4">
               <div className="flex items-center justify-between text-xs">
                 <span className="text-slate-400 font-medium">Sample Academic Snapshot</span>
                 <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 font-semibold">
-                  Live Sync
+                  Protected Workspace
                 </span>
               </div>
               <div className="grid grid-cols-3 gap-3 text-center">
@@ -139,7 +185,7 @@ export function LoginPage() {
               </div>
               <div className="flex items-center gap-2 text-xs text-slate-300">
                 <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span>Encrypted session with PostgreSQL Row-Level Security</span>
+                <span>Argon2id + TOTP MFA + Brevo Verification</span>
               </div>
             </div>
           </div>
@@ -149,10 +195,8 @@ export function LoginPage() {
           </p>
         </div>
 
-        {/* Right Section: Clean Universal Login Form */}
         <div className="flex flex-col justify-center items-center p-5 sm:p-10">
           <div className="w-full max-w-md space-y-6">
-            {/* Compact Mobile Header */}
             <div className="flex lg:hidden items-center justify-between">
               <Link
                 to="/"
@@ -203,92 +247,110 @@ export function LoginPage() {
 
               {mfaFactorIdRequired ? (
                 <form onSubmit={handleMfaSubmit} className="space-y-4">
-                  <div>
-                    <label htmlFor="mfa-code" className="block text-xs font-semibold mb-1.5">
-                      6-Digit Authenticator Code
-                    </label>
-                    <input
-                      id="mfa-code"
-                      type="text"
-                      inputMode="numeric"
-                      required
-                      maxLength={6}
-                      value={mfaCode}
-                      onChange={(e) => setMfaCode(e.target.value)}
-                      placeholder="123456"
-                      className="input-field font-mono text-center text-lg tracking-widest"
-                    />
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#4F46E5]">
+                    <ShieldCheck className="w-4 h-4" />
+                    Authenticator App or Recovery Code
                   </div>
-                  <button type="submit" disabled={submitting} className="btn-primary w-full">
+                  <input
+                    type="text"
+                    required
+                    value={mfaCode}
+                    onChange={(e) => setMfaCode(e.target.value)}
+                    placeholder="123456 or XXXX-XXXX"
+                    className="input-field font-mono text-center text-lg tracking-widest"
+                  />
+                  <button type="submit" disabled={submitting || !mfaCode.trim()} className="btn-primary w-full">
                     {submitting ? 'Verifying...' : 'Verify & Sign In'}
+                  </button>
+                </form>
+              ) : emailChallengeRequired ? (
+                <form onSubmit={handleEmailChallengeSubmit} className="space-y-4">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#4F46E5]">
+                    <MailCheck className="w-4 h-4" />
+                    Verify Your Sign-In
+                  </div>
+                  <p className="text-xs text-[#64748B] dark:text-[#A1A1AA]">
+                    Enter the 6-digit verification code sent via Brevo to <strong>{emailChallengeRequired.maskedEmail}</strong>.
+                  </p>
+                  <OtpSixDigitInput value={emailOtpCode} onChange={setEmailOtpCode} disabled={submitting} autoFocus />
+                  <button type="submit" disabled={submitting || emailOtpCode.length < 6} className="btn-primary w-full">
+                    {submitting ? 'Verifying Device...' : 'Verify Device & Continue'}
                   </button>
                 </form>
               ) : (
                 <form onSubmit={handleSubmit} className="space-y-4">
-                <div>
-                  <label htmlFor="login-email" className="block text-xs font-semibold mb-1.5">
-                    Email Address
-                  </label>
-                  <div className="relative">
-                    <Mail className="w-4 h-4 text-[#64748B] dark:text-[#A1A1AA] absolute left-3.5 top-3.5" />
-                    <input
-                      id="login-email"
-                      type="email"
-                      inputMode="email"
-                      required
-                      autoComplete="email"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      placeholder="you@institution.edu"
-                      className="input-field pl-10"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label htmlFor="login-password" className="block text-xs font-semibold">
-                      Password
+                  <div>
+                    <label htmlFor="login-email" className="block text-xs font-semibold mb-1.5">
+                      Email Address
                     </label>
-                    <Link
-                      to="/forgot-password"
-                      className="text-xs font-medium text-[#4F46E5] dark:text-[#818CF8] hover:underline"
-                    >
-                      Forgot password?
-                    </Link>
+                    <div className="relative">
+                      <Mail className="w-4 h-4 text-[#64748B] dark:text-[#A1A1AA] absolute left-3.5 top-3.5" />
+                      <input
+                        id="login-email"
+                        type="email"
+                        inputMode="email"
+                        required
+                        autoComplete="email"
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        placeholder="you@institution.edu"
+                        className="input-field pl-10"
+                      />
+                    </div>
                   </div>
-                  <div className="relative">
-                    <Lock className="w-4 h-4 text-[#64748B] dark:text-[#A1A1AA] absolute left-3.5 top-3.5" />
-                    <input
-                      id="login-password"
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      autoComplete="current-password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Enter your password"
-                      className="input-field pl-10 pr-11"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword((p) => !p)}
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-2.5 top-1.5 p-2 rounded-lg text-[#64748B] dark:text-[#A1A1AA] hover:text-[#0F172A] dark:hover:text-white"
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
 
-                <label className="flex items-center gap-2.5 text-xs text-[#64748B] dark:text-[#A1A1AA] cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={rememberMe}
-                    onChange={(e) => setRememberMe(e.target.checked)}
-                    className="w-4 h-4 rounded accent-[#4F46E5]"
-                  />
-                  <span>Remember me on this device</span>
-                </label>
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label htmlFor="login-password" className="block text-xs font-semibold">
+                        Password
+                      </label>
+                      <Link
+                        to="/forgot-password"
+                        className="text-xs font-medium text-[#4F46E5] dark:text-[#818CF8] hover:underline"
+                      >
+                        Forgot password?
+                      </Link>
+                    </div>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-[#64748B] dark:text-[#A1A1AA] absolute left-3.5 top-3.5" />
+                      <input
+                        id="login-password"
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        autoComplete="current-password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Enter your password"
+                        className="input-field pl-10 pr-11"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((p) => !p)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1.5 p-2 rounded-lg text-[#64748B] dark:text-[#A1A1AA] hover:text-[#0F172A] dark:hover:text-white"
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {loginCaptchaRequired && (
+                    <TurnstileWidget
+                      onVerify={handleTurnstileVerify}
+                      onExpire={handleTurnstileExpire}
+                      resetSignal={turnstileResetSignal}
+                    />
+                  )}
+
+                  <label className="flex items-center gap-2.5 text-xs text-[#64748B] dark:text-[#A1A1AA] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={rememberMe}
+                      onChange={(e) => setRememberMe(e.target.checked)}
+                      className="w-4 h-4 rounded accent-[#4F46E5]"
+                    />
+                    <span>Remember me on this device</span>
+                  </label>
 
                   <button type="submit" disabled={submitting} className="btn-primary w-full">
                     {submitting ? 'Signing in...' : 'Sign In'}

@@ -45,6 +45,9 @@ const ROLE_PAGES: Record<UserRole, PaletteItem[]> = {
   ],
   admin: [
     { id: 'a-dash', label: 'Admin Control Center', subtitle: 'Institutional overview', to: '/admin/dashboard', category: 'Pages' },
+    { id: 'a-sec', label: 'Security Center', subtitle: 'Audit logs, MFA & Brevo health', to: '/admin/security-center', category: 'Security' },
+    { id: 'a-mail', label: 'Brevo Email Studio & Quota', subtitle: 'Template previews & daily send limits', to: '/admin/email-center', category: 'Security' },
+    { id: 'a-reg', label: 'Pending Student Registrations', subtitle: 'Verify email & PRN approvals', to: '/admin/registrations', category: 'Admin' },
     { id: 'a-st', label: 'Manage Students', subtitle: 'Verify accounts & CSV import', to: '/admin/students', category: 'Admin' },
     { id: 'a-t', label: 'Manage Teachers & Invitations', subtitle: 'Invite & approve faculty', to: '/admin/teachers', category: 'Admin' },
     { id: 'a-sub', label: 'Manage Subjects', subtitle: 'Subject codes & planned lectures', to: '/admin/subjects', category: 'Admin' },

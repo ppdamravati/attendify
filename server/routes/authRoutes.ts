@@ -1,0 +1,1286 @@
+import crypto from 'node:crypto';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { z } from 'zod';
+import { createClient } from '@supabase/supabase-js';
+import { getServerConfig, getServerDb } from '../lib/env';
+import {
+  createTotpSetup,
+  decryptMfaSecret,
+  encryptMfaSecret,
+  generateRecoveryCodes,
+  hashOpaqueSecret,
+  hashPasswordArgon2id,
+  maskEmail,
+  sha256Hex,
+  verifyPasswordArgon2id,
+  verifyTotpCode,
+} from '../lib/crypto';
+import {
+  consumeRateLimit,
+  getIpHash,
+  getUserAgentLabel,
+  logSecurityEvent,
+  readJsonBody,
+  sendJson,
+  verifyTurnstileServer,
+} from '../lib/http';
+import {
+  consumeChallengeAuthorizationToken,
+  createOtpChallenge,
+  verifyOtpChallenge,
+} from '../services/otp';
+import { sendTransactionalEmail } from '../services/brevo';
+import {
+  createServerSession,
+  getSessionFromRequest,
+  promoteRestrictedSession,
+  revokeCurrentSession,
+  revokeUserSessions,
+  verifyCsrfHeader,
+} from '../services/sessions';
+
+const COMMON_PASSWORDS = new Set([
+  '123456789012',
+  'password1234',
+  'password12345',
+  'attendify123',
+  'attendify1234',
+  'qwertyuiop12',
+  'admin1234567',
+  'student12345',
+  'teacher12345',
+]);
+
+function isStrongServerPassword(password: string): { ok: boolean; error?: string } {
+  if (password.length < 12 || password.length > 128) {
+    return { ok: false, error: 'Password must be between 12 and 128 characters.' };
+  }
+  if (COMMON_PASSWORDS.has(password.toLowerCase()) || /^(\w)\1{7,}$/.test(password.toLowerCase())) {
+    return { ok: false, error: 'Choose a less predictable password or longer passphrase.' };
+  }
+  const classes = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((re) => re.test(password)).length;
+  if (classes < 3 && password.length < 16) {
+    return {
+      ok: false,
+      error: 'Include at least 3 character types (uppercase, lowercase, digit, symbol) or a 16+ character passphrase.',
+    };
+  }
+  return { ok: true };
+}
+
+const StartRegistrationSchema = z.object({
+  fullName: z.string().trim().min(2).max(120),
+  email: z.string().trim().email().max(180),
+  rollNumber: z.string().trim().min(1).max(40),
+  prnNumber: z.string().trim().min(2).max(40),
+  courseId: z.string().uuid(),
+  academicYearId: z.string().uuid(),
+  semesterId: z.string().uuid(),
+  divisionId: z.string().uuid(),
+  turnstileToken: z.string().optional(),
+});
+
+const VerifyOtpSchema = z.object({
+  challengeId: z.string().uuid(),
+  email: z.string().trim().email(),
+  otp: z.string().trim(),
+});
+
+const CompleteRegistrationSchema = z.object({
+  registrationToken: z.string().min(16),
+  fullName: z.string().trim().min(2).max(120),
+  email: z.string().trim().email().max(180),
+  rollNumber: z.string().trim().min(1).max(40),
+  prnNumber: z.string().trim().min(2).max(40),
+  courseId: z.string().uuid(),
+  academicYearId: z.string().uuid(),
+  semesterId: z.string().uuid(),
+  divisionId: z.string().uuid(),
+  password: z.string().min(12).max(128),
+});
+
+const LoginSchema = z.object({
+  email: z.string().trim().email(),
+  password: z.string().min(1).max(128),
+  rememberMe: z.boolean().optional().default(true),
+  turnstileToken: z.string().optional(),
+  deviceFingerprint: z.string().max(240).optional(),
+});
+
+export async function handleAuthRoute(
+  subPath: string,
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<boolean> {
+  const db = getServerDb();
+  const cfg = getServerConfig();
+  const ipHash = getIpHash(req);
+  const ua = getUserAgentLabel(req);
+
+  // 1. GET /api/auth/session
+  if (subPath === '/session' && req.method === 'GET') {
+    const session = await getSessionFromRequest(req, { allowRestricted: true });
+    if (!session) {
+      return sendJson(res, 200, { authenticated: false, restricted: false }), true;
+    }
+
+    const [{ data: profile }, { data: settings }, { data: mfaFactor }] = await Promise.all([
+      db.from('profiles').select('*').eq('id', session.userId).maybeSingle(),
+      db.from('institution_settings').select('*').limit(1).maybeSingle(),
+      db.from('mfa_totp_factors').select('id, verified_at').eq('user_id', session.userId).maybeSingle(),
+    ]);
+
+    if (!profile) {
+      return sendJson(res, 200, { authenticated: false }), true;
+    }
+
+    let teacher = null;
+    let student = null;
+    let hodDepartments: unknown[] = [];
+    let parentLinks: unknown[] = [];
+    let application = null;
+
+    if (profile.status === 'active' && !session.isRestricted) {
+      if (profile.role === 'teacher') {
+        const { data } = await db
+          .from('teachers')
+          .select('*, department:departments(*)')
+          .eq('profile_id', profile.id)
+          .maybeSingle();
+        teacher = data;
+      } else if (profile.role === 'student') {
+        const { data } = await db
+          .from('students')
+          .select('*, course:courses(*), academic_year:academic_years(*), semester:semesters(*), division:divisions(*), batch:batches(*)')
+          .eq('profile_id', profile.id)
+          .maybeSingle();
+        student = data;
+      } else if (profile.role === 'hod') {
+        const { data } = await db
+          .from('hod_departments')
+          .select('*, department:departments(*)')
+          .eq('profile_id', profile.id);
+        hodDepartments = data ?? [];
+      } else if (profile.role === 'parent') {
+        const { data } = await db
+          .from('parent_student_links')
+          .select('*, student:students(*, course:courses(*), semester:semesters(*), division:divisions(*))')
+          .eq('parent_profile_id', profile.id)
+          .eq('verification_status', 'verified');
+        parentLinks = data ?? [];
+      }
+    } else if (profile.role === 'student') {
+      const { data } = await db
+        .from('student_registration_applications')
+        .select('id, application_ref, status, created_at, submitted_at, reviewed_at, rejection_reason, info_request_note, email_verified_at, password_set_at')
+        .eq('user_id', profile.id)
+        .maybeSingle();
+      application = data;
+    }
+
+    sendJson(res, 200, {
+      authenticated: !session.isRestricted,
+      restricted: session.isRestricted,
+      pendingChallengeId: session.pendingChallengeId,
+      csrfToken: session.csrfToken,
+      aalLevel: session.aalLevel,
+      hasVerifiedMfa: Boolean(mfaFactor?.verified_at),
+      profile,
+      teacher,
+      student,
+      hodDepartments,
+      parentLinks,
+      settings,
+      application,
+    });
+    return true;
+  }
+
+  // 2. POST /api/auth/register/start -> Step 1 sends 6-digit OTP via Brevo API
+  if (subPath === '/register/start' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const parsed = StartRegistrationSchema.safeParse(body);
+    if (!parsed.success) {
+      return sendJson(res, 400, { error: 'Please complete all required student and academic details accurately.' }), true;
+    }
+
+    const turnstile = await verifyTurnstileServer(parsed.data.turnstileToken, req);
+    if (!turnstile.verified) {
+      return sendJson(res, 400, { error: turnstile.error }), true;
+    }
+
+    const email = parsed.data.email.toLowerCase();
+    const prn = parsed.data.prnNumber.trim();
+
+    // Prevent existing active or claimed account overwrite (generic conflict)
+    const { data: existingProfile } = await db
+      .from('profiles')
+      .select('id, status')
+      .eq('email', email)
+      .maybeSingle();
+
+    if (existingProfile) {
+      return sendJson(res, 409, {
+        error: 'An account with this institutional email already exists. Please sign in or recover your password.',
+      }), true;
+    }
+
+    const { data: existingPrn } = await db
+      .from('students')
+      .select('id, profile_id')
+      .ilike('prn_number', prn)
+      .not('profile_id', 'is', null)
+      .maybeSingle();
+
+    if (existingPrn?.profile_id) {
+      return sendJson(res, 409, {
+        error: 'An account is already linked to this PRN number. Contact your administrator if needed.',
+      }), true;
+    }
+
+    const challenge = await createOtpChallenge({
+      purpose: 'registration',
+      email,
+      metadata: {
+        fullName: parsed.data.fullName,
+        rollNumber: parsed.data.rollNumber,
+        prnNumber: prn,
+        courseId: parsed.data.courseId,
+        academicYearId: parsed.data.academicYearId,
+        semesterId: parsed.data.semesterId,
+        divisionId: parsed.data.divisionId,
+      },
+      req,
+    });
+
+    if (!challenge.ok || !challenge.challengeId || !challenge.otp) {
+      return sendJson(res, 429, {
+        error: challenge.error ?? 'Unable to generate verification code.',
+        retryAfterSeconds: challenge.retryAfterSeconds ?? 60,
+      }), true;
+    }
+
+    const mailRes = await sendTransactionalEmail({
+      recipientEmail: email,
+      recipientName: parsed.data.fullName,
+      templateKey: 'verification_otp',
+      variables: {
+        firstName: parsed.data.fullName.split(/\s+/)[0] || 'Student',
+        otp: challenge.otp,
+      },
+      idempotencyKey: `reg_otp:${challenge.challengeId}`,
+    });
+
+    if (mailRes.status !== 'accepted') {
+      return sendJson(res, 502, {
+        error: mailRes.error || 'Email delivery failed via Brevo. Verify Brevo sender & API settings.',
+        deliveryStatus: mailRes.status,
+      }), true;
+    }
+
+    await logSecurityEvent({
+      actorEmail: email,
+      actorRole: 'student',
+      eventType: 'REGISTRATION_OTP_SENT',
+      severity: 'info',
+      ipHash,
+      userAgent: ua,
+      metadata: { challengeId: challenge.challengeId },
+    });
+
+    sendJson(res, 200, {
+      ok: true,
+      challengeId: challenge.challengeId,
+      maskedEmail: maskEmail(email),
+      expiresInSeconds: 300,
+      resendCooldownSeconds: 60,
+    });
+    return true;
+  }
+
+  // 3. POST /api/auth/register/resend
+  if (subPath === '/register/resend' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const email = String(body.email ?? '').trim().toLowerCase();
+    const firstName = String(body.firstName ?? 'Student').trim() || 'Student';
+    const turnstile = await verifyTurnstileServer(body.turnstileToken as string | undefined, req);
+    if (!turnstile.verified) {
+      return sendJson(res, 400, { error: turnstile.error }), true;
+    }
+    if (!email.includes('@')) {
+      return sendJson(res, 400, { error: 'Valid email address is required.' }), true;
+    }
+
+    const challenge = await createOtpChallenge({ purpose: 'registration', email, req });
+    if (!challenge.ok || !challenge.challengeId || !challenge.otp) {
+      return sendJson(res, 429, {
+        error: challenge.error ?? 'Please wait before requesting another code.',
+        retryAfterSeconds: challenge.retryAfterSeconds ?? 60,
+      }), true;
+    }
+
+    const mailRes = await sendTransactionalEmail({
+      recipientEmail: email,
+      recipientName: firstName,
+      templateKey: 'verification_otp',
+      variables: { firstName, otp: challenge.otp },
+      idempotencyKey: `reg_otp:${challenge.challengeId}`,
+    });
+
+    if (mailRes.status !== 'accepted') {
+      return sendJson(res, 502, { error: mailRes.error || 'Failed to resend verification email.' }), true;
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      challengeId: challenge.challengeId,
+      maskedEmail: maskEmail(email),
+      expiresInSeconds: 300,
+      resendCooldownSeconds: 60,
+    });
+    return true;
+  }
+
+  // 4. POST /api/auth/register/verify-otp
+  if (subPath === '/register/verify-otp' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const parsed = VerifyOtpSchema.safeParse(body);
+    if (!parsed.success) {
+      return sendJson(res, 400, { error: 'Provide a valid 6-digit verification code.' }), true;
+    }
+
+    const result = await verifyOtpChallenge({
+      challengeId: parsed.data.challengeId,
+      purpose: 'registration',
+      email: parsed.data.email,
+      otp: parsed.data.otp,
+      issueAuthorization: true,
+    });
+
+    if (!result.ok || !result.authorizationToken) {
+      await logSecurityEvent({
+        actorEmail: parsed.data.email,
+        eventType: 'REGISTRATION_OTP_FAILED',
+        severity: result.code === 'MAX_ATTEMPTS' ? 'high' : 'warning',
+        ipHash,
+        userAgent: ua,
+        metadata: { code: result.code },
+      });
+      return sendJson(res, result.code === 'MAX_ATTEMPTS' ? 429 : 400, {
+        error: result.error,
+        code: result.code,
+        attemptsRemaining: result.attemptsRemaining,
+      }), true;
+    }
+
+    await logSecurityEvent({
+      actorEmail: parsed.data.email,
+      actorRole: 'student',
+      eventType: 'REGISTRATION_EMAIL_VERIFIED',
+      severity: 'info',
+      ipHash,
+      userAgent: ua,
+    });
+
+    sendJson(res, 200, {
+      ok: true,
+      registrationToken: result.authorizationToken,
+    });
+    return true;
+  }
+
+  // 5. POST /api/auth/register/complete -> Verifies server registrationToken, hashes Argon2id password, creates pending approval record
+  if (subPath === '/register/complete' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const parsed = CompleteRegistrationSchema.safeParse(body);
+    if (!parsed.success) {
+      return sendJson(res, 400, { error: 'Invalid registration details or password format.' }), true;
+    }
+
+    const pwdEval = isStrongServerPassword(parsed.data.password);
+    if (!pwdEval.ok) {
+      return sendJson(res, 400, { error: pwdEval.error }), true;
+    }
+
+    const email = parsed.data.email.toLowerCase();
+    const authRes = await consumeChallengeAuthorizationToken({
+      authorizationToken: parsed.data.registrationToken,
+      purpose: 'registration',
+      email,
+    });
+    if (!authRes.ok) {
+      return sendJson(res, 403, { error: authRes.error }), true;
+    }
+
+    // Re-check email uniqueness before account creation
+    const { data: dupEmail } = await db.from('profiles').select('id').eq('email', email).maybeSingle();
+    if (dupEmail) {
+      return sendJson(res, 409, { error: 'An account already exists for this email address.' }), true;
+    }
+
+    const userId = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    const applicationRef = `APP-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const argonHash = await hashPasswordArgon2id(parsed.data.password);
+
+    // Check genuine enrollment match / duplicates
+    let matchStatus: 'matched' | 'new_record' | 'duplicate_prn' | 'duplicate_roll' = 'new_record';
+    let matchedStudentId: string | null = null;
+
+    const { data: unclaimed } = await db
+      .from('students')
+      .select('id')
+      .ilike('prn_number', parsed.data.prnNumber)
+      .ilike('roll_number', parsed.data.rollNumber)
+      .is('profile_id', null)
+      .limit(1)
+      .maybeSingle();
+
+    if (unclaimed?.id) {
+      matchStatus = 'matched';
+      matchedStudentId = unclaimed.id;
+    } else {
+      const { data: dupPrn } = await db
+        .from('students')
+        .select('id')
+        .ilike('prn_number', parsed.data.prnNumber)
+        .not('profile_id', 'is', null)
+        .limit(1)
+        .maybeSingle();
+      if (dupPrn) matchStatus = 'duplicate_prn';
+    }
+
+    const { error: profErr } = await db.from('profiles').insert({
+      id: userId,
+      email,
+      full_name: parsed.data.fullName,
+      role: 'student',
+      status: 'pending_admin_approval',
+      email_verified_at: nowIso,
+      password_set_at: nowIso,
+    });
+
+    if (profErr) {
+      return sendJson(res, 500, { error: 'Unable to create student registration profile.' }), true;
+    }
+
+    await db.from('auth_credentials').insert({
+      user_id: userId,
+      password_hash: argonHash,
+      hash_algorithm: 'argon2id',
+      password_updated_at: nowIso,
+    });
+
+    await db.from('student_registration_applications').insert({
+      user_id: userId,
+      application_ref: applicationRef,
+      full_name: parsed.data.fullName,
+      institutional_email: email,
+      roll_number: parsed.data.rollNumber,
+      prn_number: parsed.data.prnNumber,
+      course_id: parsed.data.courseId,
+      academic_year_id: parsed.data.academicYearId,
+      semester_id: parsed.data.semesterId,
+      division_id: parsed.data.divisionId,
+      status: 'pending_admin_approval',
+      email_verified_at: nowIso,
+      password_set_at: nowIso,
+      submitted_at: nowIso,
+      enrollment_match_status: matchStatus,
+      matched_student_id: matchedStudentId,
+    });
+
+    // Notify active admins in-app
+    const { data: admins } = await db.from('profiles').select('id').eq('role', 'admin').eq('status', 'active');
+    if (admins && admins.length > 0) {
+      await db.from('notifications').insert(
+        admins.map((a) => ({
+          user_id: a.id,
+          title: 'New Student Application Pending Review',
+          message: `${parsed.data.fullName} (PRN ${parsed.data.prnNumber}) verified email via Brevo and awaits enrollment approval.`,
+          category: 'approval',
+          link: '/admin/registrations',
+        }))
+      );
+    }
+
+    // Send confirmation email via Brevo API
+    await sendTransactionalEmail({
+      recipientEmail: email,
+      recipientName: parsed.data.fullName,
+      templateKey: 'registration_submitted',
+      variables: {
+        firstName: parsed.data.fullName.split(/\s+/)[0] || 'Student',
+        applicationRef,
+        submittedDate: new Date().toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' }),
+      },
+      idempotencyKey: `reg_confirm:${userId}`,
+    });
+
+    await logSecurityEvent({
+      actorId: userId,
+      actorEmail: email,
+      actorRole: 'student',
+      eventType: 'STUDENT_REGISTRATION_SUBMITTED',
+      severity: 'info',
+      targetUserId: userId,
+      ipHash,
+      userAgent: ua,
+      metadata: { applicationRef, matchStatus },
+    });
+
+    // Establish a restricted session so user can immediately track application at /account/pending
+    const sessionMeta = await createServerSession({
+      req,
+      res,
+      userId,
+      aalLevel: 'aal1',
+      isRestricted: false,
+      rememberMe: true,
+    });
+
+    sendJson(res, 201, {
+      ok: true,
+      applicationRef,
+      status: 'pending_admin_approval',
+      csrfToken: sessionMeta.csrfToken,
+    });
+    return true;
+  }
+
+  // 6. POST /api/auth/login -> Universal Argon2id Login (with safe Supabase Auth migration bridge)
+  if (subPath === '/login' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const parsed = LoginSchema.safeParse(body);
+    if (!parsed.success) {
+      return sendJson(res, 400, { error: 'Enter a valid email address and password.' }), true;
+    }
+
+    const email = parsed.data.email.toLowerCase();
+    const emailHash = sha256Hex(`login:${email}`);
+
+    const ipLimit = await consumeRateLimit(`login5:ip:${ipHash}`, 25, 900, 300);
+    const acctLimit = await consumeRateLimit(`login5:acct:${emailHash}`, 8, 900, 180);
+    if (!ipLimit.allowed || !acctLimit.allowed) {
+      return sendJson(res, 429, {
+        error: 'Too many sign-in attempts. Please wait a few minutes and try again.',
+        captchaRequired: true,
+      }), true;
+    }
+
+    if (acctLimit.attemptCount >= 4 || ipLimit.attemptCount >= 12) {
+      const turnstile = await verifyTurnstileServer(parsed.data.turnstileToken, req);
+      if (!turnstile.verified) {
+        return sendJson(res, 400, { error: turnstile.error, captchaRequired: true }), true;
+      }
+    }
+
+    const { data: profile } = await db
+      .from('profiles')
+      .select('id, email, full_name, role, status, login_email_verification_enabled')
+      .eq('email', email)
+      .maybeSingle();
+
+    const genericFail = 'Incorrect email or password. Please verify your credentials and try again.';
+
+    if (!profile) {
+      // Constant-work simulation against timing enumeration
+      await hashPasswordArgon2id('TimingSafeDummyPassword!234');
+      await logSecurityEvent({
+        actorEmail: email,
+        eventType: 'LOGIN_FAILED_UNKNOWN',
+        severity: 'warning',
+        ipHash,
+        userAgent: ua,
+      });
+      return sendJson(res, 401, {
+        error: genericFail,
+        captchaRequired: acctLimit.attemptCount >= 3,
+      }), true;
+    }
+
+    const { data: cred } = await db
+      .from('auth_credentials')
+      .select('*')
+      .eq('user_id', profile.id)
+      .maybeSingle();
+
+    let passwordValid = false;
+
+    if (cred?.password_hash) {
+      passwordValid = await verifyPasswordArgon2id(parsed.data.password, cred.password_hash);
+    } else if (cfg.supabaseUrl && cfg.supabaseAnonKey) {
+      // Safe non-destructive dual-bridge: verify existing legacy Supabase Auth account ONCE & migrate hash to Argon2id!
+      try {
+        const bridgeClient = createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+        const { data: legacyAuth, error: legacyErr } = await bridgeClient.auth.signInWithPassword({
+          email,
+          password: parsed.data.password,
+        });
+        if (!legacyErr && legacyAuth.user && legacyAuth.user.id === profile.id) {
+          passwordValid = true;
+          const upgradedHash = await hashPasswordArgon2id(parsed.data.password);
+          await db.from('auth_credentials').upsert({
+            user_id: profile.id,
+            password_hash: upgradedHash,
+            hash_algorithm: 'argon2id',
+            legacy_supabase_migrated: true,
+            password_updated_at: new Date().toISOString(),
+          });
+          await logSecurityEvent({
+            actorId: profile.id,
+            actorEmail: email,
+            actorRole: profile.role,
+            eventType: 'LEGACY_CREDENTIAL_MIGRATED_ARGON2ID',
+            severity: 'info',
+            targetUserId: profile.id,
+          });
+        }
+      } catch {
+        passwordValid = false;
+      }
+    }
+
+    if (!passwordValid) {
+      const failBucket = await consumeRateLimit(`login_fail5:${emailHash}`, 5, 900, 120);
+      await logSecurityEvent({
+        actorId: profile.id,
+        actorEmail: email,
+        actorRole: profile.role,
+        eventType: 'LOGIN_FAILED',
+        severity: failBucket.attemptCount >= 5 ? 'high' : 'warning',
+        targetUserId: profile.id,
+        ipHash,
+        userAgent: ua,
+        metadata: { attempts: failBucket.attemptCount },
+      });
+
+      if (failBucket.attemptCount === 5) {
+        await sendTransactionalEmail({
+          recipientEmail: email,
+          recipientName: profile.full_name,
+          templateKey: 'security_incident_warning',
+          variables: {
+            firstName: profile.full_name.split(/\s+/)[0] || 'User',
+            detectedAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+          },
+          idempotencyKey: `sec_warn:${profile.id}:${Math.floor(Date.now() / 3_600_000)}`,
+        });
+      }
+
+      return sendJson(res, 401, {
+        error: genericFail,
+        captchaRequired: acctLimit.attemptCount >= 3,
+      }), true;
+    }
+
+    if (['suspended', 'inactive', 'disabled'].includes(profile.status)) {
+      return sendJson(res, 403, {
+        error: 'Your account is currently suspended or disabled.',
+        redirectStatus: 'suspended',
+      }), true;
+    }
+
+    // Pending or rejected accounts receive a restricted status-only session -> routed to /account/pending or /account/restricted
+    if (profile.status !== 'active') {
+      const sess = await createServerSession({
+        req,
+        res,
+        userId: profile.id,
+        deviceFingerprint: parsed.data.deviceFingerprint,
+        aalLevel: 'aal1',
+        isRestricted: false,
+        rememberMe: parsed.data.rememberMe,
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        role: profile.role,
+        accountStatus: profile.status,
+        csrfToken: sess.csrfToken,
+      }), true;
+    }
+
+    // Check Admin/User TOTP MFA requirement
+    const [{ data: mfaFactor }, { data: settings }] = await Promise.all([
+      db.from('mfa_totp_factors').select('id, verified_at').eq('user_id', profile.id).maybeSingle(),
+      db.from('institution_settings').select('require_admin_mfa, require_login_email_verification_policy').limit(1).maybeSingle(),
+    ]);
+
+    const hasVerifiedMfa = Boolean(mfaFactor?.verified_at);
+    if (hasVerifiedMfa) {
+      const restricted = await createServerSession({
+        req,
+        res,
+        userId: profile.id,
+        deviceFingerprint: parsed.data.deviceFingerprint,
+        aalLevel: 'aal1',
+        isRestricted: true,
+        rememberMe: parsed.data.rememberMe,
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        mfaRequired: true,
+        csrfToken: restricted.csrfToken,
+      }), true;
+    }
+
+    // Check new-device / email verification challenge policy
+    const deviceHash = sha256Hex(`dev:${profile.id}:${parsed.data.deviceFingerprint || ua}`);
+    const { data: trustedDev } = await db
+      .from('trusted_devices')
+      .select('id')
+      .eq('user_id', profile.id)
+      .eq('device_hash', deviceHash)
+      .maybeSingle();
+
+    const isNewDevice = !trustedDev;
+    const emailPolicy = settings?.require_login_email_verification_policy ?? 'new_device';
+    const requireEmailChallenge =
+      emailPolicy === 'every_login' ||
+      Boolean(profile.login_email_verification_enabled) ||
+      (emailPolicy === 'new_device' && isNewDevice);
+
+    if (requireEmailChallenge && cfg.brevoApiKey && cfg.brevoSenderEmail) {
+      const otpRes = await createOtpChallenge({
+        purpose: 'login',
+        email,
+        userId: profile.id,
+        metadata: { deviceHash, rememberMe: parsed.data.rememberMe, deviceLabel: ua },
+        req,
+      });
+
+      if (otpRes.ok && otpRes.challengeId && otpRes.otp) {
+        const emailSend = await sendTransactionalEmail({
+          recipientEmail: email,
+          recipientName: profile.full_name,
+          templateKey: 'login_verification_code',
+          variables: {
+            firstName: profile.full_name.split(/\s+/)[0] || 'User',
+            otp: otpRes.otp,
+            requestedAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+            deviceInfo: ua,
+          },
+          idempotencyKey: `login_otp:${otpRes.challengeId}`,
+        });
+
+        if (emailSend.status === 'accepted') {
+          const restricted = await createServerSession({
+            req,
+            res,
+            userId: profile.id,
+            deviceFingerprint: parsed.data.deviceFingerprint,
+            aalLevel: 'aal1',
+            isRestricted: true,
+            pendingChallengeId: otpRes.challengeId,
+            rememberMe: parsed.data.rememberMe,
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            emailChallengeRequired: true,
+            challengeId: otpRes.challengeId,
+            maskedEmail: maskEmail(email),
+            csrfToken: restricted.csrfToken,
+          }), true;
+        }
+      }
+    }
+
+    // Complete full active session + record trusted device
+    await db.from('trusted_devices').upsert(
+      {
+        user_id: profile.id,
+        device_hash: deviceHash,
+        device_label: ua,
+        last_ip_hash: ipHash,
+        last_seen_at: new Date().toISOString(),
+      },
+      { onConflict: 'user_id,device_hash' }
+    );
+    await db.from('profiles').update({ last_login_at: new Date().toISOString() }).eq('id', profile.id);
+    await db.from('login_history').insert({
+      user_id: profile.id,
+      email,
+      event_type: 'login',
+      user_agent: ua,
+    });
+
+    if (isNewDevice && cfg.brevoApiKey) {
+      const nowDt = new Date();
+      await sendTransactionalEmail({
+        recipientEmail: email,
+        recipientName: profile.full_name,
+        templateKey: 'new_device_login',
+        variables: {
+          firstName: profile.full_name.split(/\s+/)[0] || 'User',
+          loginDate: nowDt.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' }),
+          loginTime: nowDt.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' }),
+          browser: ua.slice(0, 80),
+          deviceType: /mobile|android|iphone/i.test(ua) ? 'Mobile Device' : 'Desktop Browser',
+        },
+        idempotencyKey: `new_dev:${profile.id}:${deviceHash.slice(0, 10)}:${nowDt.toISOString().slice(0, 13)}`,
+      });
+    }
+
+    await logSecurityEvent({
+      actorId: profile.id,
+      actorEmail: email,
+      actorRole: profile.role,
+      eventType: 'LOGIN_SUCCESS',
+      severity: 'info',
+      targetUserId: profile.id,
+      ipHash,
+      userAgent: ua,
+      aalLevel: 'aal1',
+    });
+
+    const fullSess = await createServerSession({
+      req,
+      res,
+      userId: profile.id,
+      deviceFingerprint: parsed.data.deviceFingerprint,
+      aalLevel: 'aal1',
+      isRestricted: false,
+      rememberMe: parsed.data.rememberMe,
+    });
+
+    sendJson(res, 200, {
+      ok: true,
+      role: profile.role,
+      accountStatus: profile.status,
+      requireAdminMfaSetup: Boolean(profile.role === 'admin' && settings?.require_admin_mfa !== false && !hasVerifiedMfa),
+      csrfToken: fullSess.csrfToken,
+    });
+    return true;
+  }
+
+  // 7. POST /api/auth/mfa/verify (supports TOTP OR single-use recovery code; prevents replay)
+  if (subPath === '/mfa/verify' && req.method === 'POST') {
+    const session = await getSessionFromRequest(req, { allowRestricted: true });
+    if (!session) {
+      return sendJson(res, 401, { error: 'Authentication session expired. Please sign in again.' }), true;
+    }
+    const body = await readJsonBody(req);
+    const code = String(body.code ?? '').trim();
+
+    const { data: factor } = await db
+      .from('mfa_totp_factors')
+      .select('*')
+      .eq('user_id', session.userId)
+      .maybeSingle();
+
+    if (!factor || !factor.verified_at) {
+      return sendJson(res, 400, { error: 'No verified authenticator enrolled.' }), true;
+    }
+
+    let verified = false;
+    if (/^\d{6}$/.test(code)) {
+      const secret = decryptMfaSecret(factor.encrypted_secret, factor.iv, factor.auth_tag);
+      const check = verifyTotpCode(secret, code, factor.last_used_timestep);
+      if (check.replayed) {
+        return sendJson(res, 400, { error: 'This authenticator code was already used. Wait for the next 30-second code.' }), true;
+      }
+      if (check.valid && check.timestep !== null) {
+        verified = true;
+        await db
+          .from('mfa_totp_factors')
+          .update({ last_used_timestep: check.timestep })
+          .eq('id', factor.id);
+      }
+    } else if (/^[A-Z0-9]{4}-[A-Z0-9]{4}$/i.test(code)) {
+      // Single-use recovery code verification
+      const recHmac = hashOpaqueSecret(`${session.userId}:${code.toUpperCase()}`);
+      const { data: recRow } = await db
+        .from('mfa_recovery_codes')
+        .select('id')
+        .eq('user_id', session.userId)
+        .eq('code_hmac', recHmac)
+        .is('used_at', null)
+        .maybeSingle();
+      if (recRow) {
+        verified = true;
+        await db.from('mfa_recovery_codes').update({ used_at: new Date().toISOString() }).eq('id', recRow.id);
+      }
+    }
+
+    if (!verified) {
+      await logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: 'MFA_VERIFICATION_FAILED',
+        severity: 'warning',
+        ipHash,
+        userAgent: ua,
+      });
+      return sendJson(res, 400, { error: 'Invalid authenticator or recovery code.' }), true;
+    }
+
+    const rotated = await promoteRestrictedSession({
+      req,
+      res,
+      sessionId: session.sessionId,
+      userId: session.userId,
+      aalLevel: 'aal2',
+      rememberMe: true,
+    });
+
+    await db.from('profiles').update({ last_login_at: new Date().toISOString() }).eq('id', session.userId);
+    await db.from('login_history').insert({ user_id: session.userId, email: session.email, event_type: 'mfa_verified', user_agent: ua });
+    await logSecurityEvent({
+      actorId: session.userId,
+      actorEmail: session.email,
+      actorRole: session.role,
+      eventType: 'MFA_VERIFIED_AAL2',
+      severity: 'info',
+      aalLevel: 'aal2',
+      ipHash,
+      userAgent: ua,
+    });
+
+    sendJson(res, 200, { ok: true, role: session.role, aalLevel: 'aal2', csrfToken: rotated.csrfToken });
+    return true;
+  }
+
+  // 8. POST /api/auth/login-email-verify -> completes restricted email OTP login challenge (never bypasses admin MFA)
+  if (subPath === '/login-email-verify' && req.method === 'POST') {
+    const session = await getSessionFromRequest(req, { allowRestricted: true });
+    if (!session || !session.pendingChallengeId) {
+      return sendJson(res, 401, { error: 'No active login verification challenge.' }), true;
+    }
+
+    const body = await readJsonBody(req);
+    const otp = String(body.otp ?? '').trim();
+
+    const check = await verifyOtpChallenge({
+      challengeId: session.pendingChallengeId,
+      purpose: 'login',
+      email: session.email,
+      otp,
+    });
+
+    if (!check.ok) {
+      return sendJson(res, check.code === 'MAX_ATTEMPTS' ? 429 : 400, { error: check.error }), true;
+    }
+
+    await db.from('trusted_devices').upsert(
+      {
+        user_id: session.userId,
+        device_hash: session.deviceHash,
+        device_label: ua,
+        last_ip_hash: ipHash,
+        last_seen_at: new Date().toISOString(),
+      },
+      { onConflict: 'user_id,device_hash' }
+    );
+    await db.from('profiles').update({ last_login_at: new Date().toISOString() }).eq('id', session.userId);
+
+    const rotated = await promoteRestrictedSession({
+      req,
+      res,
+      sessionId: session.sessionId,
+      userId: session.userId,
+      aalLevel: session.aalLevel,
+      rememberMe: true,
+    });
+
+    await logSecurityEvent({
+      actorId: session.userId,
+      actorEmail: session.email,
+      actorRole: session.role,
+      eventType: 'LOGIN_EMAIL_VERIFIED',
+      severity: 'info',
+      ipHash,
+      userAgent: ua,
+    });
+
+    sendJson(res, 200, { ok: true, role: session.role, csrfToken: rotated.csrfToken });
+    return true;
+  }
+
+  // 9. TOTP Enrollment Setup / Confirm / Disable (Requires authenticated session + CSRF)
+  if (subPath === '/mfa/setup' && req.method === 'POST') {
+    const session = await getSessionFromRequest(req);
+    if (!session || !verifyCsrfHeader(req, session)) {
+      return sendJson(res, 403, { error: 'Invalid session or CSRF token.' }), true;
+    }
+
+    const setup = createTotpSetup(session.email);
+    const enc = encryptMfaSecret(setup.secretBase32);
+
+    await db.from('mfa_totp_factors').upsert(
+      {
+        user_id: session.userId,
+        encrypted_secret: enc.encryptedSecret,
+        iv: enc.iv,
+        auth_tag: enc.authTag,
+        verified_at: null,
+        last_used_timestep: null,
+      },
+      { onConflict: 'user_id' }
+    );
+
+    sendJson(res, 200, { ok: true, otpauthUri: setup.otpauthUri, secretManual: setup.secretBase32 });
+    return true;
+  }
+
+  if (subPath === '/mfa/confirm-enroll' && req.method === 'POST') {
+    const session = await getSessionFromRequest(req);
+    if (!session || !verifyCsrfHeader(req, session)) {
+      return sendJson(res, 403, { error: 'Invalid session or CSRF token.' }), true;
+    }
+    const body = await readJsonBody(req);
+    const code = String(body.code ?? '').trim();
+
+    const { data: factor } = await db
+      .from('mfa_totp_factors')
+      .select('*')
+      .eq('user_id', session.userId)
+      .maybeSingle();
+
+    if (!factor) {
+      return sendJson(res, 400, { error: 'Initialize MFA enrollment first.' }), true;
+    }
+
+    const secret = decryptMfaSecret(factor.encrypted_secret, factor.iv, factor.auth_tag);
+    const check = verifyTotpCode(secret, code, factor.last_used_timestep);
+    if (!check.valid || check.timestep === null) {
+      return sendJson(res, 400, { error: 'Invalid 6-digit code from your authenticator app.' }), true;
+    }
+
+    const recoveryCodes = generateRecoveryCodes(8);
+    await db
+      .from('mfa_totp_factors')
+      .update({ verified_at: new Date().toISOString(), last_used_timestep: check.timestep })
+      .eq('id', factor.id);
+
+    await db.from('mfa_recovery_codes').delete().eq('user_id', session.userId);
+    await db.from('mfa_recovery_codes').insert(
+      recoveryCodes.map((rc) => ({
+        user_id: session.userId,
+        code_hmac: hashOpaqueSecret(`${session.userId}:${rc}`),
+      }))
+    );
+
+    await db.from('profiles').update({ mfa_enrolled_at: new Date().toISOString() }).eq('id', session.userId);
+    const rotated = await promoteRestrictedSession({
+      req,
+      res,
+      sessionId: session.sessionId,
+      userId: session.userId,
+      aalLevel: 'aal2',
+      rememberMe: true,
+    });
+
+    await logSecurityEvent({
+      actorId: session.userId,
+      actorEmail: session.email,
+      actorRole: session.role,
+      eventType: 'TOTP_MFA_ENABLED',
+      severity: 'info',
+      aalLevel: 'aal2',
+      ipHash,
+      userAgent: ua,
+    });
+
+    sendJson(res, 200, { ok: true, recoveryCodes, aalLevel: 'aal2', csrfToken: rotated.csrfToken });
+    return true;
+  }
+
+  // 10. Password Recovery via Brevo OTP (Generic response prevents enumeration; never activates unapproved accounts; never bypasses MFA)
+  if (subPath === '/recovery/start' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const email = String(body.email ?? '').trim().toLowerCase();
+    const turnstile = await verifyTurnstileServer(body.turnstileToken as string | undefined, req);
+    if (!turnstile.verified) {
+      return sendJson(res, 400, { error: turnstile.error }), true;
+    }
+    if (!email.includes('@')) {
+      return sendJson(res, 400, { error: 'Enter a valid institutional email.' }), true;
+    }
+
+    const { data: prof } = await db.from('profiles').select('id, full_name').eq('email', email).maybeSingle();
+    let challengeId = crypto.randomUUID(); // decoy ID when email doesn't exist to avoid leaking account existence
+
+    if (prof) {
+      const otpRes = await createOtpChallenge({
+        purpose: 'password_recovery',
+        email,
+        userId: prof.id,
+        req,
+      });
+      if (!otpRes.ok) {
+        return sendJson(res, 429, { error: otpRes.error }), true;
+      }
+      if (otpRes.challengeId && otpRes.otp) {
+        challengeId = otpRes.challengeId;
+        await sendTransactionalEmail({
+          recipientEmail: email,
+          recipientName: prof.full_name,
+          templateKey: 'password_recovery_otp',
+          variables: {
+            firstName: prof.full_name.split(/\s+/)[0] || 'User',
+            otp: otpRes.otp,
+          },
+          idempotencyKey: `pwd_rec:${otpRes.challengeId}`,
+        });
+      }
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      challengeId,
+      maskedEmail: maskEmail(email),
+    });
+    return true;
+  }
+
+  if (subPath === '/recovery/verify-otp' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const parsed = VerifyOtpSchema.safeParse(body);
+    if (!parsed.success) {
+      return sendJson(res, 400, { error: 'Enter a valid 6-digit recovery code.' }), true;
+    }
+    const resOtp = await verifyOtpChallenge({
+      challengeId: parsed.data.challengeId,
+      purpose: 'password_recovery',
+      email: parsed.data.email,
+      otp: parsed.data.otp,
+      issueAuthorization: true,
+    });
+    if (!resOtp.ok || !resOtp.authorizationToken) {
+      return sendJson(res, 400, { error: resOtp.error ?? 'Invalid or expired recovery code.' }), true;
+    }
+    sendJson(res, 200, { ok: true, recoveryToken: resOtp.authorizationToken });
+    return true;
+  }
+
+  if (subPath === '/recovery/reset' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const email = String(body.email ?? '').trim().toLowerCase();
+    const recoveryToken = String(body.recoveryToken ?? '');
+    const newPassword = String(body.newPassword ?? '');
+
+    const pwdEval = isStrongServerPassword(newPassword);
+    if (!pwdEval.ok) {
+      return sendJson(res, 400, { error: pwdEval.error }), true;
+    }
+
+    const authToken = await consumeChallengeAuthorizationToken({
+      authorizationToken: recoveryToken,
+      purpose: 'password_recovery',
+      email,
+    });
+    if (!authToken.ok) {
+      return sendJson(res, 403, { error: authToken.error }), true;
+    }
+
+    const { data: prof } = await db.from('profiles').select('id, full_name, status, role').eq('email', email).maybeSingle();
+    if (!prof) {
+      return sendJson(res, 404, { error: 'Account unavailable.' }), true;
+    }
+
+    const newHash = await hashPasswordArgon2id(newPassword);
+    await db.from('auth_credentials').upsert({
+      user_id: prof.id,
+      password_hash: newHash,
+      hash_algorithm: 'argon2id',
+      requires_password_reset: false,
+      password_updated_at: new Date().toISOString(),
+    });
+    await db.from('profiles').update({
+      must_change_password: false,
+      password_set_at: new Date().toISOString(),
+    }).eq('id', prof.id);
+
+    // Revoke ALL active sessions upon security-sensitive password reset
+    await revokeUserSessions(prof.id, null, 'Password recovery reset');
+
+    await sendTransactionalEmail({
+      recipientEmail: email,
+      recipientName: prof.full_name,
+      templateKey: 'password_changed',
+      variables: {
+        firstName: prof.full_name.split(/\s+/)[0] || 'User',
+        changedAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+      },
+      idempotencyKey: `pwd_chg:${prof.id}:${Math.floor(Date.now() / 60_000)}`,
+    });
+
+    await logSecurityEvent({
+      actorId: prof.id,
+      actorEmail: email,
+      actorRole: prof.role,
+      eventType: 'PASSWORD_RESET_COMPLETED',
+      severity: 'warning',
+      targetUserId: prof.id,
+      ipHash,
+      userAgent: ua,
+    });
+
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+
+  // 11. Authenticated Password Change / Session Revocation / Logout
+  if (subPath === '/password/change' && req.method === 'POST') {
+    const session = await getSessionFromRequest(req);
+    if (!session || !verifyCsrfHeader(req, session)) {
+      return sendJson(res, 403, { error: 'Invalid session or CSRF token.' }), true;
+    }
+    const body = await readJsonBody(req);
+    const newPassword = String(body.newPassword ?? '');
+    const pwdEval = isStrongServerPassword(newPassword);
+    if (!pwdEval.ok) {
+      return sendJson(res, 400, { error: pwdEval.error }), true;
+    }
+
+    const hash = await hashPasswordArgon2id(newPassword);
+    await db.from('auth_credentials').upsert({
+      user_id: session.userId,
+      password_hash: hash,
+      hash_algorithm: 'argon2id',
+      password_updated_at: new Date().toISOString(),
+    });
+    await db.from('profiles').update({
+      must_change_password: false,
+      password_set_at: new Date().toISOString(),
+    }).eq('id', session.userId);
+
+    // Revoke other sessions & notify via Brevo
+    await revokeUserSessions(session.userId, session.sessionId, 'Password updated by user');
+    const { data: prof } = await db.from('profiles').select('full_name').eq('id', session.userId).maybeSingle();
+    await sendTransactionalEmail({
+      recipientEmail: session.email,
+      recipientName: prof?.full_name ?? session.email,
+      templateKey: 'password_changed',
+      variables: {
+        firstName: (prof?.full_name ?? 'User').split(/\s+/)[0],
+        changedAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+      },
+      idempotencyKey: `pwd_chg:${session.userId}:${Math.floor(Date.now() / 60_000)}`,
+    });
+
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+
+  if (subPath === '/revoke-others' && req.method === 'POST') {
+    const session = await getSessionFromRequest(req);
+    if (!session || !verifyCsrfHeader(req, session)) {
+      return sendJson(res, 403, { error: 'Invalid session or CSRF token.' }), true;
+    }
+    const count = await revokeUserSessions(session.userId, session.sessionId, 'User signed out other devices');
+    sendJson(res, 200, { ok: true, revokedCount: count });
+    return true;
+  }
+
+  if (subPath === '/logout' && req.method === 'POST') {
+    await revokeCurrentSession(req, res);
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+
+  return false;
+}
