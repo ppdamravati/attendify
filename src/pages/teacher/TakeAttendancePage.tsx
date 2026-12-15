@@ -59,6 +59,7 @@ export function TakeAttendancePage() {
   const [topicCovered, setTopicCovered] = useState('');
 
   const [students, setStudents] = useState<Student[]>([]);
+  const [approvedLeaveIds, setApprovedLeaveIds] = useState<Set<string>>(new Set());
   const [loadingStudents, setLoadingStudents] = useState(false);
   const [marks, setMarks] = useState<Record<string, AttendanceStatus | null>>({});
   const [undoStack, setUndoStack] = useState<Array<Record<string, AttendanceStatus | null>>>([]);
@@ -197,10 +198,27 @@ export function TakeAttendancePage() {
     setStudents(list);
     setFocusedIdx(0);
 
-    // Recover from DB draft or localStorage draft if available
+    // Query approved leaves covering sessionDate for loaded students
+    let approvedSet = new Set<string>();
+    if (list.length > 0 && sessionDate) {
+      const { data: leavesData } = await supabase
+        .from('leave_applications')
+        .select('student_id')
+        .in(
+          'student_id',
+          list.map((s) => s.id)
+        )
+        .eq('status', 'approved')
+        .lte('start_date', sessionDate)
+        .gte('end_date', sessionDate);
+      approvedSet = new Set(((leavesData as Array<{ student_id: string }> | null) ?? []).map((l) => l.student_id));
+    }
+    setApprovedLeaveIds(approvedSet);
+
+    // Recover from DB draft or localStorage draft if available, while pre-marking approved leaves
     const initialMarks: Record<string, AttendanceStatus | null> = {};
     list.forEach((st) => {
-      initialMarks[st.id] = null;
+      initialMarks[st.id] = approvedSet.has(st.id) ? 'approved_leave' : null;
     });
 
     const draftSource = activeDraft?.draft_records;
@@ -221,7 +239,9 @@ export function TakeAttendancePage() {
 
     if (recovered) {
       list.forEach((st) => {
-        if (recovered && st.id in recovered) {
+        if (approvedSet.has(st.id)) {
+          initialMarks[st.id] = 'approved_leave';
+        } else if (recovered && st.id in recovered) {
           initialMarks[st.id] = recovered[st.id];
         }
       });
@@ -232,6 +252,39 @@ export function TakeAttendancePage() {
     setHasUnsavedChanges(Boolean(recovered));
     setLoadingStudents(false);
   };
+
+  // Re-sync approved leave indicators whenever sessionDate changes on an already-loaded roster
+  useEffect(() => {
+    if (students.length === 0 || !sessionDate) return;
+    let cancelled = false;
+    supabase
+      .from('leave_applications')
+      .select('student_id')
+      .in(
+        'student_id',
+        students.map((s) => s.id)
+      )
+      .eq('status', 'approved')
+      .lte('start_date', sessionDate)
+      .gte('end_date', sessionDate)
+      .then(({ data }) => {
+        if (cancelled) return;
+        const nextSet = new Set(((data as Array<{ student_id: string }> | null) ?? []).map((l) => l.student_id));
+        setApprovedLeaveIds(nextSet);
+        if (nextSet.size > 0) {
+          setMarks((prev) => {
+            const copy = { ...prev };
+            nextSet.forEach((sid) => {
+              copy[sid] = 'approved_leave';
+            });
+            return copy;
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionDate, students]);
 
   useEffect(() => {
     if (prefill?.divisionId && prefill?.subjectId && assignments.length > 0 && students.length === 0) {
@@ -266,7 +319,7 @@ export function TakeAttendancePage() {
     setUndoStack((prev) => [...prev.slice(-19), marks]);
     const next: Record<string, AttendanceStatus | null> = {};
     students.forEach((s) => {
-      next[s.id] = status;
+      next[s.id] = status !== null && approvedLeaveIds.has(s.id) ? 'approved_leave' : status;
     });
     setMarks(next);
     setHasUnsavedChanges(status !== null);
@@ -780,7 +833,14 @@ export function TakeAttendancePage() {
                       {st.roll_number.slice(-3)}
                     </div>
                     <div className="min-w-0">
-                      <p className="font-semibold text-sm truncate">{st.full_name}</p>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="font-semibold text-sm truncate">{st.full_name}</p>
+                        {approvedLeaveIds.has(st.id) && (
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-[#4F46E5] dark:bg-indigo-950/60 dark:text-[#818CF8]">
+                            Approved Leave
+                          </span>
+                        )}
+                      </div>
                       <p className="text-xs text-[#64748B] font-mono">
                         Roll: {st.roll_number} &middot; PRN: {st.prn_number}
                       </p>

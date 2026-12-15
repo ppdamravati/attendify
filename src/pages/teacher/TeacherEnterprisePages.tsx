@@ -413,7 +413,13 @@ export function TeacherLeavesPage() {
       showToast('Review failed', { message: error.message, variant: 'error' });
       return;
     }
-    showToast(`Leave marked ${decision.replace('_', ' ')}`, { variant: 'success' });
+    showToast(`Leave marked ${decision.replace('_', ' ')}`, {
+      message:
+        decision === 'approved'
+          ? 'All subject attendance records for those leave dates are automatically set to Approved Leave.'
+          : undefined,
+      variant: 'success',
+    });
     void load();
   };
 
