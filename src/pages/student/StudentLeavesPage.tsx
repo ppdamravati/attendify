@@ -8,8 +8,8 @@ import { TableSkeleton } from '../../components/ui/Skeleton';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { FileUploadField } from '../../components/ui/FileUploadField';
 import { LeaveWorkflowCardDetails, computeInclusiveLeaveDays } from '../../components/shared/LeaveWorkflowCard';
-import { getTodayInKolkata } from '../../utils/attendance';
-import type { LeaveApplication, LeaveType } from '../../types/database';
+import { formatStudyYearLabel, getTodayInKolkata, getYearOfStudyFromSemester } from '../../utils/attendance';
+import type { LeaveApplication, LeaveType, Teacher } from '../../types/database';
 
 interface ClassTeacherOption {
   id: string;
@@ -22,10 +22,13 @@ export function StudentLeavesPage() {
   const { student } = useAuth();
   const { showToast } = useToast();
   const [leaves, setLeaves] = useState<LeaveApplication[]>([]);
+  const [designatedClassTeacher, setDesignatedClassTeacher] = useState<Teacher | null>(null);
   const [classTeachers, setClassTeachers] = useState<ClassTeacherOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  const studyYear = getYearOfStudyFromSemester(student?.semester?.semester_number);
 
   const today = getTodayInKolkata();
   const [form, setForm] = useState({
@@ -40,7 +43,7 @@ export function StudentLeavesPage() {
   const load = useCallback(async () => {
     if (!student) return;
     setLoading(true);
-    const [lRes, tRes] = await Promise.all([
+    const [lRes, ctRes, tRes] = await Promise.all([
       supabase
         .from('leave_applications')
         .select(
@@ -52,11 +55,20 @@ export function StudentLeavesPage() {
         .eq('student_id', student.id)
         .order('created_at', { ascending: false }),
       supabase
+        .from('teachers')
+        .select('*, profile:profiles!teachers_profile_id_fkey(full_name)')
+        .eq('class_teacher_course_id', student.course_id)
+        .eq('class_teacher_year', studyYear)
+        .eq('approval_status', 'approved')
+        .eq('is_active', true)
+        .maybeSingle(),
+      supabase
         .from('teacher_subject_assignments')
         .select('teacher_id, subject:subjects(code), teacher:teachers(id, faculty_id, profile:profiles!teachers_profile_id_fkey(full_name))')
         .eq('division_id', student.division_id),
     ]);
     if (lRes.data) setLeaves(lRes.data as LeaveApplication[]);
+    setDesignatedClassTeacher((ctRes.data as Teacher | null) ?? null);
     if (tRes.data) {
       const map = new Map<string, ClassTeacherOption>();
       (
@@ -85,7 +97,7 @@ export function StudentLeavesPage() {
       setClassTeachers([...map.values()]);
     }
     setLoading(false);
-  }, [student]);
+  }, [student, studyYear]);
 
   useEffect(() => {
     void load();
@@ -107,7 +119,7 @@ export function StudentLeavesPage() {
       leave_type: form.leave_type,
       start_date: form.start_date,
       end_date: form.end_date,
-      assigned_teacher_id: form.assigned_teacher_id || classTeachers[0]?.id || null,
+      assigned_teacher_id: designatedClassTeacher?.id || form.assigned_teacher_id || classTeachers[0]?.id || null,
       reason: form.reason.trim(),
       document_url: form.document_url.trim() || null,
     });
@@ -156,7 +168,7 @@ export function StudentLeavesPage() {
         <button
           type="button"
           onClick={() => {
-            setForm((f) => ({ ...f, assigned_teacher_id: classTeachers[0]?.id ?? '' }));
+            setForm((f) => ({ ...f, assigned_teacher_id: designatedClassTeacher?.id ?? classTeachers[0]?.id ?? '' }));
             setModalOpen(true);
           }}
           className="btn-primary"
@@ -209,9 +221,20 @@ export function StudentLeavesPage() {
               <option value="sports_cultural">Sports &amp; Cultural Activity</option>
             </select>
           </div>
-          {classTeachers.length > 0 && (
+          {designatedClassTeacher ? (
+            <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 text-xs space-y-0.5">
+              <p className="font-semibold text-[#059669]">
+                Auto-Selected Class Teacher ({formatStudyYearLabel(studyYear)})
+              </p>
+              <p>
+                <strong>{designatedClassTeacher.profile?.full_name ?? designatedClassTeacher.faculty_id}</strong> ({designatedClassTeacher.faculty_id})
+              </p>
+            </div>
+          ) : classTeachers.length > 0 ? (
             <div>
-              <label className="block text-xs font-semibold mb-1">Send To Class Teacher</label>
+              <label className="block text-xs font-semibold mb-1">
+                Send To Faculty (No exclusive {formatStudyYearLabel(studyYear)} Class Teacher set yet)
+              </label>
               <select
                 value={form.assigned_teacher_id}
                 onChange={(e) => setForm((f) => ({ ...f, assigned_teacher_id: e.target.value }))}
@@ -224,7 +247,7 @@ export function StudentLeavesPage() {
                 ))}
               </select>
             </div>
-          )}
+          ) : null}
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-semibold mb-1">From Date</label>

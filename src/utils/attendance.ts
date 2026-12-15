@@ -555,6 +555,19 @@ export function exportTimetableToIcs(entries: TimetableEntry[], institutionName 
   URL.revokeObjectURL(url);
 }
 
+export function getYearOfStudyFromSemester(semesterNumber: number | null | undefined): number {
+  if (!semesterNumber || semesterNumber < 1) return 1;
+  return Math.ceil(semesterNumber / 2);
+}
+
+export function formatStudyYearLabel(year: number | null | undefined): string {
+  if (!year || year < 1) return '--';
+  const suffix = year === 1 ? '1st' : year === 2 ? '2nd' : year === 3 ? '3rd' : `${year}th`;
+  const semA = (year - 1) * 2 + 1;
+  const semB = year * 2;
+  return `${suffix} Year (Sem ${semA} & ${semB})`;
+}
+
 function buildInvalidResult(targetPercentage: number, validationError: string): SmartCalculatorResult {
   return {
     isValid: false,

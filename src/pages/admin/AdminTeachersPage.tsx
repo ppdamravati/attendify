@@ -8,7 +8,8 @@ import { StatusBadge } from '../../components/ui/StatusBadge';
 import { TableSkeleton } from '../../components/ui/Skeleton';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { parseCsvText } from '../../utils/export';
-import type { Department, Teacher, TeacherInvitation } from '../../types/database';
+import { formatStudyYearLabel } from '../../utils/attendance';
+import type { Course, Department, Teacher, TeacherInvitation } from '../../types/database';
 
 export function AdminTeachersPage() {
   const { user } = useAuth();
@@ -16,6 +17,7 @@ export function AdminTeachersPage() {
   const [teachers, setTeachers] = useState<Teacher[]>([]);
   const [invitations, setInvitations] = useState<TeacherInvitation[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
+  const [courses, setCourses] = useState<Course[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
 
@@ -40,25 +42,29 @@ export function AdminTeachersPage() {
     designation: '',
     can_approve_leaves: true,
     can_edit_within_window: true,
+    class_teacher_course_id: '',
+    class_teacher_year: '',
   });
   const [confirmToggle, setConfirmToggle] = useState<Teacher | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
-    const [tRes, iRes, dRes] = await Promise.all([
+    const [tRes, iRes, dRes, cRes] = await Promise.all([
       supabase
         .from('teachers')
-        .select('*, profile:profiles!teachers_profile_id_fkey(*), department:departments(*)')
+        .select('*, profile:profiles!teachers_profile_id_fkey(*), department:departments(*), class_teacher_course:courses(id, code, name, duration_years)')
         .order('created_at', { ascending: false }),
       supabase
         .from('teacher_invitations')
         .select('*, department:departments(name, code)')
         .order('created_at', { ascending: false }),
       supabase.from('departments').select('*').order('name'),
+      supabase.from('courses').select('*').order('name'),
     ]);
     if (tRes.data) setTeachers(tRes.data as Teacher[]);
     if (iRes.data) setInvitations(iRes.data as TeacherInvitation[]);
     if (dRes.data) setDepartments(dRes.data as Department[]);
+    if (cRes.data) setCourses(cRes.data as Course[]);
     setLoading(false);
   }, []);
 
@@ -165,6 +171,8 @@ export function AdminTeachersPage() {
         designation: editForm.designation.trim(),
         can_approve_leaves: editForm.can_approve_leaves,
         can_edit_within_window: editForm.can_edit_within_window,
+        class_teacher_course_id: editForm.class_teacher_course_id || null,
+        class_teacher_year: editForm.class_teacher_course_id && editForm.class_teacher_year ? Number(editForm.class_teacher_year) : null,
       })
       .eq('id', editing.id);
     if (error) {
@@ -311,7 +319,14 @@ export function AdminTeachersPage() {
                       <p className="font-medium">{t.profile?.full_name}</p>
                       <p className="text-xs text-[#64748B]">{t.profile?.email}</p>
                     </td>
-                    <td className="px-5 py-3 text-xs text-[#64748B]">{t.department?.name}</td>
+                    <td className="px-5 py-3 text-xs text-[#64748B]">
+                      <p>{t.department?.name}</p>
+                      {t.class_teacher_course_id && t.class_teacher_year && (
+                        <span className="inline-block mt-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-[#4F46E5] dark:bg-indigo-950/60 dark:text-[#818CF8]">
+                          Class Teacher: {t.class_teacher_course?.code ?? 'Course'} &middot; {formatStudyYearLabel(t.class_teacher_year)}
+                        </span>
+                      )}
+                    </td>
                     <td className="px-5 py-3"><StatusBadge status={t.approval_status} /></td>
                     <td className="px-5 py-3"><StatusBadge status={t.is_active ? 'active' : 'inactive'} /></td>
                     <td className="px-5 py-3 text-right">
@@ -336,6 +351,8 @@ export function AdminTeachersPage() {
                               designation: t.designation ?? '',
                               can_approve_leaves: t.can_approve_leaves ?? true,
                               can_edit_within_window: t.can_edit_within_window ?? true,
+                              class_teacher_course_id: t.class_teacher_course_id ?? '',
+                              class_teacher_year: t.class_teacher_year ? String(t.class_teacher_year) : '',
                             });
                           }}
                           className="p-1.5 rounded text-[#64748B] hover:bg-slate-100"
@@ -395,6 +412,42 @@ export function AdminTeachersPage() {
             {departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
           </select>
           <input type="text" value={editForm.designation} onChange={(e) => setEditForm((f) => ({ ...f, designation: e.target.value }))} className="input-field" />
+          <div className="p-3 rounded-xl border border-[#E2E8F0] dark:border-[#3F3F46] space-y-2 text-xs">
+            <p className="font-semibold text-[#4F46E5]">Class Teacher Role (Optional)</p>
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                value={editForm.class_teacher_course_id}
+                onChange={(e) => setEditForm((f) => ({ ...f, class_teacher_course_id: e.target.value, class_teacher_year: '' }))}
+                className="input-field"
+              >
+                <option value="">None</option>
+                {courses.map((c) => (
+                  <option key={c.id} value={c.id}>{c.code} — {c.name}</option>
+                ))}
+              </select>
+              <select
+                value={editForm.class_teacher_year}
+                disabled={!editForm.class_teacher_course_id}
+                onChange={(e) => setEditForm((f) => ({ ...f, class_teacher_year: e.target.value }))}
+                className="input-field"
+              >
+                <option value="">Study Year</option>
+                {Array.from(
+                  { length: courses.find((c) => c.id === editForm.class_teacher_course_id)?.duration_years ?? 4 },
+                  (_, i) => i + 1
+                ).map((yr) => {
+                  const holder = teachers.find(
+                    (other) => other.class_teacher_course_id === editForm.class_teacher_course_id && other.class_teacher_year === yr && other.id !== editing?.id
+                  );
+                  return (
+                    <option key={yr} value={String(yr)} disabled={Boolean(holder)}>
+                      {formatStudyYearLabel(yr)}{holder ? ` (Taken)` : ''}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+          </div>
           <div className="space-y-2 p-3 rounded-xl elevated-surface text-xs">
             <label className="flex items-center gap-2 font-medium">
               <input

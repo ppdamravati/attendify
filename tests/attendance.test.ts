@@ -4,9 +4,11 @@ import {
   calculateEffectiveAttended,
   calculateSmartRecovery,
   computeAttendanceStreaks,
+  formatStudyYearLabel,
   getAttendanceHealth,
   getAttendanceStatus,
   getTodayInKolkata,
+  getYearOfStudyFromSemester,
   projectRecoveryDates,
 } from '../src/utils/attendance';
 import {
@@ -303,5 +305,17 @@ describe('Attendance calculations, Health System, Streaks & Recovery', () => {
     expect(computeInclusiveLeaveDays('2026-12-15', '2026-12-15')).toBe(1);
     expect(computeInclusiveLeaveDays('2026-12-15', '2026-12-19')).toBe(5);
     expect(computeInclusiveLeaveDays('2026-12-15', '2026-12-20')).toBe(6);
+  });
+
+  it('maps semesters to exclusive study years cleanly (Sem 1-2 -> 1st Yr, Sem 3-4 -> 2nd Yr, etc.)', () => {
+    expect(getYearOfStudyFromSemester(1)).toBe(1);
+    expect(getYearOfStudyFromSemester(2)).toBe(1);
+    expect(getYearOfStudyFromSemester(3)).toBe(2);
+    expect(getYearOfStudyFromSemester(4)).toBe(2);
+    expect(getYearOfStudyFromSemester(5)).toBe(3);
+    expect(getYearOfStudyFromSemester(6)).toBe(3);
+    expect(getYearOfStudyFromSemester(7)).toBe(4);
+    expect(getYearOfStudyFromSemester(8)).toBe(4);
+    expect(formatStudyYearLabel(2)).toBe('2nd Year (Sem 3 & 4)');
   });
 });

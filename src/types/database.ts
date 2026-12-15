@@ -113,6 +113,9 @@ export interface Teacher {
   is_active: boolean;
   can_approve_leaves?: boolean;
   can_edit_within_window?: boolean;
+  class_teacher_course_id?: string | null;
+  class_teacher_year?: number | null;
+  class_teacher_course?: Course | null;
   created_at: string;
   updated_at: string;
   profile?: Profile;

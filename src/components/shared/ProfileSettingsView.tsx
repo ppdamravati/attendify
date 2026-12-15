@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { History, KeyRound, Laptop, Monitor, Moon, Save, ShieldCheck, Smartphone, Sun, User } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Award, History, KeyRound, Laptop, Monitor, Moon, Save, ShieldCheck, Smartphone, Sun, User } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme, type ThemeMode } from '../../contexts/ThemeContext';
@@ -7,7 +7,8 @@ import { useToast } from '../../contexts/ToastContext';
 import { Modal } from '../ui/Modal';
 import { StatusBadge } from '../ui/StatusBadge';
 import { FileUploadField } from '../ui/FileUploadField';
-import type { LoginHistoryItem, NotificationPreferences } from '../../types/database';
+import { formatStudyYearLabel, getYearOfStudyFromSemester } from '../../utils/attendance';
+import type { Course, LoginHistoryItem, NotificationPreferences, Teacher } from '../../types/database';
 
 export function ProfileView() {
   const { profile, teacher, student, hodDepartments, parentLinks, user, refreshAuthData } = useAuth();
@@ -17,11 +18,80 @@ export function ProfileView() {
   const [avatarUrl, setAvatarUrl] = useState(profile?.avatar_url ?? '');
   const [saving, setSaving] = useState(false);
 
+  // Exclusive Class Teacher role state (for teachers) & assigned Class Teacher preview (for students)
+  const [courses, setCourses] = useState<Course[]>([]);
+  const [classTeacherHolders, setClassTeacherHolders] = useState<Teacher[]>([]);
+  const [ctCourseId, setCtCourseId] = useState(teacher?.class_teacher_course_id ?? '');
+  const [ctYear, setCtYear] = useState<string>(teacher?.class_teacher_year ? String(teacher.class_teacher_year) : '');
+  const [savingCt, setSavingCt] = useState(false);
+  const [studentClassTeacher, setStudentClassTeacher] = useState<Teacher | null>(null);
+
   const [reqOpen, setReqOpen] = useState(false);
   const [reqRoll, setReqRoll] = useState(student?.roll_number ?? '');
   const [reqPrn, setReqPrn] = useState(student?.prn_number ?? '');
   const [reqReason, setReqReason] = useState('');
   const [submittingReq, setSubmittingReq] = useState(false);
+
+  const loadRoleMetadata = useCallback(async () => {
+    if (teacher) {
+      const [cRes, tRes] = await Promise.all([
+        supabase.from('courses').select('*').order('name'),
+        supabase
+          .from('teachers')
+          .select('*, profile:profiles!teachers_profile_id_fkey(full_name)')
+          .not('class_teacher_course_id', 'is', null)
+          .not('class_teacher_year', 'is', null),
+      ]);
+      if (cRes.data) setCourses(cRes.data as Course[]);
+      if (tRes.data) setClassTeacherHolders(tRes.data as unknown as Teacher[]);
+      setCtCourseId(teacher.class_teacher_course_id ?? '');
+      setCtYear(teacher.class_teacher_year ? String(teacher.class_teacher_year) : '');
+    } else if (student) {
+      const studyYear = getYearOfStudyFromSemester(student.semester?.semester_number);
+      const { data } = await supabase
+        .from('teachers')
+        .select('*, profile:profiles!teachers_profile_id_fkey(full_name)')
+        .eq('class_teacher_course_id', student.course_id)
+        .eq('class_teacher_year', studyYear)
+        .eq('approval_status', 'approved')
+        .eq('is_active', true)
+        .maybeSingle();
+      setStudentClassTeacher((data as unknown as Teacher | null) ?? null);
+    }
+  }, [teacher, student]);
+
+  useEffect(() => {
+    void loadRoleMetadata();
+  }, [loadRoleMetadata]);
+
+  const handleSaveClassTeacher = async (clearRole = false) => {
+    if (!teacher) return;
+    setSavingCt(true);
+    const { error } = await supabase.rpc('set_own_class_teacher_role', {
+      p_course_id: clearRole || !ctCourseId ? null : ctCourseId,
+      p_year: clearRole || !ctYear ? null : Number(ctYear),
+    });
+    setSavingCt(false);
+    if (error) {
+      const needsMigration = error.message.toLowerCase().includes('could not find the function');
+      showToast('Could not update Class Teacher role', {
+        message: needsMigration
+          ? 'Please run migration 012_class_teacher_role.sql in Supabase SQL Editor first.'
+          : error.message,
+        variant: 'error',
+      });
+      return;
+    }
+    if (clearRole) {
+      setCtCourseId('');
+      setCtYear('');
+    }
+    await refreshAuthData();
+    await loadRoleMetadata();
+    showToast(clearRole ? 'Class Teacher role released' : 'Class Teacher role saved exclusively to your profile', {
+      variant: clearRole ? 'info' : 'success',
+    });
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -98,9 +168,87 @@ export function ProfileView() {
         </div>
 
         {teacher && (
-          <div className="grid grid-cols-2 gap-3 text-xs p-4 rounded-xl elevated-surface">
-            <div><p className="text-[#64748B]">Faculty ID</p><p className="font-mono font-semibold">{teacher.faculty_id}</p></div>
-            <div><p className="text-[#64748B]">Department</p><p className="font-semibold">{teacher.department?.name ?? '--'}</p></div>
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-3 text-xs p-4 rounded-xl elevated-surface">
+              <div><p className="text-[#64748B]">Faculty ID</p><p className="font-mono font-semibold">{teacher.faculty_id}</p></div>
+              <div><p className="text-[#64748B]">Department</p><p className="font-semibold">{teacher.department?.name ?? '--'}</p></div>
+            </div>
+
+            <div className="p-4 rounded-xl border border-[#E2E8F0] dark:border-[#3F3F46] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-semibold flex items-center gap-1.5 text-[#4F46E5] dark:text-[#818CF8]">
+                  <Award className="w-4 h-4" /> Exclusive Class Teacher Role
+                </p>
+                {teacher.class_teacher_course_id && teacher.class_teacher_year && (
+                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-[#059669] dark:bg-emerald-950/50">
+                    Active: {courses.find((c) => c.id === teacher.class_teacher_course_id)?.code ?? 'Course'} &middot;{' '}
+                    {formatStudyYearLabel(teacher.class_teacher_year)}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-[#64748B]">
+                Select the Course and Study Year you serve as Class Teacher for (Sem 1–2 = 1st Year, Sem 3–4 = 2nd Year, etc.). Once claimed, no other faculty member can select the same Course &amp; Year.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <select
+                  value={ctCourseId}
+                  onChange={(e) => {
+                    setCtCourseId(e.target.value);
+                    setCtYear('');
+                  }}
+                  className="input-field"
+                >
+                  <option value="">Select Course</option>
+                  {courses.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.code} — {c.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={ctYear}
+                  onChange={(e) => setCtYear(e.target.value)}
+                  disabled={!ctCourseId}
+                  className="input-field"
+                >
+                  <option value="">Select Study Year</option>
+                  {Array.from(
+                    { length: courses.find((c) => c.id === ctCourseId)?.duration_years ?? 4 },
+                    (_, i) => i + 1
+                  ).map((yr) => {
+                    const holder = classTeacherHolders.find(
+                      (h) => h.class_teacher_course_id === ctCourseId && h.class_teacher_year === yr && h.id !== teacher.id
+                    );
+                    return (
+                      <option key={yr} value={String(yr)} disabled={Boolean(holder)}>
+                        {formatStudyYearLabel(yr)}
+                        {holder ? ` — Taken by ${holder.profile?.full_name ?? holder.faculty_id}` : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={savingCt || !ctCourseId || !ctYear}
+                  onClick={() => void handleSaveClassTeacher(false)}
+                  className="btn-primary text-xs py-2 min-h-[36px]"
+                >
+                  {savingCt ? 'Saving...' : 'Claim Class Teacher Role'}
+                </button>
+                {teacher.class_teacher_course_id && (
+                  <button
+                    type="button"
+                    disabled={savingCt}
+                    onClick={() => void handleSaveClassTeacher(true)}
+                    className="btn-secondary text-xs py-2 min-h-[36px] text-[#DC2626]"
+                  >
+                    Release Role
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         )}
 
@@ -127,6 +275,14 @@ export function ProfileView() {
               <div><p className="text-[#64748B]">Academic Year</p><p className="font-semibold">{student.academic_year?.label}</p></div>
               <div><p className="text-[#64748B]">Semester &amp; Division</p><p className="font-semibold">{student.semester?.name} &middot; {student.division?.name}</p></div>
               <div><p className="text-[#64748B]">Batch</p><p className="font-semibold">{student.batch?.name ?? 'General'}</p></div>
+              <div className="col-span-2 sm:col-span-3 pt-1 border-t border-[#E2E8F0] dark:border-[#3F3F46]">
+                <p className="text-[#64748B]">Year Class Teacher ({formatStudyYearLabel(getYearOfStudyFromSemester(student.semester?.semester_number))})</p>
+                <p className="font-semibold text-[#4F46E5] dark:text-[#818CF8]">
+                  {studentClassTeacher
+                    ? `${studentClassTeacher.profile?.full_name ?? studentClassTeacher.faculty_id} (${studentClassTeacher.faculty_id})`
+                    : 'Not claimed yet'}
+                </p>
+              </div>
             </div>
             <button type="button" onClick={() => setReqOpen(true)} className="text-xs font-semibold text-[#4F46E5] hover:underline">
               Request institutional roll/PRN correction &rarr;
