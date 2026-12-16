@@ -1,3 +1,6 @@
+// server/lib/http.ts
+import { AsyncLocalStorage } from "node:async_hooks";
+
 // server/lib/env.ts
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -26,10 +29,21 @@ function computeServerConfig() {
   const brevoApiKey = (process.env.BREVO_API_KEY || "").trim();
   const brevoSenderEmail = (process.env.BREVO_SENDER_EMAIL || "").trim();
   const brevoSenderName = (process.env.BREVO_SENDER_NAME || "Attendify").trim();
-  const appUrl = (process.env.APP_URL || process.env.APP_PUBLIC_URL || "http://localhost:5173").trim().replace(/\/$/, "");
+  const fallbackVercelUrl = process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL.replace(/^https?:\/\//i, "")}` : "";
+  const appUrl = (process.env.APP_URL || process.env.APP_PUBLIC_URL || fallbackVercelUrl || "http://localhost:5173").trim().replace(/\/$/, "");
   const turnstileSecretKey = (process.env.TURNSTILE_SECRET_KEY || "").trim();
   const upstashRedisUrl = (process.env.UPSTASH_REDIS_REST_URL || "").trim();
   const upstashRedisToken = (process.env.UPSTASH_REDIS_REST_TOKEN || "").trim();
+  const qstashUrl = (process.env.QSTASH_URL || "https://qstash.upstash.io").trim().replace(/\/$/, "");
+  const qstashToken = (process.env.QSTASH_TOKEN || "").trim();
+  const qstashCurrentSigningKey = (process.env.QSTASH_CURRENT_SIGNING_KEY || "").trim();
+  const qstashNextSigningKey = (process.env.QSTASH_NEXT_SIGNING_KEY || "").trim();
+  const firebaseProjectId = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || "").trim();
+  const firebaseClientEmail = (process.env.FIREBASE_CLIENT_EMAIL || "").trim();
+  const rawFbKey = (process.env.FIREBASE_PRIVATE_KEY || "").trim();
+  const firebasePrivateKey = rawFbKey.replace(/^["']|["']$/g, "").replace(/\\n/g, "\n");
+  const sentryDsn = (process.env.SENTRY_DSN || "").trim();
+  const betterstackHeartbeatUrl = (process.env.BETTERSTACK_HEARTBEAT_URL || "").trim();
   const otpHmacSecret = process.env.OTP_HMAC_SECRET?.trim() ? Buffer.from(process.env.OTP_HMAC_SECRET.trim(), "utf8") : hkdfFallback("otp-hmac-v1");
   const sessionSecret = process.env.SESSION_SECRET?.trim() ? Buffer.from(process.env.SESSION_SECRET.trim(), "utf8") : hkdfFallback("session-hmac-v1");
   const mfaEncryptionKey = process.env.MFA_ENCRYPTION_KEY?.trim() ? crypto.createHash("sha256").update(process.env.MFA_ENCRYPTION_KEY.trim()).digest() : hkdfFallback("mfa-aes256-v1");
@@ -44,6 +58,15 @@ function computeServerConfig() {
     turnstileSecretKey,
     upstashRedisUrl,
     upstashRedisToken,
+    qstashUrl,
+    qstashToken,
+    qstashCurrentSigningKey,
+    qstashNextSigningKey,
+    firebaseProjectId,
+    firebaseClientEmail,
+    firebasePrivateKey,
+    sentryDsn,
+    betterstackHeartbeatUrl,
     otpHmacSecret,
     sessionSecret,
     mfaEncryptionKey,
@@ -55,6 +78,10 @@ function computeServerConfig() {
       brevoConfigured: Boolean(brevoApiKey && brevoSenderEmail),
       brevoSenderConfigured: Boolean(brevoSenderEmail),
       turnstileConfigured: Boolean(turnstileSecretKey),
+      qstashConfigured: Boolean(qstashToken && qstashCurrentSigningKey),
+      fcmConfigured: Boolean(firebaseProjectId && firebaseClientEmail && firebasePrivateKey.includes("BEGIN PRIVATE KEY")),
+      sentryConfigured: Boolean(sentryDsn),
+      betterstackConfigured: Boolean(betterstackHeartbeatUrl),
       explicitOtpSecret: Boolean(process.env.OTP_HMAC_SECRET?.trim()),
       explicitSessionSecret: Boolean(process.env.SESSION_SECRET?.trim()),
       explicitMfaKey: Boolean(process.env.MFA_ENCRYPTION_KEY?.trim())
@@ -379,9 +406,15 @@ async function withRedisGuard(operation, cmdWeight = 1) {
     return { ok: false, reason: telemetry.lastErrorMessage };
   }
 }
+function getRedisKeyPrefix() {
+  const explicit = (process.env.REDIS_KEY_NAMESPACE || "").trim().replace(/[^a-zA-Z0-9_-]/g, "_");
+  if (explicit) return `attendify:${explicit}:v1`;
+  if (process.env.VERCEL_ENV === "preview") return "attendify:preview:v1";
+  return "attendify:v1";
+}
 function buildCacheKey(institutionId, ...parts) {
   const safeInst = institutionId.trim() || "default";
-  return `attendify:v1:inst:${safeInst}:${parts.map((p) => String(p).replace(/[^a-zA-Z0-9_-]/g, "_")).join(":")}`;
+  return `${getRedisKeyPrefix()}:inst:${safeInst}:${parts.map((p) => String(p).replace(/[^a-zA-Z0-9_-]/g, "_")).join(":")}`;
 }
 async function redisGetJson(key) {
   const existing = inflightRedisGets.get(key);
@@ -556,7 +589,8 @@ async function invalidateTimetableCaches(institutionId = "default") {
 }
 async function redisPeekRateBuckets(bucketKeys) {
   if (bucketKeys.length === 0) return {};
-  const prefixed = bucketKeys.map((k) => `attendify:v1:rl:${k}`);
+  const prefix = getRedisKeyPrefix();
+  const prefixed = bucketKeys.map((k) => `${prefix}:rl:${k}`);
   const res = await withRedisGuard((r) => r.mget(...prefixed), 1);
   if (!res.ok) return null;
   const out = {};
@@ -567,7 +601,7 @@ async function redisPeekRateBuckets(bucketKeys) {
   return out;
 }
 async function redisConsumeRateLimit(bucketKey, maxAttempts, windowSeconds, cooldownSeconds) {
-  const safeKey = `attendify:v1:rl:${bucketKey}`;
+  const safeKey = `${getRedisKeyPrefix()}:rl:${bucketKey}`;
   const res = await withRedisGuard(async (r) => {
     const pipe = r.pipeline();
     pipe.incr(safeKey);
@@ -632,15 +666,80 @@ async function pingRedisHealth() {
     telemetry: { ...telemetry, hitRatePct }
   };
 }
+async function redisClaimTurnstileTokenOnce(tokenHash, ttlSeconds = 360) {
+  const res = await withRedisGuard(async (r) => {
+    const out = await r.set(`${getRedisKeyPrefix()}:ts_used:${tokenHash}`, "1", { nx: true, ex: ttlSeconds });
+    return out === "OK";
+  }, 1);
+  if (!res.ok) return null;
+  telemetry.rateLimitOps += 1;
+  return res.value;
+}
+async function redisIncrementDailyCounter(scope, dayKey) {
+  const key = `${getRedisKeyPrefix()}:quota:${scope}:${dayKey}`;
+  const res = await withRedisGuard(async (r) => {
+    const count = await r.incr(key);
+    if (count === 1) {
+      await r.expire(key, 172800);
+    }
+    return Number(count);
+  }, 2);
+  if (!res.ok) return null;
+  return res.value;
+}
+async function redisAcquireCooldownLock(scope, ttlSeconds = 300) {
+  const res = await withRedisGuard(async (r) => {
+    const out = await r.set(`${getRedisKeyPrefix()}:lock:${scope}`, "1", { nx: true, ex: ttlSeconds });
+    return out === "OK";
+  }, 1);
+  return res.ok ? Boolean(res.value) : false;
+}
 
 // server/lib/http.ts
+var backgroundTasksStorage = new AsyncLocalStorage();
+function runWithRequestScope(fn) {
+  return backgroundTasksStorage.run([], fn);
+}
+async function flushBackgroundTasks(options) {
+  const pending = backgroundTasksStorage.getStore();
+  if (!pending || pending.length === 0) return;
+  const snapshot = pending.splice(0, pending.length);
+  const timeoutMs = options?.timeoutMs ?? 2500;
+  let timer;
+  try {
+    await Promise.race([
+      Promise.allSettled(snapshot),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 var SESSION_COOKIE_NAME = "attendify_sid";
-async function readJsonBody(req, maxBytes = 65536) {
-  if (req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body)) {
+var HttpError = class extends Error {
+  status;
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+};
+async function readRawBody(req, maxBytes = 256e3) {
+  if (typeof req.body === "string") {
+    if (Buffer.byteLength(req.body, "utf8") > maxBytes) {
+      throw new HttpError(413, "Request payload exceeds maximum allowed size.");
+    }
     return req.body;
   }
-  if (typeof req.body === "string") {
-    return JSON.parse(req.body || "{}");
+  if (Buffer.isBuffer(req.body)) {
+    if (req.body.length > maxBytes) {
+      throw new HttpError(413, "Request payload exceeds maximum allowed size.");
+    }
+    return req.body.toString("utf8");
+  }
+  if (req.body && typeof req.body === "object") {
+    return JSON.stringify(req.body);
   }
   const chunks = [];
   let total = 0;
@@ -648,13 +747,23 @@ async function readJsonBody(req, maxBytes = 65536) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > maxBytes) {
-      throw new Error("Request payload exceeds maximum allowed size");
+      throw new HttpError(413, "Request payload exceeds maximum allowed size.");
     }
     chunks.push(buf);
   }
-  const text = Buffer.concat(chunks).toString("utf8").trim();
+  return Buffer.concat(chunks).toString("utf8");
+}
+async function readJsonBody(req, maxBytes = 65536) {
+  if (req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body)) {
+    return req.body;
+  }
+  const text = (await readRawBody(req, maxBytes)).trim();
   if (!text) return {};
-  return JSON.parse(text);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "Malformed JSON request payload.");
+  }
 }
 function sendJson(res, status, payload, extraHeaders) {
   res.statusCode = status;
@@ -714,20 +823,40 @@ function getUserAgentLabel(req) {
   const ua = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : "Web Browser";
   return ua.slice(0, 180);
 }
-async function verifyTurnstileServer(token, req) {
-  const { turnstileSecretKey } = getServerConfig();
-  if (!turnstileSecretKey) {
+var fallbackTurnstileReplayCache = /* @__PURE__ */ new Map();
+function claimTurnstileReplayFallback(tokenHash, ttlMs = 36e4) {
+  const now = Date.now();
+  if (fallbackTurnstileReplayCache.size > 1e3) {
+    for (const [k, exp] of fallbackTurnstileReplayCache.entries()) {
+      if (exp <= now) fallbackTurnstileReplayCache.delete(k);
+    }
+  }
+  const existing = fallbackTurnstileReplayCache.get(tokenHash);
+  if (existing && existing > now) return false;
+  fallbackTurnstileReplayCache.set(tokenHash, now + ttlMs);
+  return true;
+}
+async function verifyTurnstileServer(token, req, options) {
+  const cfg = getServerConfig();
+  if (!cfg.turnstileSecretKey) {
     return { verified: true, skipped: true };
   }
-  if (!token || token.trim().length < 10) {
-    return { verified: false, error: "Please complete the security check before continuing." };
+  const cleanToken = String(token ?? "").trim();
+  if (cleanToken.length < 10) {
+    return { verified: false, error: "Please complete the human verification security check before continuing." };
+  }
+  const tokenHash = sha256Hex(`ts:${cleanToken}`);
+  const claimedRedis = await redisClaimTurnstileTokenOnce(tokenHash, 360);
+  const claimed = claimedRedis !== null ? claimedRedis : claimTurnstileReplayFallback(tokenHash);
+  if (!claimed) {
+    return { verified: false, error: "Security check token already used or expired. Please refresh and try again." };
   }
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5e3);
     const form = new URLSearchParams();
-    form.set("secret", turnstileSecretKey);
-    form.set("response", token.trim());
+    form.set("secret", cfg.turnstileSecretKey);
+    form.set("response", cleanToken);
     const ip = getClientIp(req);
     if (ip !== "unknown") form.set("remoteip", ip);
     const res = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
@@ -738,9 +867,39 @@ async function verifyTurnstileServer(token, req) {
     clearTimeout(timer);
     if (!res.ok) return { verified: false, error: "Bot verification service unavailable." };
     const json = await res.json();
-    return json.success ? { verified: true } : { verified: false, error: "Security verification failed. Please retry." };
+    if (!json.success) {
+      return { verified: false, error: "Security verification failed or expired. Please retry." };
+    }
+    if (options?.expectedAction && json.action && json.action !== options.expectedAction) {
+      return { verified: false, error: "Security verification action mismatch. Please reload and retry." };
+    }
+    if (json.hostname) {
+      const gotHost = json.hostname.toLowerCase();
+      const allowedHosts = /* @__PURE__ */ new Set();
+      if (process.env.VERCEL !== "1") {
+        allowedHosts.add("localhost");
+        allowedHosts.add("127.0.0.1");
+      }
+      try {
+        if (cfg.appUrl) allowedHosts.add(new URL(cfg.appUrl).hostname.toLowerCase());
+      } catch {
+      }
+      for (const envHost of [
+        process.env.VERCEL_URL,
+        process.env.VERCEL_BRANCH_URL,
+        process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ]) {
+        if (typeof envHost === "string" && envHost.trim()) {
+          allowedHosts.add(envHost.trim().replace(/^https?:\/\//i, "").split("/")[0].toLowerCase());
+        }
+      }
+      if (!allowedHosts.has(gotHost)) {
+        return { verified: false, error: "Security verification hostname mismatch." };
+      }
+    }
+    return { verified: true };
   } catch {
-    return { verified: false, error: "Unable to reach bot verification service." };
+    return { verified: false, error: "Unable to verify human check right now. Please try again." };
   }
 }
 async function consumeRateLimit(bucketKey, maxAttempts, windowSeconds, cooldownSeconds) {
@@ -775,8 +934,22 @@ async function consumeRateLimit(bucketKey, maxAttempts, windowSeconds, cooldownS
   });
   return { allowed: true, attemptCount: 1, retryAfterSeconds: 0 };
 }
-function runInBackground(task) {
-  const promise = (typeof task === "function" ? task() : task).catch(() => void 0);
+function runInBackground(task, options) {
+  const label = options?.label ?? "background";
+  let rawPromise;
+  try {
+    rawPromise = typeof task === "function" ? Promise.resolve().then(task) : Promise.resolve(task);
+  } catch (syncErr) {
+    console.error(`[runInBackground:${label}] sync error:`, syncErr instanceof Error ? syncErr.message : String(syncErr));
+    return;
+  }
+  const promise = rawPromise.catch((err) => {
+    console.error(`[runInBackground:${label}] async error:`, err instanceof Error ? err.message : String(err));
+  });
+  const store = backgroundTasksStorage.getStore();
+  if (store) {
+    store.push(promise);
+  }
   const vercelCtxSym = Symbol.for("@vercel/request-context");
   const ctxStore = globalThis[vercelCtxSym];
   const waitUntil = ctxStore?.get?.()?.waitUntil;
@@ -787,7 +960,7 @@ function runInBackground(task) {
 async function logSecurityEvent(params) {
   try {
     const db = getServerDb();
-    await db.from("security_audit_logs").insert({
+    const { error } = await db.from("security_audit_logs").insert({
       actor_id: params.actorId ?? null,
       actor_email: params.actorEmail ?? null,
       actor_role: params.actorRole ?? null,
@@ -800,9 +973,67 @@ async function logSecurityEvent(params) {
       aal_level: params.aalLevel ?? null,
       metadata: params.metadata ?? {}
     });
-  } catch {
+    if (error) {
+      console.error(`[security_audit_logs] insert error (${params.eventType}):`, error.message);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error(`[security_audit_logs] exception (${params.eventType}):`, err instanceof Error ? err.message : String(err));
+    return false;
   }
 }
+var FORBIDDEN_EMBEDDED_RESOURCES = [
+  "auth_credentials",
+  "auth_sessions",
+  "otp_challenges",
+  "mfa_totp_factors",
+  "mfa_recovery_codes",
+  "auth_rate_limits",
+  "security_audit_logs",
+  "email_delivery_logs",
+  "notification_outbox",
+  "backup_logs",
+  "student_registration_applications",
+  "teacher_invitations"
+];
+var PUBLIC_DISALLOWED_EMBEDS = [
+  ...FORBIDDEN_EMBEDDED_RESOURCES,
+  "profiles",
+  "students",
+  "student_enrollments",
+  "attendance_records",
+  "fine_assessments",
+  "fine_payments",
+  "leave_applications",
+  "attendance_corrections",
+  "login_history",
+  "trusted_devices",
+  "notifications",
+  "qr_attendance_tokens"
+];
+function hasForbiddenSelectEmbedding(selectExpr, scope) {
+  if (!selectExpr) return false;
+  const normalized = selectExpr.toLowerCase();
+  if (FORBIDDEN_EMBEDDED_RESOURCES.some((tbl) => normalized.includes(tbl))) {
+    return scope !== "admin" || ["auth_credentials", "auth_sessions", "otp_challenges", "mfa_totp_factors", "mfa_recovery_codes", "auth_rate_limits"].some((tbl) => normalized.includes(tbl));
+  }
+  if (scope === "public") {
+    if (/[():]/.test(normalized) || PUBLIC_DISALLOWED_EMBEDS.some((tbl) => normalized.includes(tbl))) {
+      return true;
+    }
+  }
+  if (scope === "non_admin") {
+    const sensitiveNonAdmin = ["profile_change_requests", "login_history", "trusted_devices", "hod_departments", "parent_student_links"];
+    if (sensitiveNonAdmin.some((tbl) => normalized.includes(tbl))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// server/router.ts
+import crypto7 from "node:crypto";
 
 // server/lib/perf.ts
 var MAX_SAMPLES = 250;
@@ -842,6 +1073,105 @@ function getApiPerformanceSummary() {
     routes,
     recentSlowRequests
   };
+}
+
+// server/lib/sentry.ts
+import * as Sentry from "@sentry/node";
+var sentryInitialized = false;
+var SENSITIVE_KEYS_RE = /password|otp|token|secret|cookie|authorization|apikey|api[_-]?key|csrf|session|email|prn|roll|student|attendance|signature|private[_-]?key/i;
+var EMAIL_IN_TEXT_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+function scrubSensitiveValue(input, depth = 0) {
+  if (depth > 5) return "[Truncated]";
+  if (input === null || input === void 0) return input;
+  if (typeof input === "string") {
+    return input.replace(EMAIL_IN_TEXT_RE, "[redacted-email]").replace(/xkeysib-[a-zA-Z0-9_-]+/gi, "[redacted-key]").replace(/Bearer\s+[a-zA-Z0-9._-]+/gi, "Bearer [redacted]");
+  }
+  if (typeof input !== "object") return input;
+  if (Array.isArray(input)) {
+    return input.slice(0, 20).map((item) => scrubSensitiveValue(item, depth + 1));
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(input)) {
+    if (SENSITIVE_KEYS_RE.test(k)) {
+      out[k] = "[Filtered]";
+    } else {
+      out[k] = scrubSensitiveValue(v, depth + 1);
+    }
+  }
+  return out;
+}
+function sanitizeSentryEvent(rawEvent) {
+  const event = { ...rawEvent };
+  try {
+    if (event.request && typeof event.request === "object") {
+      const req = { ...event.request };
+      delete req.cookies;
+      delete req.data;
+      if (req.headers && typeof req.headers === "object") {
+        const cleanHeaders = {};
+        for (const [hk, hv] of Object.entries(req.headers)) {
+          cleanHeaders[hk] = SENSITIVE_KEYS_RE.test(hk) ? "[Filtered]" : scrubSensitiveValue(hv);
+        }
+        req.headers = cleanHeaders;
+      }
+      event.request = req;
+    }
+    if (event.user) {
+      delete event.user;
+    }
+    if (event.extra) {
+      event.extra = scrubSensitiveValue(event.extra);
+    }
+    if (event.contexts) {
+      event.contexts = scrubSensitiveValue(event.contexts);
+    }
+    if (typeof event.message === "string") {
+      event.message = scrubSensitiveValue(event.message);
+    }
+    if (Array.isArray(event.breadcrumbs)) {
+      event.breadcrumbs = event.breadcrumbs.map((b) => scrubSensitiveValue(b));
+    }
+  } catch {
+  }
+  return event;
+}
+function ensureServerSentry() {
+  if (sentryInitialized) return true;
+  const cfg = getServerConfig();
+  if (!cfg.sentryDsn) return false;
+  try {
+    Sentry.init({
+      dsn: cfg.sentryDsn,
+      environment: process.env.VERCEL_ENV || process.env.NODE_ENV || "development",
+      tracesSampleRate: 0.05,
+      traceLifecycle: "static",
+      ignoreErrors: [/AbortError/i],
+      beforeSend(event) {
+        return sanitizeSentryEvent(event);
+      },
+      beforeSendTransaction(tx) {
+        return sanitizeSentryEvent(tx);
+      }
+    });
+    sentryInitialized = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+function captureServerException(err, context) {
+  try {
+    if (!ensureServerSentry()) return;
+    Sentry.withScope((scope) => {
+      if (context?.route) scope.setTag("api.route", context.route);
+      if (context?.method) scope.setTag("http.method", context.method);
+      if (context?.status) scope.setTag("http.status_code", String(context.status));
+      if (context?.jobType) scope.setTag("job.type", context.jobType);
+      if (context?.correlationId) scope.setTag("correlation_id", context.correlationId);
+      Sentry.captureException(err instanceof Error ? err : new Error(String(scrubSensitiveValue(err))));
+    });
+  } catch {
+  }
 }
 
 // server/routes/authRoutes.ts
@@ -2027,7 +2357,7 @@ async function sendTransactionalEmail(params) {
 var SESSION_CACHE_TTL_SEC = 60;
 var inflightSessionLookups = /* @__PURE__ */ new Map();
 function sessionCacheKey(tokenHash) {
-  return `attendify:v1:sess:${tokenHash}`;
+  return `${getRedisKeyPrefix()}:sess:${tokenHash}`;
 }
 async function createServerSession(params) {
   const db = getServerDb();
@@ -2120,7 +2450,7 @@ async function getSessionFromRequest(req, options) {
       })() : Promise.resolve()
     ]);
     const mfaNode = profile.mfa_totp_factors;
-    const hasVerifiedMfa = Array.isArray(mfaNode) ? Boolean(mfaNode[0]?.verified_at) : Boolean(mfaNode?.verified_at);
+    const hasVerifiedMfa = Array.isArray(mfaNode) ? mfaNode.some((f) => Boolean(f?.verified_at)) : Boolean(mfaNode?.verified_at);
     const roleData = roleEntityRes?.data;
     const context = {
       sessionId: sessionRow.id,
@@ -2216,6 +2546,17 @@ async function revokeUserSessions(userId, exceptSessionId, reason) {
     cacheKeys.length > 0 ? redisDeleteKeys(cacheKeys) : Promise.resolve(0)
   ]);
   return Number(data ?? 0);
+}
+async function isAdminMfaSatisfied(session) {
+  if (session.role !== "admin") return true;
+  if (session.hasVerifiedMfa && session.aalLevel === "aal2") return true;
+  if (session.hasVerifiedMfa && session.aalLevel !== "aal2") return false;
+  const settings = await getCachedInstitutionSettings();
+  const requireAdminMfa = settings?.require_admin_mfa !== false;
+  if (requireAdminMfa) {
+    return false;
+  }
+  return true;
 }
 
 // server/routes/authRoutes.ts
@@ -2351,7 +2692,7 @@ async function handleAuthRoute(subPath, req, res) {
     const email = parsed.data.email.toLowerCase();
     const prn = parsed.data.prnNumber.trim();
     const [turnstile, existingProfileRes, existingPrnRes] = await Promise.all([
-      verifyTurnstileServer(parsed.data.turnstileToken, req),
+      verifyTurnstileServer(parsed.data.turnstileToken, req, { expectedAction: "register_start" }),
       db.from("profiles").select("id, status").eq("email", email).maybeSingle(),
       db.from("students").select("id, profile_id").ilike("prn_number", prn).not("profile_id", "is", null).maybeSingle()
     ]);
@@ -2426,7 +2767,7 @@ async function handleAuthRoute(subPath, req, res) {
     const body = await readJsonBody(req);
     const email = String(body.email ?? "").trim().toLowerCase();
     const firstName = String(body.firstName ?? "Student").trim() || "Student";
-    const turnstile = await verifyTurnstileServer(body.turnstileToken, req);
+    const turnstile = await verifyTurnstileServer(body.turnstileToken, req, { expectedAction: "register_resend" });
     if (!turnstile.verified) {
       return sendJson(res, 400, { error: turnstile.error }), true;
     }
@@ -2611,43 +2952,45 @@ async function handleAuthRoute(subPath, req, res) {
         aalLevel: "aal1",
         isRestricted: false,
         rememberMe: true
+      }),
+      logSecurityEvent({
+        actorId: userId,
+        actorEmail: email,
+        actorRole: "student",
+        eventType: "STUDENT_REGISTRATION_SUBMITTED",
+        severity: "info",
+        targetUserId: userId,
+        ipHash,
+        userAgent: ua,
+        metadata: { applicationRef, matchStatus }
       })
     ]);
-    runInBackground(async () => {
-      await Promise.all([
-        sendTransactionalEmail({
-          recipientEmail: email,
-          recipientName: parsed.data.fullName,
-          templateKey: "registration_submitted",
-          variables: {
-            firstName: parsed.data.fullName.split(/\s+/)[0] || "Student",
-            applicationRef,
-            submittedDate: (/* @__PURE__ */ new Date()).toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata" })
-          },
-          idempotencyKey: `reg_confirm:${userId}`
-        }),
-        logSecurityEvent({
-          actorId: userId,
-          actorEmail: email,
-          actorRole: "student",
-          eventType: "STUDENT_REGISTRATION_SUBMITTED",
-          severity: "info",
-          targetUserId: userId,
-          ipHash,
-          userAgent: ua,
-          metadata: { applicationRef, matchStatus }
-        }),
-        adminsRes.data && adminsRes.data.length > 0 ? db.from("notifications").insert(
-          adminsRes.data.map((a) => ({
-            user_id: a.id,
-            title: "New Student Application Pending Review",
-            message: `${parsed.data.fullName} (PRN ${parsed.data.prnNumber}) verified email via Brevo and awaits enrollment approval.`,
-            category: "approval",
-            link: "/admin/registrations"
-          }))
-        ) : Promise.resolve()
-      ]);
-    });
+    runInBackground(
+      async () => {
+        await Promise.all([
+          sendTransactionalEmail({
+            recipientEmail: email,
+            recipientName: parsed.data.fullName,
+            templateKey: "registration_submitted",
+            variables: {
+              firstName: parsed.data.fullName.split(/\s+/)[0] || "Student",
+              applicationRef,
+              submittedDate: (/* @__PURE__ */ new Date()).toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata" })
+            },
+            idempotencyKey: `reg_confirm:${userId}`
+          }),
+          adminsRes.data && adminsRes.data.length > 0 ? db.from("notifications").insert(
+            adminsRes.data.map((a) => ({
+              user_id: a.id,
+              title: "New Student Application Pending Review",
+              message: `${parsed.data.fullName} (PRN ${parsed.data.prnNumber}) verified email via Brevo and awaits enrollment approval.`,
+              category: "approval",
+              link: "/admin/registrations"
+            }))
+          ) : Promise.resolve()
+        ]);
+      }
+    );
     sendJson(res, 201, {
       ok: true,
       applicationRef,
@@ -2669,10 +3012,13 @@ async function handleAuthRoute(subPath, req, res) {
     const ipBucketKey = `login5:ip:${ipHash}`;
     const failBucketKey = `login_fail5:${emailHash}`;
     const now = /* @__PURE__ */ new Date();
-    const [redisCounts, profileRes, settings] = await Promise.all([
+    const [redisCounts, profileRes, settings, parallelTurnstile] = await Promise.all([
       redisPeekRateBuckets([ipBucketKey, failBucketKey]),
-      db.from("profiles").select("*, auth_credentials(password_hash, hash_algorithm), mfa_totp_factors(id, verified_at)").eq("email", email).maybeSingle(),
-      getInstitutionSettingsWithRedis()
+      db.from("profiles").select(
+        "id, email, full_name, role, avatar_url, phone, status, notification_preferences, must_change_password, email_verified_at, password_set_at, login_email_verification_enabled, mfa_enrolled_at, auth_credentials(password_hash, hash_algorithm), mfa_totp_factors(id, verified_at)"
+      ).eq("email", email).maybeSingle(),
+      getInstitutionSettingsWithRedis(),
+      parsed.data.turnstileToken ? verifyTurnstileServer(parsed.data.turnstileToken, req, { expectedAction: "login" }) : Promise.resolve(null)
     ]);
     let recentFailCount = 0;
     let recentIpCount = 0;
@@ -2701,8 +3047,8 @@ async function handleAuthRoute(subPath, req, res) {
         captchaRequired: true
       }), true;
     }
-    if (recentFailCount >= 4 || recentIpCount >= 200) {
-      const turnstile = await verifyTurnstileServer(parsed.data.turnstileToken, req);
+    if (settings?.enable_turnstile !== false) {
+      const turnstile = parallelTurnstile ?? await verifyTurnstileServer(parsed.data.turnstileToken, req, { expectedAction: "login" });
       if (!turnstile.verified) {
         return sendJson(res, 400, { error: turnstile.error, captchaRequired: true }), true;
       }
@@ -2714,19 +3060,17 @@ async function handleAuthRoute(subPath, req, res) {
         "TimingSafeDummy!23",
         "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
       );
-      runInBackground(async () => {
-        await Promise.all([
-          consumeRateLimit(ipBucketKey, 350, 900, 300),
-          consumeRateLimit(failBucketKey, 5, 900, 120),
-          logSecurityEvent({
-            actorEmail: email,
-            eventType: "LOGIN_FAILED_UNKNOWN",
-            severity: "warning",
-            ipHash,
-            userAgent: ua
-          })
-        ]);
-      });
+      await Promise.all([
+        consumeRateLimit(ipBucketKey, 350, 900, 300),
+        consumeRateLimit(failBucketKey, 5, 900, 120),
+        logSecurityEvent({
+          actorEmail: email,
+          eventType: "LOGIN_FAILED_UNKNOWN",
+          severity: "warning",
+          ipHash,
+          userAgent: ua
+        })
+      ]);
       return sendJson(res, 401, {
         error: genericFail,
         captchaRequired: recentFailCount + 1 >= 3
@@ -2734,8 +3078,7 @@ async function handleAuthRoute(subPath, req, res) {
     }
     const { auth_credentials: embeddedCred, mfa_totp_factors: embeddedMfa, ...profile } = rawProfile;
     const credObj = Array.isArray(embeddedCred) ? embeddedCred[0] : embeddedCred;
-    const mfaObj = Array.isArray(embeddedMfa) ? embeddedMfa[0] : embeddedMfa;
-    const hasVerifiedMfa = Boolean(mfaObj?.verified_at);
+    const hasVerifiedMfa = Array.isArray(embeddedMfa) ? embeddedMfa.some((f) => Boolean(f?.verified_at)) : Boolean(embeddedMfa?.verified_at);
     let passwordValid = false;
     if (credObj?.password_hash) {
       passwordValid = await verifyPasswordArgon2id(parsed.data.password, credObj.password_hash);
@@ -2785,10 +3128,8 @@ async function handleAuthRoute(subPath, req, res) {
     if (!passwordValid) {
       const [failBucket] = await Promise.all([
         consumeRateLimit(failBucketKey, 5, 900, 120),
-        consumeRateLimit(ipBucketKey, 350, 900, 300)
-      ]);
-      runInBackground(async () => {
-        await logSecurityEvent({
+        consumeRateLimit(ipBucketKey, 350, 900, 300),
+        logSecurityEvent({
           actorId: profile.id,
           actorEmail: email,
           actorRole: profile.role,
@@ -2797,9 +3138,11 @@ async function handleAuthRoute(subPath, req, res) {
           targetUserId: profile.id,
           ipHash,
           userAgent: ua
-        });
-        if (failBucket.attemptCount === 5) {
-          await sendTransactionalEmail({
+        })
+      ]);
+      if (failBucket.attemptCount === 5) {
+        runInBackground(
+          () => sendTransactionalEmail({
             recipientEmail: email,
             recipientName: profile.full_name,
             templateKey: "security_incident_warning",
@@ -2808,9 +3151,10 @@ async function handleAuthRoute(subPath, req, res) {
               detectedAt: (/* @__PURE__ */ new Date()).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })
             },
             idempotencyKey: `sec_warn:${profile.id}:${Math.floor(Date.now() / 36e5)}`
-          });
-        }
-      });
+          }),
+          { label: "security_incident_warning" }
+        );
+      }
       return sendJson(res, 401, {
         error: genericFail,
         captchaRequired: failBucket.attemptCount >= 3
@@ -2871,71 +3215,26 @@ async function handleAuthRoute(subPath, req, res) {
     const deviceHash = sha256Hex(`dev:${profile.id}:${parsed.data.deviceFingerprint || ua}`);
     const emailPolicy = String(settings?.require_login_email_verification_policy ?? "new_device");
     const shouldCheckDeviceForOtp = !skipLoginEmailChallenge && Boolean(cfg.brevoApiKey && cfg.brevoSenderEmail) && (emailPolicy === "every_login" || emailPolicy === "new_device" || Boolean(profile.login_email_verification_enabled));
-    const [trustedRes, roleSubRes] = await Promise.all([
-      shouldCheckDeviceForOtp ? db.from("trusted_devices").select("id").eq("user_id", profile.id).eq("device_hash", deviceHash).maybeSingle() : Promise.resolve({ data: { id: "skipped" } }),
-      profile.role === "teacher" ? db.from("teachers").select("*, department:departments(*)").eq("profile_id", profile.id).maybeSingle() : profile.role === "student" ? db.from("students").select("*, course:courses(*), academic_year:academic_years(*), semester:semesters(*), division:divisions(*), batch:batches(*)").eq("profile_id", profile.id).maybeSingle() : profile.role === "hod" ? db.from("hod_departments").select("*, department:departments(*)").eq("profile_id", profile.id) : profile.role === "parent" ? db.from("parent_student_links").select("*, student:students(*, course:courses(*), semester:semesters(*), division:divisions(*))").eq("parent_profile_id", profile.id).eq("verification_status", "verified") : Promise.resolve({ data: null })
-    ]);
-    const isNewDevice = !trustedRes.data;
-    const requireEmailChallenge = !skipLoginEmailChallenge && Boolean(cfg.brevoApiKey && cfg.brevoSenderEmail) && (emailPolicy === "every_login" || Boolean(profile.login_email_verification_enabled) || emailPolicy === "new_device" && isNewDevice);
-    if (requireEmailChallenge) {
-      const otpRes = await createOtpChallenge({
-        purpose: "login",
-        email,
-        userId: profile.id,
-        metadata: { deviceHash, rememberMe: parsed.data.rememberMe, deviceLabel: ua },
-        req
-      });
-      if (otpRes.ok && otpRes.challengeId && otpRes.otp) {
-        const emailSend = await sendTransactionalEmail({
-          recipientEmail: email,
-          recipientName: profile.full_name,
-          templateKey: "login_verification_code",
-          variables: {
-            firstName: profile.full_name.split(/\s+/)[0] || "User",
-            otp: otpRes.otp,
-            requestedAt: (/* @__PURE__ */ new Date()).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }),
-            deviceInfo: ua
-          },
-          idempotencyKey: `login_otp:${otpRes.challengeId}`
-        });
-        if (emailSend.status === "accepted") {
-          const restricted = await createServerSession({
-            req,
-            res,
-            userId: profile.id,
-            deviceFingerprint: parsed.data.deviceFingerprint,
-            aalLevel: "aal1",
-            isRestricted: true,
-            pendingChallengeId: otpRes.challengeId,
-            rememberMe: parsed.data.rememberMe,
-            idleMinutes,
-            maxHours
-          });
-          return sendJson(res, 200, {
-            ok: true,
-            emailChallengeRequired: true,
-            challengeId: otpRes.challengeId,
-            maskedEmail: maskEmail(email),
-            csrfToken: restricted.csrfToken
-          }), true;
-        }
-      }
-    }
-    const fullSess = await createServerSession({
-      req,
-      res,
-      userId: profile.id,
-      deviceFingerprint: parsed.data.deviceFingerprint,
-      aalLevel: "aal1",
-      isRestricted: false,
-      rememberMe: parsed.data.rememberMe,
-      idleMinutes,
-      maxHours
-    });
+    const fetchRoleEntity = () => profile.role === "teacher" ? db.from("teachers").select("id, profile_id, faculty_id, department_id, designation, approval_status, is_active, can_approve_leaves, can_edit_within_window, class_teacher_course_id, class_teacher_year, department:departments(id, name, code)").eq("profile_id", profile.id).maybeSingle() : profile.role === "student" ? db.from("students").select("id, profile_id, full_name, email, roll_number, prn_number, course_id, academic_year_id, semester_id, division_id, batch_id, verification_status, is_active, avatar_url, graduation_status, course:courses(id, name, code), academic_year:academic_years(id, label), semester:semesters(id, name, semester_number), division:divisions(id, name), batch:batches(id, name)").eq("profile_id", profile.id).maybeSingle() : profile.role === "hod" ? db.from("hod_departments").select("id, profile_id, department_id, department:departments(id, name, code)").eq("profile_id", profile.id) : profile.role === "parent" ? db.from("parent_student_links").select("id, parent_profile_id, student_id, verification_status, student:students(id, full_name, roll_number, prn_number, course:courses(id, name, code), semester:semesters(id, name, semester_number), division:divisions(id, name))").eq("parent_profile_id", profile.id).eq("verification_status", "verified") : Promise.resolve({ data: null });
+    let roleSubRes;
+    let fullSess;
+    let isNewDevice = false;
     const nowDt = /* @__PURE__ */ new Date();
     const nowIso = nowDt.toISOString();
-    runInBackground(async () => {
-      await Promise.all([
+    if (skipLoginEmailChallenge) {
+      const [sessCreated, roleRes] = await Promise.all([
+        createServerSession({
+          req,
+          res,
+          userId: profile.id,
+          deviceFingerprint: parsed.data.deviceFingerprint,
+          aalLevel: "aal1",
+          isRestricted: false,
+          rememberMe: parsed.data.rememberMe,
+          idleMinutes,
+          maxHours
+        }),
+        fetchRoleEntity(),
         db.from("trusted_devices").upsert(
           {
             user_id: profile.id,
@@ -2963,8 +3262,108 @@ async function handleAuthRoute(subPath, req, res) {
           ipHash,
           userAgent: ua,
           aalLevel: "aal1"
+        })
+      ]);
+      fullSess = sessCreated;
+      roleSubRes = roleRes;
+    } else {
+      const [trustedRes, roleRes] = await Promise.all([
+        shouldCheckDeviceForOtp ? db.from("trusted_devices").select("id").eq("user_id", profile.id).eq("device_hash", deviceHash).maybeSingle() : Promise.resolve({ data: { id: "skipped" } }),
+        fetchRoleEntity()
+      ]);
+      roleSubRes = roleRes;
+      isNewDevice = !trustedRes.data;
+      const requireEmailChallenge = Boolean(cfg.brevoApiKey && cfg.brevoSenderEmail) && (emailPolicy === "every_login" || Boolean(profile.login_email_verification_enabled) || emailPolicy === "new_device" && isNewDevice);
+      if (requireEmailChallenge) {
+        const otpRes = await createOtpChallenge({
+          purpose: "login",
+          email,
+          userId: profile.id,
+          metadata: { deviceHash, rememberMe: parsed.data.rememberMe, deviceLabel: ua },
+          req
+        });
+        if (otpRes.ok && otpRes.challengeId && otpRes.otp) {
+          const emailSend = await sendTransactionalEmail({
+            recipientEmail: email,
+            recipientName: profile.full_name,
+            templateKey: "login_verification_code",
+            variables: {
+              firstName: profile.full_name.split(/\s+/)[0] || "User",
+              otp: otpRes.otp,
+              requestedAt: (/* @__PURE__ */ new Date()).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }),
+              deviceInfo: ua
+            },
+            idempotencyKey: `login_otp:${otpRes.challengeId}`
+          });
+          if (emailSend.status === "accepted") {
+            const restricted = await createServerSession({
+              req,
+              res,
+              userId: profile.id,
+              deviceFingerprint: parsed.data.deviceFingerprint,
+              aalLevel: "aal1",
+              isRestricted: true,
+              pendingChallengeId: otpRes.challengeId,
+              rememberMe: parsed.data.rememberMe,
+              idleMinutes,
+              maxHours
+            });
+            return sendJson(res, 200, {
+              ok: true,
+              emailChallengeRequired: true,
+              challengeId: otpRes.challengeId,
+              maskedEmail: maskEmail(email),
+              csrfToken: restricted.csrfToken
+            }), true;
+          }
+        }
+      }
+      const [sessCreated] = await Promise.all([
+        createServerSession({
+          req,
+          res,
+          userId: profile.id,
+          deviceFingerprint: parsed.data.deviceFingerprint,
+          aalLevel: "aal1",
+          isRestricted: false,
+          rememberMe: parsed.data.rememberMe,
+          idleMinutes,
+          maxHours
         }),
-        !skipLoginEmailChallenge && isNewDevice && cfg.brevoApiKey ? sendTransactionalEmail({
+        db.from("trusted_devices").upsert(
+          {
+            user_id: profile.id,
+            device_hash: deviceHash,
+            device_label: ua,
+            last_ip_hash: ipHash,
+            last_seen_at: nowIso
+          },
+          { onConflict: "user_id,device_hash" }
+        ),
+        db.from("profiles").update({ last_login_at: nowIso }).eq("id", profile.id),
+        db.from("login_history").insert({
+          user_id: profile.id,
+          email,
+          event_type: "login",
+          user_agent: ua
+        }),
+        logSecurityEvent({
+          actorId: profile.id,
+          actorEmail: email,
+          actorRole: profile.role,
+          eventType: "LOGIN_SUCCESS",
+          severity: "info",
+          targetUserId: profile.id,
+          ipHash,
+          userAgent: ua,
+          aalLevel: "aal1"
+        })
+      ]);
+      fullSess = sessCreated;
+    }
+    if (!skipLoginEmailChallenge && isNewDevice && cfg.brevoApiKey) {
+      runInBackground(
+        () => sendTransactionalEmail({
           recipientEmail: email,
           recipientName: profile.full_name,
           templateKey: "new_device_login",
@@ -2976,9 +3375,10 @@ async function handleAuthRoute(subPath, req, res) {
             deviceType: /mobile|android|iphone/i.test(ua) ? "Mobile Device" : "Desktop Browser"
           },
           idempotencyKey: `new_dev:${profile.id}:${deviceHash.slice(0, 10)}:${nowIso.slice(0, 13)}`
-        }) : Promise.resolve()
-      ]);
-    });
+        }),
+        { label: "login_new_device_email" }
+      );
+    }
     sendJson(res, 200, {
       ok: true,
       role: profile.role,
@@ -3038,27 +3438,39 @@ async function handleAuthRoute(subPath, req, res) {
       });
       return sendJson(res, 400, { error: "Invalid authenticator or recovery code." }), true;
     }
-    const rotated = await promoteRestrictedSession({
-      req,
-      res,
-      sessionId: session.sessionId,
-      userId: session.userId,
+    const [rotated, profRes, settings] = await Promise.all([
+      promoteRestrictedSession({
+        req,
+        res,
+        sessionId: session.sessionId,
+        userId: session.userId,
+        aalLevel: "aal2",
+        rememberMe: true
+      }),
+      db.from("profiles").select("id, email, full_name, role, avatar_url, phone, status, notification_preferences, must_change_password, email_verified_at, password_set_at, login_email_verification_enabled, mfa_enrolled_at").eq("id", session.userId).maybeSingle(),
+      getInstitutionSettingsWithRedis(),
+      db.from("profiles").update({ last_login_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", session.userId),
+      db.from("login_history").insert({ user_id: session.userId, email: session.email, event_type: "mfa_verified", user_agent: ua }),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: "MFA_VERIFIED_AAL2",
+        severity: "info",
+        aalLevel: "aal2",
+        ipHash,
+        userAgent: ua
+      })
+    ]);
+    sendJson(res, 200, {
+      ok: true,
+      role: session.role,
       aalLevel: "aal2",
-      rememberMe: true
+      hasVerifiedMfa: true,
+      csrfToken: rotated.csrfToken,
+      profile: profRes.data ?? null,
+      settings
     });
-    await db.from("profiles").update({ last_login_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", session.userId);
-    await db.from("login_history").insert({ user_id: session.userId, email: session.email, event_type: "mfa_verified", user_agent: ua });
-    await logSecurityEvent({
-      actorId: session.userId,
-      actorEmail: session.email,
-      actorRole: session.role,
-      eventType: "MFA_VERIFIED_AAL2",
-      severity: "info",
-      aalLevel: "aal2",
-      ipHash,
-      userAgent: ua
-    });
-    sendJson(res, 200, { ok: true, role: session.role, aalLevel: "aal2", csrfToken: rotated.csrfToken });
     return true;
   }
   if (subPath === "/login-email-verify" && req.method === "POST") {
@@ -3077,35 +3489,45 @@ async function handleAuthRoute(subPath, req, res) {
     if (!check.ok) {
       return sendJson(res, check.code === "MAX_ATTEMPTS" ? 429 : 400, { error: check.error }), true;
     }
-    await db.from("trusted_devices").upsert(
-      {
-        user_id: session.userId,
-        device_hash: session.deviceHash,
-        device_label: ua,
-        last_ip_hash: ipHash,
-        last_seen_at: (/* @__PURE__ */ new Date()).toISOString()
-      },
-      { onConflict: "user_id,device_hash" }
-    );
-    await db.from("profiles").update({ last_login_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", session.userId);
-    const rotated = await promoteRestrictedSession({
-      req,
-      res,
-      sessionId: session.sessionId,
-      userId: session.userId,
-      aalLevel: session.aalLevel,
-      rememberMe: true
+    const [rotated, profRes, settings] = await Promise.all([
+      promoteRestrictedSession({
+        req,
+        res,
+        sessionId: session.sessionId,
+        userId: session.userId,
+        aalLevel: session.aalLevel,
+        rememberMe: true
+      }),
+      db.from("profiles").select("id, email, full_name, role, avatar_url, phone, status, notification_preferences, must_change_password, email_verified_at, password_set_at, login_email_verification_enabled, mfa_enrolled_at").eq("id", session.userId).maybeSingle(),
+      getInstitutionSettingsWithRedis(),
+      db.from("trusted_devices").upsert(
+        {
+          user_id: session.userId,
+          device_hash: session.deviceHash,
+          device_label: ua,
+          last_ip_hash: ipHash,
+          last_seen_at: (/* @__PURE__ */ new Date()).toISOString()
+        },
+        { onConflict: "user_id,device_hash" }
+      ),
+      db.from("profiles").update({ last_login_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", session.userId),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: "LOGIN_EMAIL_VERIFIED",
+        severity: "info",
+        ipHash,
+        userAgent: ua
+      })
+    ]);
+    sendJson(res, 200, {
+      ok: true,
+      role: session.role,
+      csrfToken: rotated.csrfToken,
+      profile: profRes.data ?? null,
+      settings
     });
-    await logSecurityEvent({
-      actorId: session.userId,
-      actorEmail: session.email,
-      actorRole: session.role,
-      eventType: "LOGIN_EMAIL_VERIFIED",
-      severity: "info",
-      ipHash,
-      userAgent: ua
-    });
-    sendJson(res, 200, { ok: true, role: session.role, csrfToken: rotated.csrfToken });
     return true;
   }
   if (subPath === "/mfa/setup" && req.method === "POST") {
@@ -3179,7 +3601,7 @@ async function handleAuthRoute(subPath, req, res) {
   if (subPath === "/recovery/start" && req.method === "POST") {
     const body = await readJsonBody(req);
     const email = String(body.email ?? "").trim().toLowerCase();
-    const turnstile = await verifyTurnstileServer(body.turnstileToken, req);
+    const turnstile = await verifyTurnstileServer(body.turnstileToken, req, { expectedAction: "recovery_start" });
     if (!turnstile.verified) {
       return sendJson(res, 400, { error: turnstile.error }), true;
     }
@@ -3349,6 +3771,559 @@ async function handleAuthRoute(subPath, req, res) {
   return false;
 }
 
+// server/services/qstash.ts
+import { Client as QStashClient, Receiver as QStashReceiver } from "@upstash/qstash";
+
+// server/services/fcm.ts
+import crypto5 from "node:crypto";
+var accessTokenCache = null;
+function base64UrlEncode(input) {
+  return Buffer.from(input).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+async function getFirebaseAccessToken() {
+  const cfg = getServerConfig();
+  if (!cfg.statusReport.fcmConfigured) {
+    return null;
+  }
+  const nowMs = Date.now();
+  if (accessTokenCache && accessTokenCache.expiresAtMs - 6e4 > nowMs) {
+    return accessTokenCache.token;
+  }
+  const iat = Math.floor(nowMs / 1e3);
+  const exp = iat + 3600;
+  const header = base64UrlEncode(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  const claim = base64UrlEncode(
+    JSON.stringify({
+      iss: cfg.firebaseClientEmail,
+      scope: "https://www.googleapis.com/auth/firebase.messaging",
+      aud: "https://oauth2.googleapis.com/token",
+      iat,
+      exp
+    })
+  );
+  const unsignedJwt = `${header}.${claim}`;
+  const signer = crypto5.createSign("RSA-SHA256");
+  signer.update(unsignedJwt);
+  signer.end();
+  const signature = base64UrlEncode(signer.sign(cfg.firebasePrivateKey));
+  const assertion = `${unsignedJwt}.${signature}`;
+  const res = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion
+    }),
+    signal: AbortSignal.timeout(5e3)
+  });
+  if (!res.ok) {
+    throw new Error(`Google OAuth token exchange failed (${res.status})`);
+  }
+  const json = await res.json();
+  if (!json.access_token) {
+    throw new Error("Missing access_token in Google OAuth response");
+  }
+  accessTokenCache = {
+    token: json.access_token,
+    expiresAtMs: nowMs + Number(json.expires_in ?? 3600) * 1e3
+  };
+  return accessTokenCache.token;
+}
+async function sendFcmPushToUsers(params) {
+  const uniqueUserIds = [...new Set(params.userIds.filter(Boolean))];
+  if (uniqueUserIds.length === 0) {
+    return { attempted: 0, delivered: 0, deactivatedTokens: 0, skippedReason: "no_recipients" };
+  }
+  const pushFlag = (process.env.DISABLE_FCM_PUSH || "").trim().toLowerCase();
+  if (pushFlag === "1" || pushFlag === "true") {
+    return { attempted: 0, delivered: 0, deactivatedTokens: 0, skippedReason: "push_safely_disabled" };
+  }
+  const cfg = getServerConfig();
+  if (!cfg.statusReport.fcmConfigured) {
+    return { attempted: 0, delivered: 0, deactivatedTokens: 0, skippedReason: "fcm_not_configured" };
+  }
+  const db = getServerDb();
+  let allowedUserIds = uniqueUserIds;
+  if (params.preferenceKey) {
+    const { data: profPrefs } = await db.from("profiles").select("id, notification_preferences").in("id", uniqueUserIds);
+    allowedUserIds = (profPrefs ?? []).filter((p) => {
+      const prefs = p.notification_preferences ?? {};
+      if (prefs.push === false || prefs.browser_push === false) return false;
+      if (params.preferenceKey === "shortage_alerts" && prefs.email_shortage === false && prefs.browser_push === false) {
+        return false;
+      }
+      return prefs[params.preferenceKey] !== false;
+    }).map((p) => String(p.id));
+  }
+  if (allowedUserIds.length === 0) {
+    return { attempted: 0, delivered: 0, deactivatedTokens: 0, skippedReason: "opted_out" };
+  }
+  const { data: tokens } = await db.from("push_device_tokens").select("id, token, user_id").in("user_id", allowedUserIds).eq("is_active", true).limit(500);
+  const tokenRows = tokens ?? [];
+  if (tokenRows.length === 0) {
+    return { attempted: 0, delivered: 0, deactivatedTokens: 0, skippedReason: "no_active_tokens" };
+  }
+  let accessToken = null;
+  try {
+    accessToken = await getFirebaseAccessToken();
+  } catch (err) {
+    captureServerException(err, { jobType: "fcm_oauth" });
+    return { attempted: tokenRows.length, delivered: 0, deactivatedTokens: 0, skippedReason: "oauth_error" };
+  }
+  if (!accessToken) {
+    return { attempted: 0, delivered: 0, deactivatedTokens: 0, skippedReason: "oauth_unavailable" };
+  }
+  const safeTitle = params.title.slice(0, 100);
+  const safeBody = params.body.slice(0, 200);
+  const safeLink = params.link && params.link.startsWith("/") ? params.link : "/";
+  const endpoint = `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(cfg.firebaseProjectId)}/messages:send`;
+  let delivered = 0;
+  const expiredTokenIds = [];
+  for (let i = 0; i < tokenRows.length; i += 20) {
+    const chunk = tokenRows.slice(i, i + 20);
+    await Promise.all(
+      chunk.map(async (row) => {
+        try {
+          const r = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+              message: {
+                token: row.token,
+                notification: {
+                  title: safeTitle,
+                  body: safeBody
+                },
+                webpush: {
+                  fcm_options: {
+                    link: safeLink
+                  }
+                },
+                data: {
+                  link: safeLink
+                }
+              }
+            }),
+            signal: AbortSignal.timeout(5e3)
+          });
+          if (r.ok) {
+            delivered += 1;
+            return;
+          }
+          const errBody = await r.text();
+          if (r.status === 404 || r.status === 410 || /UNREGISTERED|REGISTRATION_TOKEN_NOT_VALID|INVALID_ARGUMENT/i.test(errBody)) {
+            expiredTokenIds.push(row.id);
+          }
+        } catch {
+        }
+      })
+    );
+  }
+  if (expiredTokenIds.length > 0) {
+    await db.from("push_device_tokens").update({ is_active: false }).in("id", expiredTokenIds);
+  }
+  return {
+    attempted: tokenRows.length,
+    delivered,
+    deactivatedTokens: expiredTokenIds.length
+  };
+}
+
+// server/services/qstash.ts
+var QSTASH_DAILY_SOFT_LIMIT = 450;
+function todayUtcKey() {
+  return (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+}
+function todayKolkataKey(referenceDate = /* @__PURE__ */ new Date()) {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(referenceDate);
+}
+function getQStashClient() {
+  const cfg = getServerConfig();
+  if (!cfg.qstashToken) return null;
+  return new QStashClient({
+    token: cfg.qstashToken,
+    baseUrl: cfg.qstashUrl || void 0
+  });
+}
+function getQStashReceiver() {
+  const cfg = getServerConfig();
+  if (!cfg.qstashCurrentSigningKey) return null;
+  return new QStashReceiver({
+    currentSigningKey: cfg.qstashCurrentSigningKey,
+    nextSigningKey: cfg.qstashNextSigningKey || cfg.qstashCurrentSigningKey
+  });
+}
+async function enqueueBackgroundJob(params) {
+  const db = getServerDb();
+  const cfg = getServerConfig();
+  let outboxId = null;
+  try {
+    const { data: inserted, error: insErr } = await db.from("notification_outbox").insert({
+      recipient_email: params.payload.emailRecipient?.email ?? null,
+      recipient_user_id: params.payload.userIds?.[0] ?? null,
+      template_key: params.jobType,
+      channel: params.channel ?? "push",
+      job_type: params.jobType,
+      variables: {},
+      payload: params.payload,
+      idempotency_key: params.idempotencyKey,
+      status: "pending"
+    }).select("id").maybeSingle();
+    if (insErr?.code === "23505") {
+      return { queued: true, outboxId: null, qstashMessageId: null, fallbackPending: false };
+    }
+    outboxId = inserted?.id ?? null;
+  } catch (err) {
+    captureServerException(err, { jobType: params.jobType });
+    return { queued: false, outboxId: null, qstashMessageId: null, fallbackPending: true };
+  }
+  const isPreviewEnv = process.env.VERCEL_ENV === "preview";
+  if (isPreviewEnv && (params.payload.userIds?.length ?? 0) > 5) {
+    return { queued: false, outboxId, qstashMessageId: null, fallbackPending: true };
+  }
+  const qstash = getQStashClient();
+  const previewOrigin = process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL.replace(/^https?:\/\//i, "")}` : "";
+  const callbackBase = isPreviewEnv && previewOrigin ? previewOrigin : cfg.appUrl;
+  const canUsePublicCallback = Boolean(callbackBase && /^https?:\/\//i.test(callbackBase) && !callbackBase.includes("localhost"));
+  if (!qstash || !canUsePublicCallback) {
+    return { queued: false, outboxId, qstashMessageId: null, fallbackPending: true };
+  }
+  const dailyPublished = await redisIncrementDailyCounter("qstash_pub", todayUtcKey());
+  if (dailyPublished !== null && dailyPublished > QSTASH_DAILY_SOFT_LIMIT) {
+    if (outboxId) {
+      await db.from("notification_outbox").update({ last_error: "Deferred to maintenance sweep (QStash daily free-tier soft cap)." }).eq("id", outboxId);
+    }
+    return { queued: false, outboxId, qstashMessageId: null, fallbackPending: true };
+  }
+  try {
+    const published = await qstash.publishJSON({
+      url: `${callbackBase}/api/jobs/qstash`,
+      body: {
+        outboxId,
+        jobType: params.jobType,
+        idempotencyKey: params.idempotencyKey
+      },
+      retries: 2,
+      deduplicationId: params.idempotencyKey,
+      ...params.delaySeconds && params.delaySeconds > 0 ? { delay: params.delaySeconds } : {}
+    });
+    const msgId = published.messageId ?? null;
+    if (outboxId && msgId) {
+      await db.from("notification_outbox").update({ qstash_message_id: msgId }).eq("id", outboxId);
+    }
+    void maybeRecoverPendingOutboxBatch();
+    return { queued: true, outboxId, qstashMessageId: msgId, fallbackPending: false };
+  } catch (err) {
+    captureServerException(err, { jobType: params.jobType });
+    if (outboxId) {
+      await db.from("notification_outbox").update({
+        last_error: err instanceof Error ? err.message.slice(0, 240) : "QStash publish error",
+        next_retry_at: new Date(Date.now() + 12e4).toISOString()
+      }).eq("id", outboxId);
+    }
+    void maybeRecoverPendingOutboxBatch();
+    return { queued: false, outboxId, qstashMessageId: null, fallbackPending: true };
+  }
+}
+async function maybeRecoverPendingOutboxBatch() {
+  try {
+    const acquired = await redisAcquireCooldownLock("outbox_recovery_sweep", 300);
+    if (!acquired) return 0;
+    const db = getServerDb();
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const { data: dueJobs } = await db.from("notification_outbox").select("*").eq("status", "pending").lte("next_retry_at", nowIso).order("created_at", { ascending: true }).limit(5);
+    let processed = 0;
+    for (const item of dueJobs ?? []) {
+      try {
+        await processOutboxRecord(item);
+        processed += 1;
+      } catch (err) {
+        captureServerException(err, { jobType: String(item.job_type ?? "outbox_sweep") });
+      }
+    }
+    return processed;
+  } catch {
+    return 0;
+  }
+}
+async function pingBetterStackHeartbeat(url) {
+  if (process.env.VERCEL_ENV === "preview" && process.env.ALLOW_PREVIEW_HEARTBEAT !== "1") {
+    return { sent: false, status: null };
+  }
+  if (!url || !/^https:\/\//i.test(url)) {
+    return { sent: false, status: null };
+  }
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      signal: AbortSignal.timeout(5e3)
+    });
+    return { sent: res.ok, status: res.status };
+  } catch {
+    return { sent: false, status: null };
+  }
+}
+async function runDailyMaintenanceTask(triggerSource) {
+  const db = getServerDb();
+  const cfg = getServerConfig();
+  const startedMs = Date.now();
+  const { data: runRow } = await db.from("system_maintenance_runs").insert({
+    run_type: "daily_maintenance",
+    status: "running",
+    started_at: (/* @__PURE__ */ new Date()).toISOString()
+  }).select("id").single();
+  let cleanedSessions = 0;
+  let retriedJobs = 0;
+  let removedPushTokens = 0;
+  let lowAttendanceAlerts = 0;
+  try {
+    const cutoffIso = new Date(Date.now() - 3 * 864e5).toISOString();
+    const { data: delSess } = await db.from("auth_sessions").delete().lt("absolute_expires_at", cutoffIso).select("id");
+    cleanedSessions = (delSess ?? []).length;
+    await db.from("otp_challenges").delete().lt("expires_at", cutoffIso);
+    const staleTokenCutoff = new Date(Date.now() - 30 * 864e5).toISOString();
+    const { data: delTokens } = await db.from("push_device_tokens").delete().eq("is_active", false).lt("updated_at", staleTokenCutoff).select("id");
+    removedPushTokens = (delTokens ?? []).length;
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const { data: pendingOutbox } = await db.from("notification_outbox").select("*").eq("status", "pending").lte("next_retry_at", nowIso).order("created_at", { ascending: true }).limit(25);
+    for (const item of pendingOutbox ?? []) {
+      try {
+        await processOutboxRecord(item);
+        retriedJobs += 1;
+      } catch (jobErr) {
+        captureServerException(jobErr, { jobType: String(item.job_type ?? "outbox_sweep") });
+      }
+    }
+    const { data: sett } = await db.from("institution_settings").select("min_attendance_percentage").limit(1).maybeSingle();
+    const minThreshold = Number(sett?.min_attendance_percentage ?? 75);
+    const { data: lowStudents } = await db.from("students").select("id, profile_id").eq("verification_status", "verified").eq("is_active", true).limit(450);
+    const notifyLowIds = [];
+    const todayTag = todayUtcKey();
+    for (const s of (lowStudents ?? []).slice(0, 60)) {
+      if (!s.profile_id) continue;
+      const { data: stats } = await db.rpc("get_student_subject_stats", { p_student_id: s.id });
+      const rows = stats ?? [];
+      const conducted = rows.reduce((a, r) => a + Number(r.total_conducted ?? 0), 0);
+      const attended = rows.reduce((a, r) => a + Number(r.effective_attended ?? 0), 0);
+      if (conducted >= 4 && attended / conducted * 100 < minThreshold) {
+        notifyLowIds.push(s.profile_id);
+      }
+    }
+    if (notifyLowIds.length > 0) {
+      await db.from("notifications").insert(
+        notifyLowIds.map((uid) => ({
+          user_id: uid,
+          title: "Attendance Shortage Reminder",
+          message: `Your overall attendance is currently below ${minThreshold}%. Open your Recovery Planner to stay eligible.`,
+          category: "shortage",
+          link: "/student/recovery-planner"
+        }))
+      );
+      await sendFcmPushToUsers({
+        userIds: notifyLowIds,
+        title: "Attendance Reminder",
+        body: "Check your subject attendance status and recovery plan inside Attendify.",
+        link: "/student/recovery-planner",
+        preferenceKey: "shortage_alerts"
+      });
+      lowAttendanceAlerts = notifyLowIds.length;
+    }
+    const hb = await pingBetterStackHeartbeat(cfg.betterstackHeartbeatUrl);
+    if (runRow?.id) {
+      await db.from("system_maintenance_runs").update({
+        status: "completed",
+        heartbeat_sent: hb.sent,
+        heartbeat_status: hb.status,
+        cleaned_sessions: cleanedSessions,
+        retried_jobs: retriedJobs,
+        removed_push_tokens: removedPushTokens,
+        low_attendance_alerts: lowAttendanceAlerts,
+        duration_ms: Date.now() - startedMs,
+        completed_at: (/* @__PURE__ */ new Date()).toISOString(),
+        error_summary: hb.sent ? null : `Trigger=${triggerSource}; today=${todayTag}; heartbeat_skipped_or_unreached`
+      }).eq("id", runRow.id);
+    }
+    return {
+      ok: true,
+      cleanedSessions,
+      retriedJobs,
+      removedPushTokens,
+      lowAttendanceAlerts,
+      heartbeatSent: hb.sent,
+      heartbeatStatus: hb.status
+    };
+  } catch (err) {
+    captureServerException(err, { jobType: "daily_maintenance" });
+    if (runRow?.id) {
+      await db.from("system_maintenance_runs").update({
+        status: "failed",
+        heartbeat_sent: false,
+        duration_ms: Date.now() - startedMs,
+        completed_at: (/* @__PURE__ */ new Date()).toISOString(),
+        error_summary: err instanceof Error ? err.message.slice(0, 240) : "Maintenance failure"
+      }).eq("id", runRow.id);
+    }
+    throw err;
+  }
+}
+async function processOutboxRecord(record) {
+  const db = getServerDb();
+  const jobType = String(record.job_type ?? record.template_key ?? "");
+  const payload = record.payload ?? {};
+  const outboxId = String(record.id);
+  const attempts = Number(record.attempts ?? 0) + 1;
+  const maxAttempts = Number(record.max_attempts ?? 3);
+  try {
+    await db.from("notification_outbox").update({ status: "processing", attempts }).eq("id", outboxId);
+    const summary = { jobType };
+    if (payload.userIds && payload.userIds.length > 0 && payload.title && payload.body) {
+      if (payload.insertInApp === true) {
+        const rows = payload.userIds.map((uid) => ({
+          user_id: uid,
+          title: payload.title,
+          message: payload.body,
+          category: payload.category ?? "attendance",
+          link: payload.link ?? "/"
+        }));
+        await db.from("notifications").insert(rows);
+        summary.inAppInserted = rows.length;
+      }
+      const pushRes = await sendFcmPushToUsers({
+        userIds: payload.userIds,
+        title: payload.title,
+        body: payload.body,
+        link: payload.link,
+        preferenceKey: payload.preferenceKey
+      });
+      summary.push = pushRes;
+    }
+    if (payload.emailRecipient?.email) {
+      const mailRes = await sendTransactionalEmail({
+        recipientEmail: payload.emailRecipient.email,
+        recipientName: payload.emailRecipient.name,
+        templateKey: payload.emailRecipient.templateKey,
+        variables: payload.emailRecipient.variables,
+        idempotencyKey: `outbox_mail:${String(record.idempotency_key ?? outboxId)}`
+      });
+      summary.emailStatus = mailRes.status;
+    }
+    await db.from("notification_outbox").update({
+      status: "sent",
+      processed_at: (/* @__PURE__ */ new Date()).toISOString(),
+      last_error: null
+    }).eq("id", outboxId);
+    return summary;
+  } catch (err) {
+    const nextStatus = attempts >= maxAttempts ? "dead_letter" : "pending";
+    await db.from("notification_outbox").update({
+      status: nextStatus,
+      last_error: err instanceof Error ? err.message.slice(0, 240) : "Outbox execution failed",
+      next_retry_at: new Date(Date.now() + attempts * 12e4).toISOString()
+    }).eq("id", outboxId);
+    throw err;
+  }
+}
+async function handleQstashCallback(req, res) {
+  if (req.method !== "POST") {
+    return sendJson(res, 405, { error: "Method not allowed." }), true;
+  }
+  const receiver = getQStashReceiver();
+  if (!receiver) {
+    return sendJson(res, 503, { error: "QStash signing keys not configured on server." }), true;
+  }
+  const signature = req.headers["upstash-signature"];
+  const messageIdHeader = req.headers["upstash-message-id"];
+  const qstashMessageId = typeof messageIdHeader === "string" ? messageIdHeader : null;
+  if (typeof signature !== "string" || !signature.trim()) {
+    return sendJson(res, 401, { error: "Missing Upstash-Signature header." }), true;
+  }
+  const rawBody = await readRawBody(req, 256e3);
+  const cfg = getServerConfig();
+  const host = typeof req.headers.host === "string" ? req.headers.host : "";
+  const previewCallbackUrl = process.env.VERCEL_ENV === "preview" && process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL.replace(/^https?:\/\//i, "")}/api/jobs/qstash` : "";
+  const callbackUrl = previewCallbackUrl ? previewCallbackUrl : cfg.appUrl && !cfg.appUrl.includes("localhost") ? `${cfg.appUrl}/api/jobs/qstash` : host ? `https://${host}/api/jobs/qstash` : void 0;
+  try {
+    const valid = await receiver.verify({
+      signature,
+      body: rawBody,
+      url: callbackUrl
+    });
+    if (!valid) {
+      return sendJson(res, 401, { error: "Invalid QStash signature." }), true;
+    }
+  } catch (err) {
+    captureServerException(err, { route: "/jobs/qstash", method: "POST", status: 401 });
+    return sendJson(res, 401, { error: "QStash signature verification failed." }), true;
+  }
+  let parsed = {};
+  try {
+    parsed = JSON.parse(rawBody || "{}");
+  } catch {
+    return sendJson(res, 400, { error: "Invalid QStash JSON payload." }), true;
+  }
+  const jobType = parsed.jobType ?? "daily_maintenance";
+  const idempotencyKey = jobType === "daily_maintenance" ? `maint:kolkata:${todayKolkataKey()}` : parsed.idempotencyKey || (qstashMessageId ? `qmsg:${qstashMessageId}` : `${jobType}:${todayUtcKey()}`);
+  const db = getServerDb();
+  const startedMs = Date.now();
+  const { data: existingExec } = await db.from("background_job_executions").select("id, status, started_at").eq("idempotency_key", idempotencyKey).maybeSingle();
+  if (existingExec?.status === "completed") {
+    return sendJson(res, 200, { ok: true, idempotentSkip: true }), true;
+  }
+  if (existingExec?.status === "processing" && existingExec.started_at) {
+    const startedAgeMs = Date.now() - Date.parse(String(existingExec.started_at));
+    if (Number.isFinite(startedAgeMs) && startedAgeMs < 3e5) {
+      return sendJson(res, 200, { ok: true, idempotentSkip: true, inProgress: true }), true;
+    }
+  }
+  await db.from("background_job_executions").upsert(
+    {
+      idempotency_key: idempotencyKey,
+      job_type: jobType,
+      qstash_message_id: qstashMessageId,
+      status: "processing",
+      started_at: (/* @__PURE__ */ new Date()).toISOString()
+    },
+    { onConflict: "idempotency_key" }
+  );
+  try {
+    let summary = {};
+    if (jobType === "daily_maintenance") {
+      summary = await runDailyMaintenanceTask("qstash_schedule");
+    } else if (parsed.outboxId) {
+      const { data: outboxRow } = await db.from("notification_outbox").select("*").eq("id", parsed.outboxId).maybeSingle();
+      if (outboxRow && outboxRow.status !== "sent") {
+        summary = await processOutboxRecord(outboxRow);
+      } else {
+        summary = { skipped: true, reason: "already_sent_or_missing" };
+      }
+    }
+    await db.from("background_job_executions").update({
+      status: "completed",
+      duration_ms: Date.now() - startedMs,
+      summary,
+      completed_at: (/* @__PURE__ */ new Date()).toISOString()
+    }).eq("idempotency_key", idempotencyKey);
+    return sendJson(res, 200, { ok: true, jobType, summary }), true;
+  } catch (err) {
+    captureServerException(err, { route: "/jobs/qstash", method: "POST", status: 500, jobType });
+    await db.from("background_job_executions").update({
+      status: "failed",
+      duration_ms: Date.now() - startedMs,
+      error_message: err instanceof Error ? err.message.slice(0, 240) : "Job failed",
+      completed_at: (/* @__PURE__ */ new Date()).toISOString()
+    }).eq("idempotency_key", idempotencyKey);
+    return sendJson(res, 500, { error: "Background job execution failed; eligible for retry." }), true;
+  }
+}
+
 // server/routes/adminRoutes.ts
 async function requireVerifiedAdmin(req, res, options) {
   const session = await getSessionFromRequest(req);
@@ -3360,7 +4335,7 @@ async function requireVerifiedAdmin(req, res, options) {
     sendJson(res, 403, { error: "Missing or invalid CSRF token." });
     return null;
   }
-  if (options?.requireMfa && session.hasVerifiedMfa && session.aalLevel !== "aal2") {
+  if (options?.requireMfa !== false && !await isAdminMfaSatisfied(session)) {
     sendJson(res, 403, { error: "Administrator TOTP MFA (AAL2) verification is required for this operation." });
     return null;
   }
@@ -3561,6 +4536,21 @@ async function handleAdminRoute(subPath, req, res) {
       userAgent: ua,
       metadata: { applicationId, emailStatus: emailRes.status }
     });
+    if (decision === "approved" || decision === "rejected") {
+      void enqueueBackgroundJob({
+        jobType: "account_approval_notify",
+        idempotencyKey: `acct_decision:${applicationId}:${decision}`,
+        channel: "push",
+        payload: {
+          userIds: [String(app.user_id)],
+          insertInApp: true,
+          title: decision === "approved" ? "Account Approved" : "Registration Update",
+          body: decision === "approved" ? "Your student registration has been approved. Open Attendify to access your portal." : "An administrator updated your registration status. Check your email for details.",
+          category: "approval",
+          link: decision === "approved" ? "/student/dashboard" : "/account/pending"
+        }
+      });
+    }
     sendJson(res, 200, { ok: true, decision, emailStatus: emailRes.status, emailError: emailRes.error ?? null });
     return true;
   }
@@ -3707,6 +4697,24 @@ async function handleAdminRoute(subPath, req, res) {
     sendJson(res, 200, { ok: true, result });
     return true;
   }
+  if ((subPath === "/jobs/maintenance" || subPath === "/jobs/recover-outbox") && req.method === "POST") {
+    const admin = await requireVerifiedAdmin(req, res, { requireCsrf: true, requireMfa: true });
+    if (!admin) return true;
+    const result = await runDailyMaintenanceTask("admin_manual");
+    await logSecurityEvent({
+      actorId: admin.userId,
+      actorEmail: admin.email,
+      actorRole: "admin",
+      eventType: "ADMIN_MAINTENANCE_EXECUTED",
+      severity: "info",
+      aalLevel: admin.aalLevel,
+      ipHash,
+      userAgent: ua,
+      metadata: result
+    });
+    sendJson(res, 200, result);
+    return true;
+  }
   return false;
 }
 
@@ -3751,8 +4759,8 @@ async function handleDashboardRoute(subPath, req, res) {
     if (session.role !== "admin") {
       return sendJson(res, 403, { error: "Administrator privileges required." }), true;
     }
-    if (session.hasVerifiedMfa && session.aalLevel !== "aal2") {
-      return sendJson(res, 403, { error: "Administrator MFA (AAL2) step-up required." }), true;
+    if (!await isAdminMfaSatisfied(session)) {
+      return sendJson(res, 403, { error: "Administrator MFA (AAL2) enrollment and verification required." }), true;
     }
     const cacheKey = buildCacheKey(instId, "admin", "overview");
     const { data, cacheStatus } = await redisCacheGetOrSet({
@@ -3807,6 +4815,9 @@ async function handleDashboardRoute(subPath, req, res) {
           db.from("activity_logs").select("*, actor:profiles(full_name, email)").order("created_at", { ascending: false }).limit(8)
         ]);
         const todayMarks = todayRecRes.data ?? [];
+        if (stAll.error && deptRes.error && subRes.error) {
+          throw new HttpError(503, `Database temporarily unavailable: ${stAll.error.message}`);
+        }
         const attendedToday = todayMarks.filter((r) => ["present", "late", "approved_leave"].includes(r.status)).length;
         const conductedToday = (sessRes.data ?? []).length;
         const scheduledToday = ttTodayRes.count ?? 0;
@@ -3886,6 +4897,9 @@ async function handleDashboardRoute(subPath, req, res) {
         const sortedLectures = (ttRes.data ?? []).sort(
           (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
         );
+        if (assignRes.error && ttRes.error && sessRecentRes.error) {
+          throw new HttpError(503, `Database temporarily unavailable: ${assignRes.error.message}`);
+        }
         return {
           ok: true,
           source: "fallback",
@@ -3944,6 +4958,9 @@ async function handleDashboardRoute(subPath, req, res) {
           db.from("academic_calendar").select("*").eq("academic_year_id", studentRow.academic_year_id ?? "").gte("event_date", today).order("event_date").limit(4),
           db.from("announcements").select("*").order("publish_at", { ascending: false }).limit(5)
         ]);
+        if (statsRes.error && recRes.error && ttRes.error) {
+          throw new HttpError(503, `Database temporarily unavailable: ${statsRes.error.message}`);
+        }
         const allRecs = recRes.data ?? [];
         const theoryList = allRecs.filter((r) => r.session?.lecture_type === "Theory" || r.session?.lecture_type === "Tutorial");
         const practicalList = allRecs.filter((r) => r.session?.lecture_type === "Practical");
@@ -4033,6 +5050,9 @@ async function handleDashboardRoute(subPath, req, res) {
       scopeKey = "student_div";
       scopeId = studentDivisionId;
     } else if (session.role === "admin") {
+      if (!await isAdminMfaSatisfied(session)) {
+        return sendJson(res, 403, { error: "Administrator MFA (AAL2) enrollment and verification required." }), true;
+      }
       scopeKey = "admin";
       scopeId = "all";
     } else {
@@ -4064,6 +5084,9 @@ async function handleDashboardRoute(subPath, req, res) {
               return q;
             })()
           ]);
+          if (tsRes.error && subRes.error && entriesRes.error) {
+            throw new HttpError(503, `Database temporarily unavailable: ${tsRes.error.message}`);
+          }
           return {
             timeSlots: tsRes.data ?? [],
             divisions: divRes.data ?? [],
@@ -4079,7 +5102,8 @@ async function handleDashboardRoute(subPath, req, res) {
         ttlSeconds: CACHE_TTL.DASHBOARD_SUMMARY,
         fenceKey,
         fetcher: async () => {
-          const { data } = await db.from("attendance_sessions").select("*").eq("session_date", today);
+          const { data, error } = await db.from("attendance_sessions").select("*").eq("session_date", today);
+          if (error) throw new HttpError(503, `Database temporarily unavailable: ${error.message}`);
           return data ?? [];
         }
       })
@@ -4103,7 +5127,8 @@ async function handleDashboardRoute(subPath, req, res) {
       key: cacheKey,
       ttlSeconds: CACHE_TTL.NOTIFICATION_COUNT,
       fetcher: async () => {
-        const { count } = await db.from("notifications").select("id", { count: "exact", head: true }).eq("user_id", session.userId).eq("is_read", false);
+        const { count, error } = await db.from("notifications").select("id", { count: "exact", head: true }).eq("user_id", session.userId).eq("is_read", false);
+        if (error) throw new HttpError(503, `Database temporarily unavailable: ${error.message}`);
         return { count: count ?? 0 };
       }
     });
@@ -4114,19 +5139,48 @@ async function handleDashboardRoute(subPath, req, res) {
     if (session.role !== "admin") {
       return sendJson(res, 403, { error: "Administrator privileges required." }), true;
     }
+    if (!await isAdminMfaSatisfied(session)) {
+      return sendJson(res, 403, { error: "Administrator MFA (AAL2) enrollment and verification required." }), true;
+    }
     const dbStart = performance.now();
-    const [redisHealth, dbHealthRes, activeSessRes, quota, settingsRes] = await Promise.all([
+    const [
+      redisHealth,
+      dbHealthRes,
+      activeSessRes,
+      quota,
+      settingsRes,
+      outboxPendingRes,
+      outboxFailedRes,
+      outboxDeadRes,
+      outboxSentRes,
+      jobsCompletedRes,
+      jobsFailedRes,
+      recentJobErrorsRes,
+      maintLatestRes,
+      pushTokensRes,
+      secErrorsRes
+    ] = await Promise.all([
       pingRedisHealth(),
       db.from("institution_settings").select("id").limit(1).maybeSingle(),
       db.from("auth_sessions").select("id", { count: "exact", head: true }).is("revoked_at", null).gt("idle_expires_at", (/* @__PURE__ */ new Date()).toISOString()),
       getBrevoQuotaStats(),
-      db.from("institution_settings").select("daily_email_budget").limit(1).maybeSingle()
+      db.from("institution_settings").select("daily_email_budget").limit(1).maybeSingle(),
+      db.from("notification_outbox").select("id", { count: "exact", head: true }).eq("status", "pending"),
+      db.from("notification_outbox").select("id", { count: "exact", head: true }).eq("status", "failed"),
+      db.from("notification_outbox").select("id", { count: "exact", head: true }).eq("status", "dead_letter"),
+      db.from("notification_outbox").select("id", { count: "exact", head: true }).eq("status", "sent"),
+      db.from("background_job_executions").select("id", { count: "exact", head: true }).eq("status", "completed"),
+      db.from("background_job_executions").select("id", { count: "exact", head: true }).in("status", ["failed", "dead_letter"]),
+      db.from("background_job_executions").select("id, job_type, status, error_message, created_at").in("status", ["failed", "dead_letter"]).order("created_at", { ascending: false }).limit(8),
+      db.from("system_maintenance_runs").select("*").eq("run_type", "daily_maintenance").order("started_at", { ascending: false }).limit(1).maybeSingle(),
+      db.from("push_device_tokens").select("id", { count: "exact", head: true }).eq("is_active", true),
+      db.from("security_audit_logs").select("id, event_type, severity, created_at").in("severity", ["high", "critical"]).order("created_at", { ascending: false }).limit(6)
     ]);
     const dbPingMs = Number((performance.now() - dbStart).toFixed(1));
     const apiPerf = getApiPerformanceSummary();
     const totalApiReqs = apiPerf.routes.reduce((s, r) => s + r.count, 0);
     const totalApiErrors = apiPerf.routes.reduce((s, r) => s + r.errorCount, 0);
-    const dailyRedisLimitRef = 16666;
+    const dailyRedisLimitRef = 1e4;
     const estCommandsToday = redisHealth.telemetry.commandsEstimated;
     const redisPct = Math.min(100, Number((estCommandsToday / dailyRedisLimitRef * 100).toFixed(1)));
     const brevoBudget = Number(settingsRes.data?.daily_email_budget ?? quota.budget ?? 300);
@@ -4158,9 +5212,19 @@ async function handleDashboardRoute(subPath, req, res) {
         message: `Database connectivity error: ${dbHealthRes.error.message}`
       });
     }
+    const pendingJobsCount = outboxPendingRes.count ?? 0;
+    const failedJobsCount = (outboxFailedRes.count ?? 0) + (outboxDeadRes.count ?? 0);
+    if (failedJobsCount > 0) {
+      warnings.push({
+        level: "warning",
+        source: "QStash Outbox",
+        message: `${failedJobsCount} background job(s) require inspection or recovery sweep.`
+      });
+    }
     sendJson(res, 200, {
       ok: true,
       checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      configStatus: cfg.statusReport,
       redis: {
         ...redisHealth,
         dailyReferenceLimit: dailyRedisLimitRef,
@@ -4179,6 +5243,18 @@ async function handleDashboardRoute(subPath, req, res) {
         sentToday,
         dailyBudget: brevoBudget,
         usagePct: brevoPct
+      },
+      jobs: {
+        pendingOutbox: pendingJobsCount,
+        failedOutbox: failedJobsCount,
+        sentOutbox: outboxSentRes.count ?? 0,
+        completedExecutions: jobsCompletedRes.count ?? 0,
+        failedExecutions: jobsFailedRes.count ?? 0,
+        activePushDevices: pushTokensRes.count ?? 0,
+        qstashDailyFreeLimit: 500,
+        lastMaintenance: maintLatestRes.data ?? null,
+        recentJobErrors: recentJobErrorsRes.data ?? [],
+        recentSecurityAlerts: secErrorsRes.data ?? []
       },
       api: {
         ...apiPerf,
@@ -4232,6 +5308,9 @@ async function handleDataRoute(subPath, req, res) {
   const payload = body.payload;
   const db = getServerDb();
   if (operation === "select" && PUBLIC_READ_TABLES.has(table)) {
+    if (hasForbiddenSelectEmbedding(selectCols, "public")) {
+      return sendJson(res, 403, { error: "Nested resource joins are prohibited on public queries." }), true;
+    }
     let q = db.from(table).select(selectCols);
     for (const f of filters) {
       if (f.op === "eq") q = q.eq(f.col, f.val);
@@ -4249,6 +5328,9 @@ async function handleDataRoute(subPath, req, res) {
   }
   if (operation !== "select" && !verifyCsrfHeader(req, session)) {
     return sendJson(res, 403, { error: "Invalid or missing CSRF header." }), true;
+  }
+  if (hasForbiddenSelectEmbedding(selectCols, session.role === "admin" ? "admin" : "non_admin")) {
+    return sendJson(res, 403, { error: "Requested resource embedding is prohibited." }), true;
   }
   if (operation === "select" && ACTIVE_READ_TABLES.has(table)) {
     let q = db.from(table).select(selectCols);
@@ -4298,7 +5380,7 @@ async function handleDataRoute(subPath, req, res) {
 }
 
 // server/services/rpcBridge.ts
-import crypto5 from "node:crypto";
+import crypto6 from "node:crypto";
 function sendRpcError(res, status, message, code = "P0001") {
   sendJson(res, status, { message, error: message, code });
   return true;
@@ -4410,7 +5492,20 @@ async function handleGatewayRpc(rpcName, payload, session, res) {
         metadata: { subject_id: pSubjectId, division_id: pDivisionId, batch_id: pBatchId, session_date: pSessionDate }
       }),
       invalidateAttendanceMutationCaches({ studentIds, teacherId }),
-      ...notifRows.map((n) => invalidateNotificationUnreadCache(n.user_id))
+      ...notifRows.map((n) => invalidateNotificationUnreadCache(n.user_id)),
+      notifRows.length > 0 ? enqueueBackgroundJob({
+        jobType: "attendance_submitted_batch",
+        idempotencyKey: `att_push:${sessRow.id}`,
+        channel: "push",
+        payload: {
+          userIds: notifRows.map((n) => n.user_id),
+          title: "Attendance Updated",
+          body: `Classroom attendance recorded for ${pSessionDate}. Open Attendify to review.`,
+          category: "attendance",
+          link: "/student/history",
+          preferenceKey: "attendance_updates"
+        }
+      }) : Promise.resolve()
     ]);
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");
@@ -4590,6 +5685,16 @@ async function handleGatewayRpc(rpcName, payload, session, res) {
       if (!tRow || corr.teacher_id !== tRow.id) {
         return sendRpcError(res, 403, "Only administrators or the owning teacher can review this correction request");
       }
+    } else if (session.role === "hod") {
+      const [{ data: hodRows }, { data: stCourse }] = await Promise.all([
+        db.from("hod_departments").select("department_id").eq("profile_id", session.userId),
+        db.from("students").select("course:courses(department_id)").eq("id", corr.student_id).maybeSingle()
+      ]);
+      const hodDepts = new Set((hodRows ?? []).map((r) => String(r.department_id)));
+      const stDept = String(stCourse?.course?.department_id ?? "");
+      if (!stDept || !hodDepts.has(stDept)) {
+        return sendRpcError(res, 403, "HOD may only review correction requests within their assigned department");
+      }
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     await db.from("attendance_corrections").update({
@@ -4619,7 +5724,20 @@ async function handleGatewayRpc(rpcName, payload, session, res) {
         metadata: { record_id: corr.record_id, new_status: corr.updated_status }
       }),
       invalidateAttendanceMutationCaches({ studentIds: [corr.student_id], teacherId: corr.teacher_id }),
-      stRow?.profile_id ? invalidateNotificationUnreadCache(stRow.profile_id) : Promise.resolve()
+      stRow?.profile_id ? invalidateNotificationUnreadCache(stRow.profile_id) : Promise.resolve(),
+      stRow?.profile_id ? enqueueBackgroundJob({
+        jobType: "attendance_correction_notify",
+        idempotencyKey: `corr_push:${pCorrectionId}:${pDecision}`,
+        channel: "push",
+        payload: {
+          userIds: [stRow.profile_id],
+          title: `Correction ${pDecision === "approved" ? "Approved" : "Rejected"}`,
+          body: "An attendance correction request was reviewed. Open Attendify for details.",
+          category: "correction",
+          link: "/student/corrections",
+          preferenceKey: "corrections"
+        }
+      }) : Promise.resolve()
     ]);
     res.statusCode = 204;
     res.end();
@@ -4637,6 +5755,31 @@ async function handleGatewayRpc(rpcName, payload, session, res) {
     }
     const { data: leave } = await db.from("leave_applications").select("*").eq("id", pLeaveId).maybeSingle();
     if (!leave) return sendRpcError(res, 404, "Leave application not found");
+    if (session.role === "teacher" || session.role === "hod") {
+      const { data: stInfo } = await db.from("students").select("id, course_id, division_id, semester:semesters(semester_number), course:courses(department_id)").eq("id", leave.student_id).maybeSingle();
+      if (session.role === "hod") {
+        const { data: hodRows } = await db.from("hod_departments").select("department_id").eq("profile_id", session.userId);
+        const hodDepts = new Set((hodRows ?? []).map((r) => String(r.department_id)));
+        const stDept = String(stInfo?.course?.department_id ?? "");
+        if (!stDept || !hodDepts.has(stDept)) {
+          return sendRpcError(res, 403, "HOD may only review leave requests for students in their department");
+        }
+      } else {
+        const { data: tRow } = await db.from("teachers").select("id, class_teacher_course_id, class_teacher_year").eq("profile_id", session.userId).maybeSingle();
+        if (!tRow) return sendRpcError(res, 403, "Active teacher profile required");
+        const semNum = Number(stInfo?.semester?.semester_number ?? 1);
+        const stYear = Math.ceil(semNum / 2);
+        const isClassTeacher = Boolean(stInfo?.course_id) && tRow.class_teacher_course_id === stInfo?.course_id && Number(tRow.class_teacher_year) === stYear;
+        if (!isClassTeacher && stInfo?.division_id) {
+          const { data: assign } = await db.from("teacher_subject_assignments").select("id").eq("teacher_id", tRow.id).eq("division_id", stInfo.division_id).limit(1).maybeSingle();
+          if (!assign) {
+            return sendRpcError(res, 403, "Teachers may only review leave requests for their own class or division");
+          }
+        } else if (!isClassTeacher) {
+          return sendRpcError(res, 403, "Teachers may only review leave requests for their own class or division");
+        }
+      }
+    }
     const startMs = (/* @__PURE__ */ new Date(`${leave.start_date}T00:00:00Z`)).getTime();
     const endMs = (/* @__PURE__ */ new Date(`${leave.end_date}T00:00:00Z`)).getTime();
     const durationDays = Math.max(1, Math.round((endMs - startMs) / 864e5) + 1);
@@ -4689,7 +5832,20 @@ async function handleGatewayRpc(rpcName, payload, session, res) {
         metadata: { student_id: leave.student_id, auto_updated_records: updatedCount }
       }),
       invalidateAttendanceMutationCaches({ studentIds: [leave.student_id], teacherId: null }),
-      stRow?.profile_id ? invalidateNotificationUnreadCache(stRow.profile_id) : Promise.resolve()
+      stRow?.profile_id ? invalidateNotificationUnreadCache(stRow.profile_id) : Promise.resolve(),
+      stRow?.profile_id ? enqueueBackgroundJob({
+        jobType: "leave_decision_notify",
+        idempotencyKey: `leave_push:${pLeaveId}:${finalStatus}`,
+        channel: "push",
+        payload: {
+          userIds: [stRow.profile_id],
+          title: "Leave Request Updated",
+          body: `Your leave application status is now ${finalStatus.replace("_", " ")}.`,
+          category: "approval",
+          link: "/student/leaves",
+          preferenceKey: "attendance_updates"
+        }
+      }) : Promise.resolve()
     ]);
     res.statusCode = 204;
     res.end();
@@ -4765,7 +5921,7 @@ async function handleGatewayRpc(rpcName, payload, session, res) {
       return sendRpcError(res, 400, `Payment amount must be between 0.01 and outstanding balance (${due})`);
     }
     const ymd = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10).replace(/-/g, "");
-    const receipt = `RCPT-${ymd}-${crypto5.randomBytes(3).toString("hex").toUpperCase()}`;
+    const receipt = `RCPT-${ymd}-${crypto6.randomBytes(3).toString("hex").toUpperCase()}`;
     const { data: payRow, error: payErr } = await db.from("fine_payments").insert({
       assessment_id: pAssessmentId,
       student_id: assess.student_id,
@@ -4793,6 +5949,144 @@ async function handleGatewayRpc(rpcName, payload, session, res) {
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify(payRow.id));
+    return true;
+  }
+  if (rpcName === "teacher_add_own_subject_allocation") {
+    if (session.role !== "teacher") {
+      return sendRpcError(res, 403, "Only approved teachers can manage their subject allocations");
+    }
+    const { data: tRow } = await db.from("teachers").select("id, department_id, approval_status, is_active").eq("profile_id", session.userId).maybeSingle();
+    if (!tRow || tRow.approval_status !== "approved" || !tRow.is_active) {
+      return sendRpcError(res, 403, "Only approved active teachers can add subject allocations");
+    }
+    const pDivisionId = String(payload.p_division_id ?? "").trim();
+    const pAcademicYearId = String(payload.p_academic_year_id ?? "").trim();
+    const pSemesterId = String(payload.p_semester_id ?? "").trim();
+    const pExistingSubjectId = payload.p_existing_subject_id ? String(payload.p_existing_subject_id).trim() : null;
+    if (!pDivisionId || !pAcademicYearId || !pSemesterId) {
+      return sendRpcError(res, 400, "Division, academic year, and semester are required");
+    }
+    let subjectId = pExistingSubjectId;
+    if (!subjectId) {
+      const code = String(payload.p_code ?? "").trim().toUpperCase();
+      const name = String(payload.p_name ?? "").trim();
+      if (!code || !name) {
+        return sendRpcError(res, 400, "Subject code and name are required");
+      }
+      const { data: createdSub, error: subErr } = await db.from("subjects").insert({
+        department_id: tRow.department_id,
+        course_id: payload.p_course_id ? String(payload.p_course_id) : null,
+        semester_id: pSemesterId,
+        code,
+        name,
+        credits: Number(payload.p_credits ?? 4),
+        lecture_type: String(payload.p_lecture_type ?? "Theory"),
+        total_planned_lectures: Number(payload.p_total_planned_lectures ?? 40),
+        is_active: true
+      }).select("id").single();
+      if (subErr || !createdSub) {
+        return sendRpcError(res, 400, subErr?.message ?? "Failed to create subject");
+      }
+      subjectId = createdSub.id;
+    }
+    const { error: assignErr } = await db.from("teacher_subject_assignments").insert({
+      teacher_id: tRow.id,
+      subject_id: subjectId,
+      division_id: pDivisionId,
+      academic_year_id: pAcademicYearId,
+      semester_id: pSemesterId
+    });
+    if (assignErr) {
+      return sendRpcError(res, assignErr.code === "23505" ? 409 : 400, assignErr.message);
+    }
+    await Promise.all([
+      invalidateTimetableCaches(),
+      invalidateAttendanceMutationCaches({ studentIds: [], teacherId: tRow.id })
+    ]);
+    res.statusCode = 204;
+    res.end();
+    return true;
+  }
+  if (rpcName === "set_own_class_teacher_role") {
+    if (session.role !== "teacher") {
+      return sendRpcError(res, 403, "Only teachers can update class teacher assignments");
+    }
+    const { data: tRow } = await db.from("teachers").select("id, approval_status, is_active").eq("profile_id", session.userId).maybeSingle();
+    if (!tRow || tRow.approval_status !== "approved" || !tRow.is_active) {
+      return sendRpcError(res, 403, "Active approved teacher profile required");
+    }
+    const pCourseId = payload.p_course_id ? String(payload.p_course_id) : null;
+    const pYear = payload.p_year !== null && payload.p_year !== void 0 ? Number(payload.p_year) : null;
+    if (pCourseId && pYear) {
+      const { data: conflict } = await db.from("teachers").select("id").eq("class_teacher_course_id", pCourseId).eq("class_teacher_year", pYear).neq("id", tRow.id).maybeSingle();
+      if (conflict) {
+        return sendRpcError(res, 409, "Another teacher is already assigned as Class Teacher for this course and year");
+      }
+    }
+    const { error: updErr } = await db.from("teachers").update({
+      class_teacher_course_id: pCourseId,
+      class_teacher_year: pYear
+    }).eq("id", tRow.id);
+    if (updErr) return sendRpcError(res, 400, updErr.message);
+    res.statusCode = 204;
+    res.end();
+    return true;
+  }
+  if (rpcName === "delete_subject_and_analytics") {
+    if (!["admin", "teacher"].includes(session.role)) {
+      return sendRpcError(res, 403, "Unauthorized to delete subject analytics");
+    }
+    const pSubjectId = String(payload.p_subject_id ?? "").trim();
+    if (!pSubjectId) {
+      return sendRpcError(res, 400, "Subject ID is required");
+    }
+    let actorTeacherId = null;
+    if (session.role === "teacher") {
+      const { data: tRow } = await db.from("teachers").select("id, approval_status, is_active").eq("profile_id", session.userId).maybeSingle();
+      if (!tRow || tRow.approval_status !== "approved" || !tRow.is_active) {
+        return sendRpcError(res, 403, "Active approved teacher record required");
+      }
+      actorTeacherId = tRow.id;
+      const { data: allAssigns } = await db.from("teacher_subject_assignments").select("teacher_id").eq("subject_id", pSubjectId);
+      const assigns = allAssigns ?? [];
+      const ownsSubject = assigns.some((a) => a.teacher_id === tRow.id);
+      const sharedWithOther = assigns.some((a) => a.teacher_id !== tRow.id);
+      if (!ownsSubject || sharedWithOther) {
+        return sendRpcError(
+          res,
+          403,
+          "Teachers can only delete subjects exclusively assigned to themselves. Contact an administrator for shared subjects."
+        );
+      }
+    }
+    const { data: sessions } = await db.from("attendance_sessions").select("id").eq("subject_id", pSubjectId);
+    const sessionIds = (sessions ?? []).map((s) => s.id);
+    if (sessionIds.length > 0) {
+      await db.from("attendance_records").delete().in("session_id", sessionIds);
+    }
+    await db.from("attendance_sessions").delete().eq("subject_id", pSubjectId);
+    await db.from("timetable_entries").delete().eq("subject_id", pSubjectId);
+    await db.from("qr_attendance_tokens").delete().eq("subject_id", pSubjectId);
+    await db.from("attendance_drafts").delete().eq("subject_id", pSubjectId);
+    await db.from("teacher_subject_assignments").delete().eq("subject_id", pSubjectId);
+    const { error: subDelErr } = await db.from("subjects").delete().eq("id", pSubjectId);
+    if (subDelErr) {
+      return sendRpcError(res, 400, subDelErr.message);
+    }
+    await Promise.all([
+      db.from("activity_logs").insert({
+        actor_id: session.userId,
+        actor_role: session.role,
+        action: "SUBJECT_DELETED_WITH_ANALYTICS",
+        entity_type: "subject",
+        entity_id: pSubjectId,
+        metadata: { deleted_sessions: sessionIds.length }
+      }),
+      invalidateTimetableCaches(),
+      invalidateAttendanceMutationCaches({ studentIds: [], teacherId: actorTeacherId })
+    ]);
+    res.statusCode = 204;
+    res.end();
     return true;
   }
   return null;
@@ -4824,6 +6118,136 @@ var STUDENT_OWNED_TABLES = /* @__PURE__ */ new Set([
   "attendance_corrections",
   "qr_checkins"
 ]);
+var TEACHER_GET_TABLES = /* @__PURE__ */ new Set([
+  "subjects",
+  "time_slots",
+  "timetable_entries",
+  "academic_calendar",
+  "batches",
+  "teachers",
+  "announcements",
+  "attendance_sessions",
+  "attendance_records",
+  "students",
+  "student_enrollments",
+  "teacher_subject_assignments",
+  "attendance_drafts",
+  "attendance_corrections",
+  "leave_applications",
+  "qr_attendance_tokens",
+  "qr_checkins",
+  "departments",
+  "courses",
+  "academic_years",
+  "semesters",
+  "divisions",
+  "profiles"
+]);
+var HOD_GET_TABLES = /* @__PURE__ */ new Set([
+  "teachers",
+  "courses",
+  "departments",
+  "subjects",
+  "academic_years",
+  "semesters",
+  "divisions",
+  "batches",
+  "time_slots",
+  "timetable_entries",
+  "attendance_sessions",
+  "attendance_records",
+  "students",
+  "student_enrollments",
+  "attendance_corrections",
+  "leave_applications",
+  "announcements",
+  "academic_calendar",
+  "profiles"
+]);
+var PARENT_CATALOG_GET_TABLES = /* @__PURE__ */ new Set([
+  "announcements",
+  "subjects",
+  "time_slots",
+  "timetable_entries",
+  "academic_calendar",
+  "fine_policies",
+  "courses",
+  "departments",
+  "academic_years",
+  "semesters",
+  "divisions",
+  "teachers",
+  "attendance_sessions"
+]);
+var PARENT_STUDENT_SCOPED_TABLES = /* @__PURE__ */ new Set([
+  "attendance_records",
+  "leave_applications",
+  "fine_assessments",
+  "fine_payments",
+  "attendance_corrections"
+]);
+var SAFE_PROFILE_FIELDS = [
+  "full_name",
+  "phone",
+  "avatar_url",
+  "notification_preferences",
+  "login_email_verification_enabled"
+];
+function hasEncodedOrRawTraversal(raw) {
+  if (!raw.startsWith("/rest/v1/")) return true;
+  if (/[\r\n\0\\]/.test(raw) || raw.includes("..") || raw.includes("//")) return true;
+  if (/%(?:2e|2f|5c|00|25)/i.test(raw)) return true;
+  let decoded = raw;
+  for (let pass = 0; pass < 3; pass += 1) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (/[\r\n\0\\]/.test(next) || next.includes("..") || next.includes("//")) return true;
+      if (next === decoded) break;
+      decoded = next;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+function sanitizeSafeProfilePatch(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const p = payload;
+  const safePatch = {};
+  for (const k of SAFE_PROFILE_FIELDS) {
+    if (k in p) safePatch[k] = p[k];
+  }
+  return Object.keys(safePatch).length > 0 ? safePatch : null;
+}
+async function handleSharedSelfGateway(targetName, method, parsedUrl, payload, preferHeader, session, cfg, res) {
+  if (method === "GET" && ["notifications", "login_history", "trusted_devices"].includes(targetName)) {
+    parsedUrl.searchParams.set("user_id", `eq.${session.userId}`);
+    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res);
+  }
+  if (targetName === "notifications" && method === "PATCH") {
+    parsedUrl.searchParams.set("user_id", `eq.${session.userId}`);
+    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res, {
+      targetName,
+      userId: session.userId
+    });
+  }
+  if (targetName === "trusted_devices" && method === "DELETE") {
+    parsedUrl.searchParams.set("user_id", `eq.${session.userId}`);
+    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res, {
+      targetName,
+      userId: session.userId
+    });
+  }
+  if (targetName === "profiles" && method === "PATCH") {
+    const safePatch = sanitizeSafeProfilePatch(payload);
+    if (!safePatch) {
+      return sendJson(res, 400, { error: "No permitted profile fields supplied." }), true;
+    }
+    parsedUrl.searchParams.set("id", `eq.${session.userId}`);
+    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, safePatch, preferHeader, res);
+  }
+  return null;
+}
 async function handleRestGateway(req, res) {
   if (req.method !== "POST") {
     return false;
@@ -4834,21 +6258,74 @@ async function handleRestGateway(req, res) {
   }
   const body = await readJsonBody(req, 512e3);
   const method = String(body.method ?? "GET").toUpperCase();
-  const pathAndQuery = String(body.pathAndQuery ?? "");
+  if (!["GET", "POST", "PATCH", "DELETE", "HEAD"].includes(method)) {
+    return sendJson(res, 405, { error: "Unsupported HTTP method." }), true;
+  }
+  const rawPathAndQuery = String(body.pathAndQuery ?? "");
   const preferHeader = typeof body.prefer === "string" ? body.prefer : void 0;
   const payload = body.payload;
-  if (!pathAndQuery.startsWith("/rest/v1/")) {
+  if (hasEncodedOrRawTraversal(rawPathAndQuery)) {
     return sendJson(res, 400, { error: "Invalid REST path" }), true;
   }
-  const parsedUrl = new URL(pathAndQuery, "http://localhost");
-  const relPath = parsedUrl.pathname.replace(/^\/rest\/v1\//, "");
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawPathAndQuery, "http://localhost");
+  } catch {
+    return sendJson(res, 400, { error: "Malformed REST path" }), true;
+  }
+  if (parsedUrl.origin !== "http://localhost" || !parsedUrl.pathname.startsWith("/rest/v1/")) {
+    return sendJson(res, 400, { error: "Invalid REST target path" }), true;
+  }
+  const pathAndQuery = `${parsedUrl.pathname}${parsedUrl.search}`;
+  const relPath = parsedUrl.pathname.replace(/^\/rest\/v1\//, "").replace(/\/+$/, "");
   const isRpc = relPath.startsWith("rpc/");
-  const targetName = isRpc ? relPath.slice(4) : relPath.split("/")[0];
+  const targetName = isRpc ? relPath.slice(4) : relPath;
+  if (!/^[a-z0-9_]+$/.test(targetName)) {
+    return sendJson(res, 400, { error: "Malformed REST resource identifier." }), true;
+  }
   if (HARD_BLOCKED_TABLES.has(targetName)) {
     return sendJson(res, 403, { error: "Direct access to protected security tables is prohibited." }), true;
   }
+  const selectParam = parsedUrl.searchParams.get("select");
   if (!isRpc && method === "GET" && PUBLIC_GET_TABLES.has(targetName)) {
+    if (hasForbiddenSelectEmbedding(selectParam, "public")) {
+      return sendJson(res, 403, { error: "Nested resource joins are not permitted on public queries." }), true;
+    }
     return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res);
+  }
+  if (!isRpc && method === "POST" && targetName === "demo_requests" && payload && typeof payload === "object") {
+    const rl = await consumeRateLimit(`demo_req:${getIpHash(req)}`, 8, 3600, 900);
+    if (!rl.allowed) {
+      return sendJson(res, 429, { error: "Too many requests. Please wait before submitting again." }), true;
+    }
+    const p = payload;
+    const safeDemo = {
+      full_name: String(p.full_name ?? "").trim().slice(0, 120),
+      email: String(p.email ?? "").trim().toLowerCase().slice(0, 160),
+      institution_name: String(p.institution_name ?? "").trim().slice(0, 180),
+      role_title: p.role_title ? String(p.role_title).trim().slice(0, 120) : null,
+      student_count_range: p.student_count_range ? String(p.student_count_range).trim().slice(0, 60) : null,
+      message: p.message ? String(p.message).trim().slice(0, 1200) : null
+    };
+    if (!safeDemo.full_name || !safeDemo.email || !safeDemo.institution_name) {
+      return sendJson(res, 400, { error: "Missing required demo request fields." }), true;
+    }
+    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, "POST", "/rest/v1/demo_requests", safeDemo, preferHeader, res);
+  }
+  if (isRpc && method === "POST" && targetName === "lookup_teacher_invitation" && payload && typeof payload === "object") {
+    const pToken = String(payload.p_token ?? "").trim();
+    if (!pToken) {
+      return sendJson(res, 400, { error: "Invitation token required." }), true;
+    }
+    return forwardRest(
+      cfg.supabaseUrl,
+      cfg.supabaseSecretKey,
+      "POST",
+      "/rest/v1/rpc/lookup_teacher_invitation",
+      { p_token: pToken },
+      preferHeader,
+      res
+    );
   }
   const session = await getSessionFromRequest(req);
   if (!session || session.profileStatus !== "active") {
@@ -4861,8 +6338,11 @@ async function handleRestGateway(req, res) {
   if (method !== "GET" && ["security_audit_logs", "email_delivery_logs", "notification_outbox"].includes(targetName)) {
     return sendJson(res, 403, { error: "Audit logs are immutable." }), true;
   }
-  if (session.role === "admin" && session.hasVerifiedMfa && session.aalLevel !== "aal2") {
-    return sendJson(res, 403, { error: "Administrator MFA (AAL2) step-up required." }), true;
+  if (session.role === "admin" && !await isAdminMfaSatisfied(session)) {
+    return sendJson(res, 403, { error: "Administrator MFA (AAL2) enrollment and verification required." }), true;
+  }
+  if (hasForbiddenSelectEmbedding(selectParam, session.role === "admin" ? "admin" : "non_admin")) {
+    return sendJson(res, 403, { error: "Requested resource embedding is prohibited." }), true;
   }
   if (isRpc) {
     const rpcHandled = await handleGatewayRpc(
@@ -4883,12 +6363,27 @@ async function handleRestGateway(req, res) {
     });
   }
   if (session.role === "student") {
-    const { data: st } = await db.from("students").select("id").eq("profile_id", session.userId).eq("verification_status", "verified").eq("is_active", true).maybeSingle();
-    if (!st) {
+    let studentId = session.studentId;
+    if (studentId === void 0) {
+      const { data: st2, error: stErr } = await db.from("students").select("id").eq("profile_id", session.userId).eq("verification_status", "verified").eq("is_active", true).maybeSingle();
+      if (stErr) {
+        const isTimeout = /abort|timeout|timed out/i.test(stErr.message);
+        return sendJson(res, isTimeout ? 504 : 503, {
+          error: isTimeout ? "Database lookup timed out." : "Database connection temporarily unavailable."
+        }), true;
+      }
+      studentId = st2?.id ?? null;
+    }
+    if (!studentId) {
       return sendJson(res, 403, { error: "Verified active student record required." }), true;
     }
+    const st = { id: studentId };
     if (isRpc) {
       if (targetName === "get_student_subject_stats" && payload && typeof payload === "object") {
+        const requestedId = payload.p_student_id;
+        if (typeof requestedId === "string" && requestedId && requestedId !== st.id) {
+          return sendJson(res, 403, { error: "Students may only view their own attendance statistics." }), true;
+        }
         const safePayload = { ...payload, p_student_id: st.id };
         return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, safePayload, preferHeader, res);
       }
@@ -4901,17 +6396,23 @@ async function handleRestGateway(req, res) {
       }
       return sendJson(res, 403, { error: "Unauthorized RPC for student role." }), true;
     }
+    const sharedHandled = await handleSharedSelfGateway(targetName, method, parsedUrl, payload, preferHeader, session, cfg, res);
+    if (sharedHandled !== null) return sharedHandled;
     if (method === "GET") {
       if (targetName === "students") {
+        const reqId = parsedUrl.searchParams.get("id");
+        if (reqId && reqId !== `eq.${st.id}`) {
+          return sendJson(res, 403, { error: "Students may only read their own record." }), true;
+        }
         parsedUrl.searchParams.set("id", `eq.${st.id}`);
         return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res);
       }
       if (STUDENT_OWNED_TABLES.has(targetName)) {
+        const reqStudentId = parsedUrl.searchParams.get("student_id");
+        if (reqStudentId && reqStudentId !== `eq.${st.id}`) {
+          return sendJson(res, 403, { error: "Access to another student record is prohibited." }), true;
+        }
         parsedUrl.searchParams.set("student_id", `eq.${st.id}`);
-        return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res);
-      }
-      if (targetName === "notifications" || targetName === "login_history" || targetName === "trusted_devices") {
-        parsedUrl.searchParams.set("user_id", `eq.${session.userId}`);
         return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res);
       }
       if (["subjects", "time_slots", "timetable_entries", "academic_calendar", "batches", "teachers", "announcements", "attendance_sessions", "fine_policies"].includes(targetName)) {
@@ -4927,6 +6428,16 @@ async function handleRestGateway(req, res) {
         studentId: st.id
       });
     }
+    if (targetName === "profile_change_requests" && method === "POST" && payload && typeof payload === "object") {
+      const p = payload;
+      const safeBody = {
+        user_id: session.userId,
+        student_id: st.id,
+        requested_changes: p.requested_changes ?? {},
+        reason: String(p.reason ?? "").trim().slice(0, 500)
+      };
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, safeBody, preferHeader, res);
+    }
     if (targetName === "leave_applications" && method === "PATCH") {
       parsedUrl.searchParams.set("student_id", `eq.${st.id}`);
       const safePatch = { status: "cancelled" };
@@ -4936,42 +6447,192 @@ async function handleRestGateway(req, res) {
         studentId: st.id
       });
     }
-    if (targetName === "notifications" && method === "PATCH") {
-      parsedUrl.searchParams.set("user_id", `eq.${session.userId}`);
+    if (targetName === "fine_assessments" && method === "PATCH" && payload && typeof payload === "object") {
+      const p = payload;
+      parsedUrl.searchParams.set("student_id", `eq.${st.id}`);
+      const safePatch = {
+        status: "disputed",
+        dispute_reason: String(p.dispute_reason ?? "").trim().slice(0, 500)
+      };
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, safePatch, preferHeader, res, {
+        targetName,
+        userId: session.userId,
+        studentId: st.id
+      });
+    }
+    return sendJson(res, 403, { error: "Unauthorized mutation for student role." }), true;
+  }
+  if (session.role === "teacher") {
+    if (isRpc) {
+      return sendJson(res, 403, { error: "Unauthorized RPC for teacher role." }), true;
+    }
+    const { data: tRow, error: tErr } = await db.from("teachers").select("id, approval_status, is_active").eq("profile_id", session.userId).maybeSingle();
+    if (tErr) {
+      const isTimeout = /abort|timeout|timed out/i.test(tErr.message);
+      return sendJson(res, isTimeout ? 504 : 503, {
+        error: isTimeout ? "Database lookup timed out." : "Database connection temporarily unavailable."
+      }), true;
+    }
+    if (!tRow || tRow.approval_status !== "approved" || !tRow.is_active) {
+      return sendJson(res, 403, { error: "Active approved teacher record required." }), true;
+    }
+    const sharedHandled = await handleSharedSelfGateway(targetName, method, parsedUrl, payload, preferHeader, session, cfg, res);
+    if (sharedHandled !== null) return sharedHandled;
+    if (method === "GET") {
+      if (!TEACHER_GET_TABLES.has(targetName)) {
+        return sendJson(res, 403, { error: "Access denied for teacher role." }), true;
+      }
+      if (targetName === "attendance_drafts" || targetName === "qr_attendance_tokens") {
+        const reqTeacher = parsedUrl.searchParams.get("teacher_id");
+        if (reqTeacher && reqTeacher !== `eq.${tRow.id}`) {
+          return sendJson(res, 403, { error: "Teachers may only access their own drafts and QR tokens." }), true;
+        }
+        parsedUrl.searchParams.set("teacher_id", `eq.${tRow.id}`);
+        return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res);
+      }
+      if (targetName === "qr_checkins") {
+        const tokenFilter = parsedUrl.searchParams.get("qr_token_id");
+        const tokenId = tokenFilter?.startsWith("eq.") ? tokenFilter.slice(3) : null;
+        if (!tokenId) {
+          return sendJson(res, 403, { error: "QR check-in reads require an owned qr_token_id filter." }), true;
+        }
+        const { data: ownTok } = await db.from("qr_attendance_tokens").select("id").eq("id", tokenId).eq("teacher_id", tRow.id).maybeSingle();
+        if (!ownTok) {
+          return sendJson(res, 403, { error: "You do not own the requested QR attendance token." }), true;
+        }
+      }
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res);
+    }
+    if (targetName === "attendance_drafts" && ["POST", "PATCH", "DELETE"].includes(method)) {
+      parsedUrl.searchParams.set("teacher_id", `eq.${tRow.id}`);
+      const safePayload = method === "POST" && payload && typeof payload === "object" ? { ...payload, teacher_id: tRow.id } : payload;
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, safePayload, preferHeader, res, {
+        targetName,
+        userId: session.userId
+      });
+    }
+    if (targetName === "qr_attendance_tokens" && ["POST", "PATCH", "DELETE"].includes(method)) {
+      if (method === "POST" && payload && typeof payload === "object") {
+        const safePayload = { ...payload, teacher_id: tRow.id };
+        return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, safePayload, preferHeader, res, {
+          targetName,
+          userId: session.userId
+        });
+      }
+      parsedUrl.searchParams.set("teacher_id", `eq.${tRow.id}`);
       return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res, {
         targetName,
         userId: session.userId
       });
     }
-    if (targetName === "profiles" && method === "PATCH" && payload && typeof payload === "object") {
-      const p = payload;
-      const safePatch = {};
-      for (const k of ["full_name", "phone", "avatar_url", "notification_preferences", "login_email_verification_enabled"]) {
-        if (k in p) safePatch[k] = p[k];
-      }
-      parsedUrl.searchParams.set("id", `eq.${session.userId}`);
-      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, safePatch, preferHeader, res);
+    if (targetName === "teacher_subject_assignments" && method === "DELETE") {
+      parsedUrl.searchParams.set("teacher_id", `eq.${tRow.id}`);
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res, {
+        targetName,
+        userId: session.userId
+      });
     }
-    return sendJson(res, 403, { error: "Unauthorized mutation for student role." }), true;
+    if (targetName === "timetable_entries" && ["POST", "PATCH"].includes(method) && payload && typeof payload === "object") {
+      const p = payload;
+      if (typeof p.teacher_id === "string" && p.teacher_id && p.teacher_id !== tRow.id) {
+        return sendJson(res, 403, { error: "Teachers may only manage their own timetable entries." }), true;
+      }
+      if (method === "PATCH") {
+        parsedUrl.searchParams.set("teacher_id", `eq.${tRow.id}`);
+      }
+      const safeBody = { ...p, teacher_id: tRow.id };
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, safeBody, preferHeader, res, {
+        targetName,
+        userId: session.userId
+      });
+    }
+    return sendJson(res, 403, { error: "Unauthorized mutation for teacher role." }), true;
   }
-  if (["teacher", "hod", "parent"].includes(session.role)) {
-    const blockedWrites = /* @__PURE__ */ new Set(["institution_settings", "departments", "courses", "academic_years", "semesters", "divisions", "fine_policies", "fine_assessments", "fine_payments"]);
-    if (method !== "GET" && blockedWrites.has(targetName)) {
-      return sendJson(res, 403, { error: "Administrator privileges required to modify institutional configuration." }), true;
+  if (session.role === "hod") {
+    if (isRpc) {
+      return sendJson(res, 403, { error: "Unauthorized RPC for HOD role." }), true;
     }
-    if (targetName === "profiles" && method !== "GET" && payload && typeof payload === "object") {
-      const p = payload;
-      const safePatch = {};
-      for (const k of ["full_name", "phone", "avatar_url", "notification_preferences", "login_email_verification_enabled"]) {
-        if (k in p) safePatch[k] = p[k];
+    const { data: hodRows, error: hodErr } = await db.from("hod_departments").select("department_id").eq("profile_id", session.userId);
+    if (hodErr) {
+      const isTimeout = /abort|timeout|timed out/i.test(hodErr.message);
+      return sendJson(res, isTimeout ? 504 : 503, {
+        error: isTimeout ? "Database lookup timed out." : "Database connection temporarily unavailable."
+      }), true;
+    }
+    const hodDeptIds = (hodRows ?? []).map((r) => String(r.department_id)).filter(Boolean);
+    if (hodDeptIds.length === 0) {
+      return sendJson(res, 403, { error: "Active department assignment required for HOD access." }), true;
+    }
+    const sharedHandled = await handleSharedSelfGateway(targetName, method, parsedUrl, payload, preferHeader, session, cfg, res);
+    if (sharedHandled !== null) return sharedHandled;
+    if (method === "GET") {
+      if (!HOD_GET_TABLES.has(targetName)) {
+        return sendJson(res, 403, { error: "Access denied for HOD role." }), true;
       }
-      parsedUrl.searchParams.set("id", `eq.${session.userId}`);
-      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, safePatch, preferHeader, res);
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res);
     }
-    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res, {
-      targetName,
-      userId: session.userId
-    });
+    if (targetName === "announcements" && method === "POST" && payload && typeof payload === "object") {
+      const p = payload;
+      const deptId = String(p.target_department_id ?? "");
+      if (!deptId || !hodDeptIds.includes(deptId)) {
+        return sendJson(res, 403, { error: "HOD announcements must target an assigned department." }), true;
+      }
+      const safeBody = {
+        ...p,
+        target_scope: "department",
+        target_department_id: deptId,
+        created_by: session.userId
+      };
+      return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, safeBody, preferHeader, res, {
+        targetName,
+        userId: session.userId
+      });
+    }
+    return sendJson(res, 403, { error: "Unauthorized mutation for HOD role." }), true;
+  }
+  if (session.role === "parent") {
+    const { data: links, error: linkErr } = await db.from("parent_student_links").select("student_id").eq("parent_profile_id", session.userId).eq("verification_status", "verified");
+    if (linkErr) {
+      const isTimeout = /abort|timeout|timed out/i.test(linkErr.message);
+      return sendJson(res, isTimeout ? 504 : 503, {
+        error: isTimeout ? "Database lookup timed out." : "Database connection temporarily unavailable."
+      }), true;
+    }
+    const linkedStudentIds = (links ?? []).map((l) => String(l.student_id)).filter(Boolean);
+    if (isRpc) {
+      if (targetName === "get_student_subject_stats" && payload && typeof payload === "object") {
+        const reqStudent = String(payload.p_student_id ?? "");
+        if (!reqStudent || !linkedStudentIds.includes(reqStudent)) {
+          return sendJson(res, 403, { error: "Parent access is restricted to verified linked students." }), true;
+        }
+        return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, { p_student_id: reqStudent }, preferHeader, res);
+      }
+      return sendJson(res, 403, { error: "Unauthorized RPC for parent role." }), true;
+    }
+    const sharedHandled = await handleSharedSelfGateway(targetName, method, parsedUrl, payload, preferHeader, session, cfg, res);
+    if (sharedHandled !== null) return sharedHandled;
+    if (method === "GET") {
+      if (PARENT_STUDENT_SCOPED_TABLES.has(targetName)) {
+        if (linkedStudentIds.length === 0) {
+          return sendJson(res, 403, { error: "No verified student links found for parent account." }), true;
+        }
+        const reqStudent = parsedUrl.searchParams.get("student_id");
+        if (reqStudent) {
+          const singleId = reqStudent.startsWith("eq.") ? reqStudent.slice(3) : null;
+          if (!singleId || !linkedStudentIds.includes(singleId)) {
+            return sendJson(res, 403, { error: "Access denied for unlinked student record." }), true;
+          }
+        } else {
+          parsedUrl.searchParams.set("student_id", `in.(${linkedStudentIds.join(",")})`);
+        }
+        return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res);
+      }
+      if (PARENT_CATALOG_GET_TABLES.has(targetName)) {
+        return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res);
+      }
+      return sendJson(res, 403, { error: "Access denied for parent role." }), true;
+    }
+    return sendJson(res, 403, { error: "Unauthorized mutation for parent role." }), true;
   }
   return sendJson(res, 403, { error: "Forbidden" }), true;
 }
@@ -4993,6 +6654,49 @@ async function runPostCommitInvalidation(ctx, method, payload) {
         invalidateTimetableCaches(),
         invalidateAttendanceMutationCaches({ studentIds: [], teacherId: null })
       ]);
+      const pObj = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : null;
+      if (target === "timetable_entries" && pObj?.division_id) {
+        const divId = String(pObj.division_id);
+        const { data: stRows } = await db.from("students").select("profile_id").eq("division_id", divId).eq("is_active", true).eq("verification_status", "verified").limit(300);
+        const userIds = (stRows ?? []).map((r) => r.profile_id).filter(Boolean);
+        if (userIds.length > 0) {
+          await enqueueBackgroundJob({
+            jobType: "timetable_change_batch",
+            idempotencyKey: `tt_change:${divId}:${Math.floor(Date.now() / 1e4)}`,
+            channel: "push",
+            payload: {
+              userIds,
+              insertInApp: true,
+              title: "Timetable Schedule Updated",
+              body: "Your class timetable was updated. Open Attendify to view the latest schedule.",
+              category: "timetable",
+              link: "/student/timetable",
+              preferenceKey: "timetable_changes"
+            }
+          });
+        }
+      } else if (target === "announcements" && method === "POST" && pObj) {
+        let q = db.from("profiles").select("id").eq("status", "active").limit(450);
+        if (pObj.target_scope === "students") q = q.eq("role", "student");
+        const { data: profRows } = await q;
+        const userIds = (profRows ?? []).map((r) => String(r.id)).filter(Boolean);
+        if (userIds.length > 0) {
+          await enqueueBackgroundJob({
+            jobType: "announcement_broadcast_batch",
+            idempotencyKey: `ann_push:${Date.now()}`,
+            channel: "push",
+            payload: {
+              userIds,
+              insertInApp: true,
+              title: String(pObj.title ?? "New Institutional Announcement").slice(0, 80),
+              body: "A new notice was published in Attendify. Tap to read details.",
+              category: "announcement",
+              link: "/",
+              preferenceKey: "announcements"
+            }
+          });
+        }
+      }
       return;
     }
     if ([
@@ -5049,17 +6753,41 @@ async function forwardRest(supabaseUrl, secretKey, method, pathAndQuery, payload
   if (payload !== void 0 && method !== "GET" && method !== "HEAD") {
     headers["Content-Type"] = "application/json";
   }
-  const upstream = await fetch(`${supabaseUrl}${pathAndQuery}`, {
-    method,
-    headers,
-    body: payload !== void 0 && method !== "GET" && method !== "HEAD" ? JSON.stringify(payload) : void 0
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8500);
+  let upstream;
+  try {
+    upstream = await fetch(`${supabaseUrl}${pathAndQuery}`, {
+      method,
+      headers,
+      body: payload !== void 0 && method !== "GET" && method !== "HEAD" ? JSON.stringify(payload) : void 0,
+      signal: controller.signal
+    });
+  } catch (err) {
+    clearTimeout(timer);
+    const isTimeout = err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
+    return sendJson(
+      res,
+      isTimeout ? 504 : 503,
+      {
+        error: isTimeout ? "Database gateway request timed out." : "Unable to connect to upstream database service."
+      }
+    ), true;
+  }
+  clearTimeout(timer);
   if (upstream.ok && method !== "GET" && method !== "HEAD" && mutationCtx) {
     await runPostCommitInvalidation(mutationCtx, method, payload);
   }
   const text = await upstream.text();
+  const contentType = upstream.headers.get("content-type") || "application/json";
+  if (upstream.status >= 500 && !contentType.includes("application/json")) {
+    const mappedStatus = upstream.status === 502 || upstream.status === 503 || upstream.status === 504 ? upstream.status : 502;
+    return sendJson(res, mappedStatus, {
+      error: `Upstream database error (HTTP ${upstream.status}). Please retry.`
+    }), true;
+  }
   res.statusCode = upstream.status;
-  res.setHeader("Content-Type", upstream.headers.get("content-type") || "application/json");
+  res.setHeader("Content-Type", contentType);
   res.setHeader("Cache-Control", "no-store");
   const contentRange = upstream.headers.get("content-range");
   if (contentRange) res.setHeader("Content-Range", contentRange);
@@ -5067,16 +6795,69 @@ async function forwardRest(supabaseUrl, secretKey, method, pathAndQuery, payload
   return true;
 }
 
+// server/routes/notificationRoutes.ts
+var ALLOWED_PLATFORMS = /* @__PURE__ */ new Set(["web", "android_pwa", "ios_pwa", "desktop_pwa"]);
+async function handleNotificationRoute(subPath, req, res) {
+  const session = await getSessionFromRequest(req);
+  if (!session || session.profileStatus !== "active") {
+    return sendJson(res, 401, { error: "Active authenticated session required." }), true;
+  }
+  if (!verifyCsrfHeader(req, session)) {
+    return sendJson(res, 403, { error: "Invalid or missing CSRF header." }), true;
+  }
+  const db = getServerDb();
+  if (subPath === "/devices/register" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    const token = String(body.token ?? "").trim();
+    const rawPlatform = String(body.platform ?? "web").trim();
+    const platform = ALLOWED_PLATFORMS.has(rawPlatform) ? rawPlatform : "web";
+    const ua = getUserAgentLabel(req);
+    const deviceLabel = String(body.deviceLabel ?? ua).trim().slice(0, 120);
+    if (token.length < 32 || token.length > 4096 || /\s/.test(token)) {
+      return sendJson(res, 400, { error: "Invalid Firebase Cloud Messaging token." }), true;
+    }
+    const { error } = await db.from("push_device_tokens").upsert(
+      {
+        user_id: session.userId,
+        token,
+        platform,
+        device_label: deviceLabel,
+        user_agent_hash: sha256Hex(ua),
+        is_active: true,
+        last_seen_at: (/* @__PURE__ */ new Date()).toISOString()
+      },
+      { onConflict: "token" }
+    );
+    if (error) {
+      return sendJson(res, 400, { error: "Unable to register device token." }), true;
+    }
+    return sendJson(res, 200, { ok: true }), true;
+  }
+  if (subPath === "/devices/unregister" && (req.method === "DELETE" || req.method === "POST")) {
+    const body = await readJsonBody(req);
+    const token = String(body.token ?? "").trim();
+    if (!token) {
+      return sendJson(res, 400, { error: "Device token is required." }), true;
+    }
+    await db.from("push_device_tokens").update({ is_active: false }).eq("user_id", session.userId).eq("token", token);
+    return sendJson(res, 200, { ok: true }), true;
+  }
+  return false;
+}
+
 // server/router.ts
 async function dispatchApiRequest(rawUrl, req, res) {
-  const pathOnly = rawUrl.split("?")[0].replace(/^\/api/, "") || "/";
+  const urlObj = new URL(rawUrl || "/", "http://localhost");
+  const pathOnly = urlObj.pathname.replace(/^\/api/, "") || "/";
   const startedAt = performance.now();
+  const correlationId = typeof req.headers["x-request-id"] === "string" && req.headers["x-request-id"].trim() ? req.headers["x-request-id"].trim().slice(0, 64) : crypto7.randomUUID();
   const originalEnd = res.end.bind(res);
   res.end = ((...args) => {
     const durationMs = Number((performance.now() - startedAt).toFixed(1));
     if (!res.headersSent) {
       res.setHeader("Server-Timing", `app;dur=${durationMs}`);
       res.setHeader("X-Response-Time-Ms", String(durationMs));
+      res.setHeader("X-Request-Id", correlationId);
     }
     recordApiTiming({
       route: pathOnly,
@@ -5089,14 +6870,58 @@ async function dispatchApiRequest(rawUrl, req, res) {
   });
   if (pathOnly === "/health" && req.method === "GET") {
     const cfg = getServerConfig();
+    if (!res.headersSent) {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+    }
+    if (!cfg.statusReport.supabaseConfigured) {
+      sendJson(res, 503, {
+        ok: false,
+        service: "attendify-server",
+        timestamp: (/* @__PURE__ */ new Date()).toISOString()
+      });
+      return;
+    }
+    if (urlObj.searchParams.get("probe") === "1") {
+      const session = await getSessionFromRequest(req);
+      if (!session || session.role !== "admin" || session.profileStatus !== "active" || !await isAdminMfaSatisfied(session)) {
+        sendJson(res, 403, {
+          ok: false,
+          error: "Administrator authentication with verified MFA is required for dependency probes."
+        });
+        return;
+      }
+      const db = getServerDb();
+      const [dbCheck, redisCheck] = await Promise.all([
+        db.from("institution_settings").select("id").limit(1).maybeSingle(),
+        pingRedisHealth()
+      ]);
+      const healthy = !dbCheck.error;
+      sendJson(res, healthy ? 200 : 503, {
+        ok: healthy,
+        service: "attendify-server",
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        databaseOk: !dbCheck.error,
+        redisConnected: redisCheck.connected,
+        config: cfg.statusReport
+      });
+      return;
+    }
     sendJson(res, 200, {
       ok: true,
       service: "attendify-server",
-      config: cfg.statusReport
+      timestamp: (/* @__PURE__ */ new Date()).toISOString()
     });
     return;
   }
   try {
+    if (pathOnly === "/jobs/qstash") {
+      const handled = await handleQstashCallback(req, res);
+      if (handled) return;
+    }
+    if (pathOnly.startsWith("/notifications/")) {
+      const handled = await handleNotificationRoute(pathOnly.slice("/notifications".length), req, res);
+      if (handled) return;
+    }
     if (pathOnly.startsWith("/auth/")) {
       const handled = await handleAuthRoute(pathOnly.slice("/auth".length), req, res);
       if (handled) return;
@@ -5117,10 +6942,23 @@ async function dispatchApiRequest(rawUrl, req, res) {
       const handled = await handleDataRoute(pathOnly.slice("/db".length), req, res);
       if (handled) return;
     }
+    if (pathOnly === "/perf" && req.method === "GET") {
+      sendJson(res, 200, { ok: true, api: getApiPerformanceSummary() });
+      return;
+    }
     sendJson(res, 404, { error: "API endpoint not found." });
   } catch (err) {
+    if (err instanceof HttpError) {
+      if (err.status >= 500) {
+        captureServerException(err, { route: pathOnly, method: req.method, status: err.status, correlationId });
+      }
+      sendJson(res, err.status, { error: err.message });
+      return;
+    }
     const msg = err instanceof Error ? err.message : "Internal server error";
-    console.error("[attendify-api-error]", pathOnly, msg);
+    const errName = err instanceof Error ? err.name : "";
+    console.error("[attendify-api-error]", correlationId, pathOnly, msg);
+    captureServerException(err, { route: pathOnly, method: req.method, status: 500, correlationId });
     if (msg.includes("Server database credentials are not configured")) {
       const cfg = getServerConfig();
       sendJson(res, 503, {
@@ -5128,11 +6966,24 @@ async function dispatchApiRequest(rawUrl, req, res) {
       });
       return;
     }
-    sendJson(res, 500, { error: msg.includes("JSON") ? "Invalid request payload." : "Unexpected server error." });
+    if (errName === "AbortError" || errName === "TimeoutError" || /timed out|timeout/i.test(msg)) {
+      sendJson(res, 504, { error: "Upstream database request timed out. Please retry.", correlationId });
+      return;
+    }
+    if (/fetch failed|ECONNREFUSED|ENOTFOUND|ECONNRESET|ETIMEDOUT/i.test(msg)) {
+      sendJson(res, 503, { error: "Database connection temporarily unavailable. Please retry shortly.", correlationId });
+      return;
+    }
+    sendJson(res, 500, { error: msg.includes("JSON") ? "Invalid request payload." : "Unexpected server error.", correlationId });
   }
 }
 
 // server/vercelEntry.ts
+var config = {
+  api: {
+    bodyParser: false
+  }
+};
 async function handler(req, res) {
   const qPath = Array.isArray(req.query?.__path) ? req.query.__path[0] : req.query?.__path;
   const incomingUrl = new URL(req.url || "/api", "http://localhost");
@@ -5141,8 +6992,17 @@ async function handler(req, res) {
     incomingUrl.searchParams.delete("__path");
   }
   const normalizedUrl = `${incomingUrl.pathname}${incomingUrl.search}`;
-  await dispatchApiRequest(normalizedUrl, req, res);
+  await runWithRequestScope(async () => {
+    await dispatchApiRequest(normalizedUrl, req, res);
+    const vercelCtxSym = Symbol.for("@vercel/request-context");
+    const ctxStore = globalThis[vercelCtxSym];
+    const hasWaitUntil = typeof ctxStore?.get?.()?.waitUntil === "function";
+    if (!hasWaitUntil) {
+      await flushBackgroundTasks({ timeoutMs: 2500 });
+    }
+  });
 }
 export {
+  config,
   handler as default
 };

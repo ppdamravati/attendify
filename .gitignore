@@ -29,7 +29,23 @@ Thumbs.db
 
 # Coverage & Test artifacts
 coverage
+backups/
+test-results/
+playwright-report/
 
-# Hide database SQL migrations, seed data & DB functions from GitHub
-supabase/
+# Firebase Admin SDK JSON downloads or service accounts (NEVER commit)
+*firebase-adminsdk*.json
+serviceAccountKey*.json
+
+# Hide historical database SQL migrations & seeds while preserving sanitized infrastructure schema
+supabase/*
+!supabase/migrations/
+supabase/migrations/*
+!supabase/migrations/017_qstash_fcm_turnstile_monitoring.sql
+!supabase/migrations/018_performance_indexes.sql
 *.sql
+!supabase/migrations/017_qstash_fcm_turnstile_monitoring.sql
+!supabase/migrations/018_performance_indexes.sql
+
+.vercel
+.env*

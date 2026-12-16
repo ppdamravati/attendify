@@ -32,8 +32,8 @@ export function ProtectedRoute({ allowedRoles, children }: ProtectedRouteProps) 
     parentLinks = [],
     settings,
     loading,
-    aalLevel = 'aal2',
-    hasVerifiedMfa = true,
+    aalLevel = 'aal1',
+    hasVerifiedMfa = false,
     signOut,
     updatePassword,
     setupMfaFactor,
@@ -135,8 +135,8 @@ export function ProtectedRoute({ allowedRoles, children }: ProtectedRouteProps) 
     );
   }
 
-  // Enforce Admin TOTP MFA step-up only when that admin has enrolled a verified TOTP factor
-  const adminMfaRequired = profile.role === 'admin' && settings?.require_admin_mfa === true && hasVerifiedMfa;
+  // Fail closed: require TOTP AAL2 whenever admin MFA policy is enabled (default true) OR factor is enrolled
+  const adminMfaRequired = profile.role === 'admin' && (hasVerifiedMfa || settings?.require_admin_mfa !== false);
   if ((adminMfaRequired && aalLevel !== 'aal2') || recoveryCodesShown) {
     const handleStartEnroll = async () => {
       setMfaErr(null);

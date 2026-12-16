@@ -14,7 +14,6 @@ import {
   TrendingUp,
   XCircle,
 } from 'lucide-react';
-import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
 import { TableSkeleton } from '../../components/ui/Skeleton';
@@ -81,20 +80,13 @@ export function StudentOverviewPage() {
   });
 
   useEffect(() => {
-    if (!isSupabaseConfigured || !studentId) return;
-    const channel = supabase
-      .channel(`student-attendance-${studentId}`)
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'attendance_records', filter: `student_id=eq.${studentId}` },
-        () => {
-          if (typeof document !== 'undefined' && document.hidden) return;
-          void queryClient.invalidateQueries({ queryKey: ['dashboard', 'student', 'overview', studentId] });
-        }
-      )
-      .subscribe();
+    if (!studentId) return;
+    const pollTimer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void queryClient.invalidateQueries({ queryKey: ['dashboard', 'student', 'overview', studentId] });
+    }, 45_000);
     return () => {
-      void supabase.removeChannel(channel);
+      window.clearInterval(pollTimer);
     };
   }, [studentId, queryClient]);
 

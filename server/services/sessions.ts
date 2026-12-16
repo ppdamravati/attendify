@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getCachedInstitutionSettings, getServerDb } from '../lib/env';
 import { constantTimeEqualHex, generateOpaqueToken, hashToken, sha256Hex } from '../lib/crypto';
-import { redisDeleteKeys, redisGetJson, redisSetJson } from '../lib/redis';
+import { getRedisKeyPrefix, redisDeleteKeys, redisGetJson, redisSetJson } from '../lib/redis';
 import {
   buildSessionCookie,
   clearSessionCookie,
@@ -15,7 +15,7 @@ const SESSION_CACHE_TTL_SEC = 60;
 const inflightSessionLookups = new Map<string, Promise<ActiveSessionContext | null>>();
 
 function sessionCacheKey(tokenHash: string): string {
-  return `attendify:v1:sess:${tokenHash}`;
+  return `${getRedisKeyPrefix()}:sess:${tokenHash}`;
 }
 
 interface CachedSessionPayload {
@@ -234,7 +234,7 @@ export async function getSessionFromRequest(
 
     const mfaNode = profile.mfa_totp_factors;
     const hasVerifiedMfa = Array.isArray(mfaNode)
-      ? Boolean(mfaNode[0]?.verified_at)
+      ? mfaNode.some((f) => Boolean(f?.verified_at))
       : Boolean(mfaNode?.verified_at);
 
     const roleData = roleEntityRes?.data as
@@ -368,4 +368,23 @@ export async function revokeUserSessions(
     cacheKeys.length > 0 ? redisDeleteKeys(cacheKeys) : Promise.resolve(0),
   ]);
   return Number(data ?? 0);
+}
+
+/**
+ * Fail-closed administrator MFA enforcement:
+ * Whenever institutional policy requires admin MFA (default: true unless explicitly set to false)
+ * OR the admin account has a verified TOTP factor enrolled, access requires BOTH
+ * `hasVerifiedMfa === true` AND `aalLevel === 'aal2'`.
+ */
+export async function isAdminMfaSatisfied(session: ActiveSessionContext): Promise<boolean> {
+  if (session.role !== 'admin') return true;
+  if (session.hasVerifiedMfa && session.aalLevel === 'aal2') return true;
+  if (session.hasVerifiedMfa && session.aalLevel !== 'aal2') return false;
+
+  const settings = await getCachedInstitutionSettings();
+  const requireAdminMfa = (settings as { require_admin_mfa?: boolean } | null)?.require_admin_mfa !== false;
+  if (requireAdminMfa) {
+    return false;
+  }
+  return true;
 }

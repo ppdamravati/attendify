@@ -15,6 +15,7 @@ interface TurnstileWidgetProps {
   onVerify: (token: string) => void;
   onExpire?: () => void;
   resetSignal?: number;
+  action?: string;
 }
 
 const SITE_KEY = (import.meta.env.VITE_TURNSTILE_SITE_KEY as string | undefined)?.trim() ?? '';
@@ -23,7 +24,7 @@ export function isTurnstileConfigured(): boolean {
   return Boolean(SITE_KEY && !SITE_KEY.includes('your-turnstile'));
 }
 
-export function TurnstileWidget({ onVerify, onExpire, resetSignal = 0 }: TurnstileWidgetProps) {
+export function TurnstileWidget({ onVerify, onExpire, resetSignal = 0, action }: TurnstileWidgetProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const widgetIdRef = useRef<string | null>(null);
   const containerId = useId().replace(/:/g, '');
@@ -45,6 +46,7 @@ export function TurnstileWidget({ onVerify, onExpire, resetSignal = 0 }: Turnsti
       }
       widgetIdRef.current = window.turnstile.render(containerRef.current, {
         sitekey: SITE_KEY,
+        ...(action ? { action } : {}),
         theme: document.documentElement.classList.contains('dark') ? 'dark' : 'light',
         callback: (token: string) => onVerify(token),
         'expired-callback': () => onExpire?.(),
@@ -81,7 +83,7 @@ export function TurnstileWidget({ onVerify, onExpire, resetSignal = 0 }: Turnsti
         widgetIdRef.current = null;
       }
     };
-  }, [onVerify, onExpire]);
+  }, [onVerify, onExpire, action]);
 
   useEffect(() => {
     if (resetSignal > 0 && widgetIdRef.current && window.turnstile) {

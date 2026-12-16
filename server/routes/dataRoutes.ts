@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getServerDb } from '../lib/env';
-import { readJsonBody, sendJson } from '../lib/http';
+import { hasForbiddenSelectEmbedding, readJsonBody, sendJson } from '../lib/http';
 import { getSessionFromRequest, verifyCsrfHeader } from '../services/sessions';
 
 /**
@@ -47,8 +47,11 @@ export async function handleDataRoute(
 
   const db = getServerDb();
 
-  // Public catalog dropdown reads (no student PII exposed)
+  // Public catalog dropdown reads (no student PII or nested joins exposed)
   if (operation === 'select' && PUBLIC_READ_TABLES.has(table)) {
+    if (hasForbiddenSelectEmbedding(selectCols, 'public')) {
+      return sendJson(res, 403, { error: 'Nested resource joins are prohibited on public queries.' }), true;
+    }
     let q = db.from(table).select(selectCols);
     for (const f of filters) {
       if (f.op === 'eq') q = q.eq(f.col, f.val);
@@ -69,6 +72,10 @@ export async function handleDataRoute(
 
   if (operation !== 'select' && !verifyCsrfHeader(req, session)) {
     return sendJson(res, 403, { error: 'Invalid or missing CSRF header.' }), true;
+  }
+
+  if (hasForbiddenSelectEmbedding(selectCols, session.role === 'admin' ? 'admin' : 'non_admin')) {
+    return sendJson(res, 403, { error: 'Requested resource embedding is prohibited.' }), true;
   }
 
   // Read-only active institutional tables

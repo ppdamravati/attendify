@@ -30,6 +30,10 @@ vi.mock('../server/lib/env', async () => {
       brevoApiKey: 'test-brevo-key',
       brevoSenderEmail: 'no-reply@attendify.app',
       brevoSenderName: 'Attendify',
+      turnstileSecretKey: '',
+      qstashToken: '',
+      qstashCurrentSigningKey: '',
+      sentryDsn: '',
       upstashRedisUrl: '',
       upstashRedisToken: '',
       statusReport: {

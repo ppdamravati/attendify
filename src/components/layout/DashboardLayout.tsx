@@ -42,7 +42,6 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
-import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import { prefetchRouteChunk } from '../../lib/prefetch';
 import { apiRequest } from '../../utils/apiClient';
 import { BrandLogo } from '../ui/BrandLogo';
@@ -238,7 +237,6 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
   useEffect(() => {
     if (!userId) return;
     let active = true;
-    let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 
     const loadUnread = async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
@@ -249,28 +247,37 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
     };
     void loadUnread();
 
-    if (!isSupabaseConfigured) return () => { active = false; };
+    const pollTimer = window.setInterval(() => void loadUnread(), 45_000);
 
-    const channel = supabase
-      .channel(`notifications-badge-${userId}`)
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'notifications', filter: `user_id=eq.${userId}` },
-        () => {
-          if (debounceTimer) clearTimeout(debounceTimer);
-          debounceTimer = setTimeout(() => {
-            void loadUnread();
-          }, 500);
-        }
-      )
-      .subscribe();
+    // Idle role-aware route prefetching for instant primary tab transitions without blocking initial paint
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const prefetchTopRoutes = () => {
+      if (role === 'student') {
+        prefetchRouteChunk('/student/subjects');
+        prefetchRouteChunk('/student/history');
+      } else if (role === 'teacher') {
+        prefetchRouteChunk('/teacher/take-attendance');
+        prefetchRouteChunk('/teacher/analytics');
+      } else if (role === 'admin') {
+        prefetchRouteChunk('/admin/registrations');
+        prefetchRouteChunk('/admin/students');
+      }
+    };
+    const idleId =
+      typeof w.requestIdleCallback === 'function'
+        ? w.requestIdleCallback(prefetchTopRoutes, { timeout: 2500 })
+        : window.setTimeout(prefetchTopRoutes, 1200);
 
     return () => {
       active = false;
-      if (debounceTimer) clearTimeout(debounceTimer);
-      void supabase.removeChannel(channel);
+      window.clearInterval(pollTimer);
+      if (typeof w.cancelIdleCallback === 'function') w.cancelIdleCallback(idleId);
+      else window.clearTimeout(idleId);
     };
-  }, [userId]);
+  }, [userId, role]);
 
   const handleLogout = async () => {
     await signOut();

@@ -2,7 +2,8 @@ import React, { createContext, useCallback, useContext, useEffect, useState } fr
 import type { Session, User } from '@supabase/supabase-js';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { clearPrivateQueryCache } from '../lib/queryClient';
-import { apiRequest, setCsrfToken } from '../utils/apiClient';
+import { registerFcmDeviceToken, subscribeForegroundFcmMessages, unregisterFcmDeviceToken } from '../lib/fcmClient';
+import { apiRequest, invalidateInflightGetRequests, setCsrfToken } from '../utils/apiClient';
 import {
   clearApplicationRuntimeCaches,
   clearSensitiveBrowserState,
@@ -13,6 +14,7 @@ import {
 } from '../utils/security';
 
 const TAB_LIFECYCLE_CHANNEL = 'attendify-tab-lifecycle';
+const LOGOUT_SYNC_STORAGE_KEY = 'attendify-logout-broadcast';
 
 function markCurrentTabSessionActive(): void {
   if (typeof window === 'undefined') return;
@@ -231,6 +233,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [hasVerifiedMfa, setHasVerifiedMfa] = useState<boolean>(false);
   const [loginCaptchaRequired, setLoginCaptchaRequired] = useState<boolean>(false);
 
+  const clearLocalAuthState = useCallback(() => {
+    invalidateInflightGetRequests();
+    setCsrfToken(null);
+    clearSensitiveBrowserState();
+    clearPrivateQueryCache();
+    clearApplicationRuntimeCaches();
+    setSession(null);
+    setUser(null);
+    setProfile(null);
+    setTeacher(null);
+    setStudent(null);
+    setApplication(null);
+    setHodDepartments([]);
+    setParentLinks([]);
+    setMfaFactorIdRequired(null);
+    setEmailChallengeRequired(null);
+    setAalLevel('aal1');
+    setHasVerifiedMfa(false);
+  }, []);
+
   const applyServerSession = useCallback((payload: SessionPayload | null) => {
     if (!payload || !payload.profile) {
       return false;
@@ -376,12 +398,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         channel.onmessage = (event: MessageEvent<{ type?: string }>) => {
           if (event.data?.type === 'ping') {
             channel?.postMessage({ type: 'pong' });
+          } else if (event.data?.type === 'logout') {
+            clearLocalAuthState();
           }
         };
       } catch {
         channel = null;
       }
     }
+
+    const handleStorageSync = (event: StorageEvent) => {
+      if (event.key === LOGOUT_SYNC_STORAGE_KEY && event.newValue) {
+        clearLocalAuthState();
+      }
+    };
 
     // Automatically purge in-memory & runtime browser caches when the page closes or unloads,
     // preserving only the in-tab sessionStorage flag so normal F5 refreshes stay signed in.
@@ -391,15 +421,57 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       clearSensitiveBrowserState({ preserveTabFlag: true });
     };
 
+    window.addEventListener('storage', handleStorageSync);
     window.addEventListener('pagehide', handleUnloadCleanup);
     window.addEventListener('beforeunload', handleUnloadCleanup);
 
     return () => {
+      window.removeEventListener('storage', handleStorageSync);
       window.removeEventListener('pagehide', handleUnloadCleanup);
       window.removeEventListener('beforeunload', handleUnloadCleanup);
       channel?.close();
     };
-  }, []);
+  }, [clearLocalAuthState]);
+
+  // Keep Firebase Cloud Messaging push registration lazily out of initial login/render critical path
+  useEffect(() => {
+    if (!profile || profile.status !== 'active') return;
+    if (profile.notification_preferences?.browser_push === false) return;
+
+    let unsubscribe: () => void = () => undefined;
+    let fallbackTimer: number | undefined;
+    let idleHandle: number | undefined;
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+
+    const startFcm = () => {
+      void registerFcmDeviceToken(profile.id);
+      void subscribeForegroundFcmMessages(() => {
+        // Refresh cached unread badge automatically on foreground FCM message
+        void refreshAuthData();
+      }).then((fn) => {
+        unsubscribe = fn;
+      });
+    };
+
+    if (typeof w.requestIdleCallback === 'function') {
+      idleHandle = w.requestIdleCallback(startFcm, { timeout: 3500 });
+    } else {
+      fallbackTimer = window.setTimeout(startFcm, 2500);
+    }
+
+    return () => {
+      if (idleHandle !== undefined && typeof w.cancelIdleCallback === 'function') {
+        w.cancelIdleCallback(idleHandle);
+      }
+      if (fallbackTimer !== undefined) {
+        window.clearTimeout(fallbackTimer);
+      }
+      unsubscribe();
+    };
+  }, [profile, refreshAuthData]);
 
   const signIn = async (
     email: string,
@@ -410,6 +482,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setSessionExpired(false);
     setMfaFactorIdRequired(null);
     setEmailChallengeRequired(null);
+    invalidateInflightGetRequests();
+    clearPrivateQueryCache();
 
     const { fingerprint } = getDeviceFingerprint();
     const res = await apiRequest<
@@ -493,7 +567,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const verifyMfaLogin = async (code: string) => {
-    const res = await apiRequest<{ role?: UserRole; error?: string }>('/api/auth/mfa/verify', {
+    const res = await apiRequest<SessionPayload & { role?: UserRole; error?: string }>('/api/auth/mfa/verify', {
       method: 'POST',
       body: { code: code.trim() },
     });
@@ -501,12 +575,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return { error: res.error ?? 'Invalid verification code.' };
     }
     setMfaFactorIdRequired(null);
-    await refreshAuthData();
+    invalidateInflightGetRequests();
+    if (res.data?.profile) {
+      clearPrivateQueryCache();
+      applyServerSession({ ...res.data, authenticated: true });
+    } else {
+      await refreshAuthData();
+    }
     return { error: null, role: res.data?.role };
   };
 
   const verifyLoginEmailOtp = async (code: string) => {
-    const res = await apiRequest<{ role?: UserRole }>('/api/auth/login-email-verify', {
+    const res = await apiRequest<SessionPayload & { role?: UserRole }>('/api/auth/login-email-verify', {
       method: 'POST',
       body: { otp: code.trim() },
     });
@@ -514,7 +594,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return { error: res.error ?? 'Invalid or expired login code.' };
     }
     setEmailChallengeRequired(null);
-    await refreshAuthData();
+    invalidateInflightGetRequests();
+    if (res.data?.profile) {
+      clearPrivateQueryCache();
+      applyServerSession({ ...res.data, authenticated: true });
+    } else {
+      await refreshAuthData();
+    }
     return { error: null, role: res.data?.role };
   };
 
@@ -624,26 +710,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const signOut = async () => {
+    invalidateInflightGetRequests();
+    clearPrivateQueryCache();
     localStorage.setItem('attendify-manual-signout', '1');
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        const ch = new BroadcastChannel(TAB_LIFECYCLE_CHANNEL);
+        ch.postMessage({ type: 'logout', ts: Date.now() });
+        ch.close();
+      }
+      localStorage.setItem(LOGOUT_SYNC_STORAGE_KEY, String(Date.now()));
+    } catch {
+      // Ignore storage or channel errors during sign-out broadcast
+    }
+    await unregisterFcmDeviceToken();
     await apiRequest('/api/auth/logout', { method: 'POST', body: {} });
     if (isSupabaseConfigured) {
       await supabase.auth.signOut().catch(() => undefined);
     }
-    setCsrfToken(null);
-    clearSensitiveBrowserState();
-    clearPrivateQueryCache();
-    setSession(null);
-    setUser(null);
-    setProfile(null);
-    setTeacher(null);
-    setStudent(null);
-    setApplication(null);
-    setHodDepartments([]);
-    setParentLinks([]);
-    setMfaFactorIdRequired(null);
-    setEmailChallengeRequired(null);
-    setAalLevel('aal1');
-    setHasVerifiedMfa(false);
+    clearLocalAuthState();
   };
 
   const revokeOtherSessions = async () => {

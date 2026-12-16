@@ -109,9 +109,16 @@ export async function withRedisGuard<T>(
   }
 }
 
+export function getRedisKeyPrefix(): string {
+  const explicit = (process.env.REDIS_KEY_NAMESPACE || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (explicit) return `attendify:${explicit}:v1`;
+  if (process.env.VERCEL_ENV === 'preview') return 'attendify:preview:v1';
+  return 'attendify:v1';
+}
+
 export function buildCacheKey(institutionId: string, ...parts: Array<string | number>): string {
   const safeInst = institutionId.trim() || 'default';
-  return `attendify:v1:inst:${safeInst}:${parts.map((p) => String(p).replace(/[^a-zA-Z0-9_-]/g, '_')).join(':')}`;
+  return `${getRedisKeyPrefix()}:inst:${safeInst}:${parts.map((p) => String(p).replace(/[^a-zA-Z0-9_-]/g, '_')).join(':')}`;
 }
 
 export async function redisGetJson<T>(key: string): Promise<T | null> {
@@ -345,7 +352,8 @@ export async function redisPeekRateBuckets(
   bucketKeys: string[]
 ): Promise<Record<string, number> | null> {
   if (bucketKeys.length === 0) return {};
-  const prefixed = bucketKeys.map((k) => `attendify:v1:rl:${k}`);
+  const prefix = getRedisKeyPrefix();
+  const prefixed = bucketKeys.map((k) => `${prefix}:rl:${k}`);
   const res = await withRedisGuard((r) => r.mget<Array<number | string | null>>(...prefixed), 1);
   if (!res.ok) return null;
   const out: Record<string, number> = {};
@@ -362,7 +370,7 @@ export async function redisConsumeRateLimit(
   windowSeconds: number,
   cooldownSeconds: number
 ): Promise<{ allowed: boolean; attemptCount: number; retryAfterSeconds: number } | null> {
-  const safeKey = `attendify:v1:rl:${bucketKey}`;
+  const safeKey = `${getRedisKeyPrefix()}:rl:${bucketKey}`;
   const res = await withRedisGuard(async (r) => {
     const pipe = r.pipeline();
     pipe.incr(safeKey);
@@ -453,4 +461,46 @@ export function getRedisTelemetrySnapshot() {
     hitRatePct,
     circuitOpen: isRedisCircuitOpen(),
   };
+}
+
+/**
+ * Prevents Turnstile token replay via single-use atomic SET NX EX.
+ * Returns true if token is fresh, false if already used, or null if Redis is unavailable.
+ */
+export async function redisClaimTurnstileTokenOnce(tokenHash: string, ttlSeconds = 360): Promise<boolean | null> {
+  const res = await withRedisGuard(async (r) => {
+    const out = await r.set(`${getRedisKeyPrefix()}:ts_used:${tokenHash}`, '1', { nx: true, ex: ttlSeconds });
+    return out === 'OK';
+  }, 1);
+  if (!res.ok) return null;
+  telemetry.rateLimitOps += 1;
+  return res.value;
+}
+
+/**
+ * Increments a daily operational counter in Redis (used for free-tier QStash / FCM awareness).
+ */
+export async function redisIncrementDailyCounter(scope: string, dayKey: string): Promise<number | null> {
+  const key = `${getRedisKeyPrefix()}:quota:${scope}:${dayKey}`;
+  const res = await withRedisGuard(async (r) => {
+    const count = await r.incr(key);
+    if (count === 1) {
+      await r.expire(key, 172_800);
+    }
+    return Number(count);
+  }, 2);
+  if (!res.ok) return null;
+  return res.value;
+}
+
+/**
+ * Lightweight Redis NX cooldown lock for periodic background sweeps without spamming DB.
+ * Returns true if lock acquired; false if still in cooldown or Redis unavailable.
+ */
+export async function redisAcquireCooldownLock(scope: string, ttlSeconds = 300): Promise<boolean> {
+  const res = await withRedisGuard(async (r) => {
+    const out = await r.set(`${getRedisKeyPrefix()}:lock:${scope}`, '1', { nx: true, ex: ttlSeconds });
+    return out === 'OK';
+  }, 1);
+  return res.ok ? Boolean(res.value) : false;
 }

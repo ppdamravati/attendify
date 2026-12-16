@@ -49,10 +49,25 @@ function computeServerConfig() {
   const brevoApiKey = (process.env.BREVO_API_KEY || '').trim();
   const brevoSenderEmail = (process.env.BREVO_SENDER_EMAIL || '').trim();
   const brevoSenderName = (process.env.BREVO_SENDER_NAME || 'Attendify').trim();
-  const appUrl = (process.env.APP_URL || process.env.APP_PUBLIC_URL || 'http://localhost:5173').trim().replace(/\/$/, '');
+  const fallbackVercelUrl = process.env.VERCEL_URL
+    ? `https://${process.env.VERCEL_URL.replace(/^https?:\/\//i, '')}`
+    : '';
+  const appUrl = (process.env.APP_URL || process.env.APP_PUBLIC_URL || fallbackVercelUrl || 'http://localhost:5173')
+    .trim()
+    .replace(/\/$/, '');
   const turnstileSecretKey = (process.env.TURNSTILE_SECRET_KEY || '').trim();
   const upstashRedisUrl = (process.env.UPSTASH_REDIS_REST_URL || '').trim();
   const upstashRedisToken = (process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
+  const qstashUrl = (process.env.QSTASH_URL || 'https://qstash.upstash.io').trim().replace(/\/$/, '');
+  const qstashToken = (process.env.QSTASH_TOKEN || '').trim();
+  const qstashCurrentSigningKey = (process.env.QSTASH_CURRENT_SIGNING_KEY || '').trim();
+  const qstashNextSigningKey = (process.env.QSTASH_NEXT_SIGNING_KEY || '').trim();
+  const firebaseProjectId = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+  const firebaseClientEmail = (process.env.FIREBASE_CLIENT_EMAIL || '').trim();
+  const rawFbKey = (process.env.FIREBASE_PRIVATE_KEY || '').trim();
+  const firebasePrivateKey = rawFbKey.replace(/^["']|["']$/g, '').replace(/\\n/g, '\n');
+  const sentryDsn = (process.env.SENTRY_DSN || '').trim();
+  const betterstackHeartbeatUrl = (process.env.BETTERSTACK_HEARTBEAT_URL || '').trim();
 
   const otpHmacSecret = process.env.OTP_HMAC_SECRET?.trim()
     ? Buffer.from(process.env.OTP_HMAC_SECRET.trim(), 'utf8')
@@ -75,6 +90,15 @@ function computeServerConfig() {
     turnstileSecretKey,
     upstashRedisUrl,
     upstashRedisToken,
+    qstashUrl,
+    qstashToken,
+    qstashCurrentSigningKey,
+    qstashNextSigningKey,
+    firebaseProjectId,
+    firebaseClientEmail,
+    firebasePrivateKey,
+    sentryDsn,
+    betterstackHeartbeatUrl,
     otpHmacSecret,
     sessionSecret,
     mfaEncryptionKey,
@@ -86,6 +110,10 @@ function computeServerConfig() {
       brevoConfigured: Boolean(brevoApiKey && brevoSenderEmail),
       brevoSenderConfigured: Boolean(brevoSenderEmail),
       turnstileConfigured: Boolean(turnstileSecretKey),
+      qstashConfigured: Boolean(qstashToken && qstashCurrentSigningKey),
+      fcmConfigured: Boolean(firebaseProjectId && firebaseClientEmail && firebasePrivateKey.includes('BEGIN PRIVATE KEY')),
+      sentryConfigured: Boolean(sentryDsn),
+      betterstackConfigured: Boolean(betterstackHeartbeatUrl),
       explicitOtpSecret: Boolean(process.env.OTP_HMAC_SECRET?.trim()),
       explicitSessionSecret: Boolean(process.env.SESSION_SECRET?.trim()),
       explicitMfaKey: Boolean(process.env.MFA_ENCRYPTION_KEY?.trim()),

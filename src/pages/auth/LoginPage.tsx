@@ -5,7 +5,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { BrandLogo } from '../../components/ui/BrandLogo';
 import { ConnectivityBanner } from '../../components/ui/ConnectivityBanner';
-import { TurnstileWidget } from '../../components/ui/TurnstileWidget';
+import { isTurnstileConfigured, TurnstileWidget } from '../../components/ui/TurnstileWidget';
 import { OtpSixDigitInput } from '../../components/auth/OtpAndPasswordWidgets';
 import { getDashboardPathForRole } from '../../components/routes/ProtectedRoute';
 
@@ -334,8 +334,9 @@ export function LoginPage() {
                     </div>
                   </div>
 
-                  {loginCaptchaRequired && (
+                  {(isTurnstileConfigured() || loginCaptchaRequired) && (
                     <TurnstileWidget
+                      action="login"
                       onVerify={handleTurnstileVerify}
                       onExpire={handleTurnstileExpire}
                       resetSignal={turnstileResetSignal}

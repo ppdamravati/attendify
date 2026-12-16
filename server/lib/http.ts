@@ -1,7 +1,32 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getServerConfig, getServerDb } from './env';
 import { sha256Hex } from './crypto';
-import { redisConsumeRateLimit } from './redis';
+import { redisClaimTurnstileTokenOnce, redisConsumeRateLimit } from './redis';
+
+const backgroundTasksStorage = new AsyncLocalStorage<Promise<unknown>[]>();
+
+export function runWithRequestScope<T>(fn: () => Promise<T>): Promise<T> {
+  return backgroundTasksStorage.run([], fn);
+}
+
+export async function flushBackgroundTasks(options?: { timeoutMs?: number }): Promise<void> {
+  const pending = backgroundTasksStorage.getStore();
+  if (!pending || pending.length === 0) return;
+  const snapshot = pending.splice(0, pending.length);
+  const timeoutMs = options?.timeoutMs ?? 2500;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(snapshot),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 export const SESSION_COOKIE_NAME = 'attendify_sid';
 
@@ -9,12 +34,29 @@ export interface ServerRequestLike extends IncomingMessage {
   body?: unknown;
 }
 
-export async function readJsonBody(req: ServerRequestLike, maxBytes = 65_536): Promise<Record<string, unknown>> {
-  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
-    return req.body as Record<string, unknown>;
+export class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
   }
+}
+
+export async function readRawBody(req: ServerRequestLike, maxBytes = 256_000): Promise<string> {
   if (typeof req.body === 'string') {
-    return JSON.parse(req.body || '{}') as Record<string, unknown>;
+    if (Buffer.byteLength(req.body, 'utf8') > maxBytes) {
+      throw new HttpError(413, 'Request payload exceeds maximum allowed size.');
+    }
+    return req.body;
+  }
+  if (Buffer.isBuffer(req.body)) {
+    if (req.body.length > maxBytes) {
+      throw new HttpError(413, 'Request payload exceeds maximum allowed size.');
+    }
+    return req.body.toString('utf8');
+  }
+  if (req.body && typeof req.body === 'object') {
+    return JSON.stringify(req.body);
   }
 
   const chunks: Buffer[] = [];
@@ -23,13 +65,24 @@ export async function readJsonBody(req: ServerRequestLike, maxBytes = 65_536): P
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > maxBytes) {
-      throw new Error('Request payload exceeds maximum allowed size');
+      throw new HttpError(413, 'Request payload exceeds maximum allowed size.');
     }
     chunks.push(buf);
   }
-  const text = Buffer.concat(chunks).toString('utf8').trim();
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+export async function readJsonBody(req: ServerRequestLike, maxBytes = 65_536): Promise<Record<string, unknown>> {
+  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+    return req.body as Record<string, unknown>;
+  }
+  const text = (await readRawBody(req, maxBytes)).trim();
   if (!text) return {};
-  return JSON.parse(text) as Record<string, unknown>;
+  try {
+    return JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    throw new HttpError(400, 'Malformed JSON request payload.');
+  }
 }
 
 export function sendJson(
@@ -110,24 +163,48 @@ export function getUserAgentLabel(req: IncomingMessage): string {
   return ua.slice(0, 180);
 }
 
+const fallbackTurnstileReplayCache = new Map<string, number>();
+
+function claimTurnstileReplayFallback(tokenHash: string, ttlMs = 360_000): boolean {
+  const now = Date.now();
+  if (fallbackTurnstileReplayCache.size > 1000) {
+    for (const [k, exp] of fallbackTurnstileReplayCache.entries()) {
+      if (exp <= now) fallbackTurnstileReplayCache.delete(k);
+    }
+  }
+  const existing = fallbackTurnstileReplayCache.get(tokenHash);
+  if (existing && existing > now) return false;
+  fallbackTurnstileReplayCache.set(tokenHash, now + ttlMs);
+  return true;
+}
+
 export async function verifyTurnstileServer(
   token: string | undefined,
-  req: IncomingMessage
+  req: IncomingMessage,
+  options?: { expectedAction?: string }
 ): Promise<{ verified: boolean; skipped?: boolean; error?: string }> {
-  const { turnstileSecretKey } = getServerConfig();
-  if (!turnstileSecretKey) {
+  const cfg = getServerConfig();
+  if (!cfg.turnstileSecretKey) {
     return { verified: true, skipped: true };
   }
-  if (!token || token.trim().length < 10) {
-    return { verified: false, error: 'Please complete the security check before continuing.' };
+  const cleanToken = String(token ?? '').trim();
+  if (cleanToken.length < 10) {
+    return { verified: false, error: 'Please complete the human verification security check before continuing.' };
+  }
+
+  const tokenHash = sha256Hex(`ts:${cleanToken}`);
+  const claimedRedis = await redisClaimTurnstileTokenOnce(tokenHash, 360);
+  const claimed = claimedRedis !== null ? claimedRedis : claimTurnstileReplayFallback(tokenHash);
+  if (!claimed) {
+    return { verified: false, error: 'Security check token already used or expired. Please refresh and try again.' };
   }
 
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     const form = new URLSearchParams();
-    form.set('secret', turnstileSecretKey);
-    form.set('response', token.trim());
+    form.set('secret', cfg.turnstileSecretKey);
+    form.set('response', cleanToken);
     const ip = getClientIp(req);
     if (ip !== 'unknown') form.set('remoteip', ip);
 
@@ -138,10 +215,46 @@ export async function verifyTurnstileServer(
     });
     clearTimeout(timer);
     if (!res.ok) return { verified: false, error: 'Bot verification service unavailable.' };
-    const json = (await res.json()) as { success?: boolean };
-    return json.success ? { verified: true } : { verified: false, error: 'Security verification failed. Please retry.' };
+    const json = (await res.json()) as {
+      success?: boolean;
+      action?: string;
+      hostname?: string;
+      'error-codes'?: string[];
+    };
+    if (!json.success) {
+      return { verified: false, error: 'Security verification failed or expired. Please retry.' };
+    }
+    if (options?.expectedAction && json.action && json.action !== options.expectedAction) {
+      return { verified: false, error: 'Security verification action mismatch. Please reload and retry.' };
+    }
+    if (json.hostname) {
+      const gotHost = json.hostname.toLowerCase();
+      const allowedHosts = new Set<string>();
+      if (process.env.VERCEL !== '1') {
+        allowedHosts.add('localhost');
+        allowedHosts.add('127.0.0.1');
+      }
+      try {
+        if (cfg.appUrl) allowedHosts.add(new URL(cfg.appUrl).hostname.toLowerCase());
+      } catch {
+        // ignore invalid APP_URL
+      }
+      for (const envHost of [
+        process.env.VERCEL_URL,
+        process.env.VERCEL_BRANCH_URL,
+        process.env.VERCEL_PROJECT_PRODUCTION_URL,
+      ]) {
+        if (typeof envHost === 'string' && envHost.trim()) {
+          allowedHosts.add(envHost.trim().replace(/^https?:\/\//i, '').split('/')[0].toLowerCase());
+        }
+      }
+      if (!allowedHosts.has(gotHost)) {
+        return { verified: false, error: 'Security verification hostname mismatch.' };
+      }
+    }
+    return { verified: true };
   } catch {
-    return { verified: false, error: 'Unable to reach bot verification service.' };
+    return { verified: false, error: 'Unable to verify human check right now. Please try again.' };
   }
 }
 
@@ -203,8 +316,28 @@ export async function consumeRateLimit(
   return { allowed: true, attemptCount: 1, retryAfterSeconds: 0 };
 }
 
-export function runInBackground(task: Promise<unknown> | (() => Promise<unknown>)): void {
-  const promise = (typeof task === 'function' ? task() : task).catch(() => undefined);
+export function runInBackground(
+  task: Promise<unknown> | (() => Promise<unknown>),
+  options?: { label?: string }
+): void {
+  const label = options?.label ?? 'background';
+  let rawPromise: Promise<unknown>;
+  try {
+    rawPromise = typeof task === 'function' ? Promise.resolve().then(task) : Promise.resolve(task);
+  } catch (syncErr) {
+    console.error(`[runInBackground:${label}] sync error:`, syncErr instanceof Error ? syncErr.message : String(syncErr));
+    return;
+  }
+
+  const promise = rawPromise.catch((err) => {
+    console.error(`[runInBackground:${label}] async error:`, err instanceof Error ? err.message : String(err));
+  });
+
+  const store = backgroundTasksStorage.getStore();
+  if (store) {
+    store.push(promise);
+  }
+
   const vercelCtxSym = Symbol.for('@vercel/request-context');
   const ctxStore = (globalThis as Record<symbol, { get?: () => { waitUntil?: (p: Promise<unknown>) => void } } | undefined>)[vercelCtxSym];
   const waitUntil = ctxStore?.get?.()?.waitUntil;
@@ -225,10 +358,10 @@ export async function logSecurityEvent(params: {
   userAgent?: string | null;
   aalLevel?: string | null;
   metadata?: Record<string, unknown>;
-}): Promise<void> {
+}): Promise<boolean> {
   try {
     const db = getServerDb();
-    await db.from('security_audit_logs').insert({
+    const { error } = await db.from('security_audit_logs').insert({
       actor_id: params.actorId ?? null,
       actor_email: params.actorEmail ?? null,
       actor_role: params.actorRole ?? null,
@@ -241,7 +374,68 @@ export async function logSecurityEvent(params: {
       aal_level: params.aalLevel ?? null,
       metadata: params.metadata ?? {},
     });
-  } catch {
-    // Non-fatal if audit insert fails in partial setups
+    if (error) {
+      console.error(`[security_audit_logs] insert error (${params.eventType}):`, error.message);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error(`[security_audit_logs] exception (${params.eventType}):`, err instanceof Error ? err.message : String(err));
+    return false;
   }
+}
+
+const FORBIDDEN_EMBEDDED_RESOURCES = [
+  'auth_credentials',
+  'auth_sessions',
+  'otp_challenges',
+  'mfa_totp_factors',
+  'mfa_recovery_codes',
+  'auth_rate_limits',
+  'security_audit_logs',
+  'email_delivery_logs',
+  'notification_outbox',
+  'backup_logs',
+  'student_registration_applications',
+  'teacher_invitations',
+];
+
+const PUBLIC_DISALLOWED_EMBEDS = [
+  ...FORBIDDEN_EMBEDDED_RESOURCES,
+  'profiles',
+  'students',
+  'student_enrollments',
+  'attendance_records',
+  'fine_assessments',
+  'fine_payments',
+  'leave_applications',
+  'attendance_corrections',
+  'login_history',
+  'trusted_devices',
+  'notifications',
+  'qr_attendance_tokens',
+];
+
+/**
+ * Blocks PostgREST nested resource embedding (`?select=...,secret_table(*)`) via service_role.
+ */
+export function hasForbiddenSelectEmbedding(selectExpr: string | null | undefined, scope: 'public' | 'non_admin' | 'admin'): boolean {
+  if (!selectExpr) return false;
+  const normalized = selectExpr.toLowerCase();
+  if (FORBIDDEN_EMBEDDED_RESOURCES.some((tbl) => normalized.includes(tbl))) {
+    return scope !== 'admin' || ['auth_credentials', 'auth_sessions', 'otp_challenges', 'mfa_totp_factors', 'mfa_recovery_codes', 'auth_rate_limits'].some((tbl) => normalized.includes(tbl));
+  }
+  if (scope === 'public') {
+    if (/[():]/.test(normalized) || PUBLIC_DISALLOWED_EMBEDS.some((tbl) => normalized.includes(tbl))) {
+      return true;
+    }
+  }
+  if (scope === 'non_admin') {
+    // Prevent non-admin users from joining admin/student/credential tables via PostgREST FK expansion
+    const sensitiveNonAdmin = ['profile_change_requests', 'login_history', 'trusted_devices', 'hod_departments', 'parent_student_links'];
+    if (sensitiveNonAdmin.some((tbl) => normalized.includes(tbl))) {
+      return true;
+    }
+  }
+  return false;
 }

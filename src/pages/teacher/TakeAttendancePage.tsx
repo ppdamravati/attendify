@@ -1,8 +1,8 @@
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { BookOpen, ArrowUpDown, CheckCircle2, ClipboardCheck, Clock, RotateCcw, Save, Search, ShieldCheck, Trash2, Undo2, Users, WifiOff, XCircle } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
-import { attendifyQueryClient } from '../../lib/queryClient';
+import { attendifyQueryClient, invalidateAttendanceQueries } from '../../lib/queryClient';
 import { useAuth } from '../../contexts/AuthContext';
 import { useConnectivity } from '../../contexts/ConnectivityContext';
 import { useToast } from '../../contexts/ToastContext';
@@ -134,17 +134,24 @@ const StudentMarkRow = memo(function StudentMarkRow({
 
 export function TakeAttendancePage() {
   const { teacher } = useAuth();
-  const { isOnline, verifyConnection } = useConnectivity();
+  const { isOnline } = useConnectivity();
   const { showToast } = useToast();
   const location = useLocation();
   const navigate = useNavigate();
   const prefill = (location.state as PrefillState | null) ?? null;
 
-  const [assignments, setAssignments] = useState<TeacherSubjectAssignment[]>([]);
+  const cachedTeacherOverview = teacher
+    ? (attendifyQueryClient.getQueryData(['dashboard', 'teacher', 'overview', teacher.id]) as
+        | { assignments?: TeacherSubjectAssignment[]; drafts?: AttendanceDraft[] }
+        | undefined)
+    : undefined;
+
+  const [assignments, setAssignments] = useState<TeacherSubjectAssignment[]>(() => cachedTeacherOverview?.assignments ?? []);
   const [batches, setBatches] = useState<Batch[]>([]);
   const [timeSlots, setTimeSlots] = useState<TimeSlot[]>([]);
-  const [savedDrafts, setSavedDrafts] = useState<AttendanceDraft[]>([]);
-  const [loadingInit, setLoadingInit] = useState(true);
+  const [savedDrafts, setSavedDrafts] = useState<AttendanceDraft[]>(() => cachedTeacherOverview?.drafts ?? []);
+  const [loadingInit, setLoadingInit] = useState(() => !(cachedTeacherOverview?.assignments && cachedTeacherOverview.assignments.length > 0));
+  const initialSlotPickedRef = useRef(Boolean(prefill?.timeSlotId));
 
   const [courseId, setCourseId] = useState(prefill?.courseId ?? '');
   const [academicYearId, setAcademicYearId] = useState(prefill?.academicYearId ?? '');
@@ -204,7 +211,8 @@ export function TakeAttendancePage() {
     if (tsRes.data) {
       const slots = tsRes.data as TimeSlot[];
       setTimeSlots(slots);
-      if (!prefill?.timeSlotId && !timeSlotId && slots.length > 0) {
+      if (!initialSlotPickedRef.current && slots.length > 0) {
+        initialSlotPickedRef.current = true;
         const nowHHMM = getCurrentTimeHHMMInKolkata();
         const activeNow = slots.find(
           (ts) => ts.start_time.slice(0, 5) <= nowHHMM && ts.end_time.slice(0, 5) >= nowHHMM
@@ -214,7 +222,7 @@ export function TakeAttendancePage() {
     }
     if (dRes.data) setSavedDrafts(dRes.data as AttendanceDraft[]);
     setLoadingInit(false);
-  }, [teacher, prefill?.timeSlotId, timeSlotId]);
+  }, [teacher]);
 
   useEffect(() => {
     void loadInit();
@@ -502,8 +510,10 @@ export function TakeAttendancePage() {
     return { total: students.length, present, absent, late, leave, unmarked };
   }, [students, marks]);
 
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+
   const displayedStudents = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     const filtered = students.filter((s) => {
       const matchesQ =
         !q ||
@@ -522,7 +532,7 @@ export function TakeAttendancePage() {
       const cmp = a.roll_number.localeCompare(b.roll_number, undefined, { numeric: true });
       return sortAsc ? cmp : -cmp;
     });
-  }, [students, searchQuery, statusFilter, marks, sortAsc]);
+  }, [students, deferredSearchQuery, statusFilter, marks, sortAsc]);
 
   // Desktop keyboard shortcuts: P/A/L/E to mark focused student & advance, Up/Down to navigate
   useEffect(() => {
@@ -582,17 +592,14 @@ export function TakeAttendancePage() {
 
   const handleConfirmSubmit = async () => {
     if (submitting) return;
-    setSubmitting(true);
-
-    const dbOk = await verifyConnection();
-    if (!dbOk) {
-      setSubmitting(false);
-      showToast('Database unreachable', {
-        message: 'Could not verify database connection. Attendance was NOT submitted.',
+    if (!isOnline) {
+      showToast('Offline', {
+        message: 'Verified internet connection is required to submit attendance.',
         variant: 'error',
       });
       return;
     }
+    setSubmitting(true);
 
     const recordsPayload = students.map((st) => ({
       student_id: st.id,
@@ -628,10 +635,7 @@ export function TakeAttendancePage() {
     if (localDraftKey) localStorage.removeItem(localDraftKey);
     setHasUnsavedChanges(false);
     setConfirmOpen(false);
-    await Promise.all([
-      attendifyQueryClient.invalidateQueries({ queryKey: ['dashboard'] }),
-      attendifyQueryClient.invalidateQueries({ queryKey: ['student'] }),
-    ]);
+    invalidateAttendanceQueries();
     showToast('Attendance submitted permanently', {
       message: `${counts.present} Present, ${counts.late} Late, ${counts.absent} Absent.`,
       variant: 'success',

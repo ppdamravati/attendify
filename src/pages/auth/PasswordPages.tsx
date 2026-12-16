@@ -125,7 +125,7 @@ export function ForgotPasswordPage() {
                   className="input-field"
                 />
               </div>
-              <TurnstileWidget onVerify={handleVerify} onExpire={handleExpire} resetSignal={resetSignal} />
+              <TurnstileWidget action="recovery_start" onVerify={handleVerify} onExpire={handleExpire} resetSignal={resetSignal} />
               <button type="submit" disabled={submitting} className="btn-primary w-full">
                 {submitting ? 'Sending Recovery Code...' : 'Send Recovery Code'}
               </button>

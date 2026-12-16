@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getServerConfig, getServerDb } from '../lib/env';
-import { sendJson } from '../lib/http';
+import { HttpError, sendJson } from '../lib/http';
 import { getApiPerformanceSummary } from '../lib/perf';
 import {
   buildCacheKey,
@@ -10,7 +10,7 @@ import {
   redisCacheGetOrSet,
 } from '../lib/redis';
 import { getBrevoQuotaStats } from '../services/brevo';
-import { getSessionFromRequest } from '../services/sessions';
+import { getSessionFromRequest, isAdminMfaSatisfied } from '../services/sessions';
 
 function getTodayInKolkataServer(): string {
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -65,8 +65,8 @@ export async function handleDashboardRoute(
     if (session.role !== 'admin') {
       return sendJson(res, 403, { error: 'Administrator privileges required.' }), true;
     }
-    if (session.hasVerifiedMfa && session.aalLevel !== 'aal2') {
-      return sendJson(res, 403, { error: 'Administrator MFA (AAL2) step-up required.' }), true;
+    if (!(await isAdminMfaSatisfied(session))) {
+      return sendJson(res, 403, { error: 'Administrator MFA (AAL2) enrollment and verification required.' }), true;
     }
 
     const cacheKey = buildCacheKey(instId, 'admin', 'overview');
@@ -127,6 +127,9 @@ export async function handleDashboardRoute(
         ]);
 
         const todayMarks = (todayRecRes.data as Array<{ status: string }> | null) ?? [];
+        if (stAll.error && deptRes.error && subRes.error) {
+          throw new HttpError(503, `Database temporarily unavailable: ${stAll.error.message}`);
+        }
         const attendedToday = todayMarks.filter((r) => ['present', 'late', 'approved_leave'].includes(r.status)).length;
         const conductedToday = (sessRes.data ?? []).length;
         const scheduledToday = ttTodayRes.count ?? 0;
@@ -250,6 +253,9 @@ export async function handleDashboardRoute(
         const sortedLectures = ((ttRes.data as Array<{ time_slot?: { sort_order?: number } }> | null) ?? []).sort(
           (a, b) => (a.time_slot?.sort_order ?? 0) - (b.time_slot?.sort_order ?? 0)
         );
+        if (assignRes.error && ttRes.error && sessRecentRes.error) {
+          throw new HttpError(503, `Database temporarily unavailable: ${assignRes.error.message}`);
+        }
 
         return {
           ok: true,
@@ -355,6 +361,9 @@ export async function handleDashboardRoute(
           marked_at: string;
           session?: { session_date?: string; lecture_type?: string } | null;
         };
+        if (statsRes.error && recRes.error && ttRes.error) {
+          throw new HttpError(503, `Database temporarily unavailable: ${statsRes.error.message}`);
+        }
         const allRecs = (recRes.data as RecRow[] | null) ?? [];
         const theoryList = allRecs.filter((r) => r.session?.lecture_type === 'Theory' || r.session?.lecture_type === 'Tutorial');
         const practicalList = allRecs.filter((r) => r.session?.lecture_type === 'Practical');
@@ -468,6 +477,9 @@ export async function handleDashboardRoute(
       scopeKey = 'student_div';
       scopeId = studentDivisionId;
     } else if (session.role === 'admin') {
+      if (!(await isAdminMfaSatisfied(session))) {
+        return sendJson(res, 403, { error: 'Administrator MFA (AAL2) enrollment and verification required.' }), true;
+      }
       scopeKey = 'admin';
       scopeId = 'all';
     } else {
@@ -503,7 +515,10 @@ export async function handleDashboardRoute(
               return q;
             })(),
           ]);
-          return {
+          if (tsRes.error && subRes.error && entriesRes.error) {
+          throw new HttpError(503, `Database temporarily unavailable: ${tsRes.error.message}`);
+        }
+        return {
             timeSlots: tsRes.data ?? [],
             divisions: divRes.data ?? [],
             batches: batchRes.data ?? [],
@@ -518,7 +533,8 @@ export async function handleDashboardRoute(
         ttlSeconds: CACHE_TTL.DASHBOARD_SUMMARY,
         fenceKey,
         fetcher: async () => {
-          const { data } = await db.from('attendance_sessions').select('*').eq('session_date', today);
+          const { data, error } = await db.from('attendance_sessions').select('*').eq('session_date', today);
+          if (error) throw new HttpError(503, `Database temporarily unavailable: ${error.message}`);
           return data ?? [];
         },
       }),
@@ -545,11 +561,12 @@ export async function handleDashboardRoute(
       key: cacheKey,
       ttlSeconds: CACHE_TTL.NOTIFICATION_COUNT,
       fetcher: async () => {
-        const { count } = await db
+        const { count, error } = await db
           .from('notifications')
           .select('id', { count: 'exact', head: true })
           .eq('user_id', session.userId)
           .eq('is_read', false);
+        if (error) throw new HttpError(503, `Database temporarily unavailable: ${error.message}`);
         return { count: count ?? 0 };
       },
     });
@@ -562,8 +579,27 @@ export async function handleDashboardRoute(
     if (session.role !== 'admin') {
       return sendJson(res, 403, { error: 'Administrator privileges required.' }), true;
     }
+    if (!(await isAdminMfaSatisfied(session))) {
+      return sendJson(res, 403, { error: 'Administrator MFA (AAL2) enrollment and verification required.' }), true;
+    }
     const dbStart = performance.now();
-    const [redisHealth, dbHealthRes, activeSessRes, quota, settingsRes] = await Promise.all([
+    const [
+      redisHealth,
+      dbHealthRes,
+      activeSessRes,
+      quota,
+      settingsRes,
+      outboxPendingRes,
+      outboxFailedRes,
+      outboxDeadRes,
+      outboxSentRes,
+      jobsCompletedRes,
+      jobsFailedRes,
+      recentJobErrorsRes,
+      maintLatestRes,
+      pushTokensRes,
+      secErrorsRes,
+    ] = await Promise.all([
       pingRedisHealth(),
       db.from('institution_settings').select('id').limit(1).maybeSingle(),
       db
@@ -573,14 +609,40 @@ export async function handleDashboardRoute(
         .gt('idle_expires_at', new Date().toISOString()),
       getBrevoQuotaStats(),
       db.from('institution_settings').select('daily_email_budget').limit(1).maybeSingle(),
+      db.from('notification_outbox').select('id', { count: 'exact', head: true }).eq('status', 'pending'),
+      db.from('notification_outbox').select('id', { count: 'exact', head: true }).eq('status', 'failed'),
+      db.from('notification_outbox').select('id', { count: 'exact', head: true }).eq('status', 'dead_letter'),
+      db.from('notification_outbox').select('id', { count: 'exact', head: true }).eq('status', 'sent'),
+      db.from('background_job_executions').select('id', { count: 'exact', head: true }).eq('status', 'completed'),
+      db.from('background_job_executions').select('id', { count: 'exact', head: true }).in('status', ['failed', 'dead_letter']),
+      db
+        .from('background_job_executions')
+        .select('id, job_type, status, error_message, created_at')
+        .in('status', ['failed', 'dead_letter'])
+        .order('created_at', { ascending: false })
+        .limit(8),
+      db
+        .from('system_maintenance_runs')
+        .select('*')
+        .eq('run_type', 'daily_maintenance')
+        .order('started_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+      db.from('push_device_tokens').select('id', { count: 'exact', head: true }).eq('is_active', true),
+      db
+        .from('security_audit_logs')
+        .select('id, event_type, severity, created_at')
+        .in('severity', ['high', 'critical'])
+        .order('created_at', { ascending: false })
+        .limit(6),
     ]);
     const dbPingMs = Number((performance.now() - dbStart).toFixed(1));
     const apiPerf = getApiPerformanceSummary();
     const totalApiReqs = apiPerf.routes.reduce((s, r) => s + r.count, 0);
     const totalApiErrors = apiPerf.routes.reduce((s, r) => s + r.errorCount, 0);
 
-    // Upstash free-tier daily/monthly reference threshold checks (500,000 cmds/mo ~ 16,666/day safe ref)
-    const dailyRedisLimitRef = 16_666;
+    // Free-tier reference thresholds (Upstash Redis 10,000/day free plan, Brevo 300/day, QStash 500/day)
+    const dailyRedisLimitRef = 10_000;
     const estCommandsToday = redisHealth.telemetry.commandsEstimated;
     const redisPct = Math.min(100, Number(((estCommandsToday / dailyRedisLimitRef) * 100).toFixed(1)));
     const brevoBudget = Number(settingsRes.data?.daily_email_budget ?? quota.budget ?? 300);
@@ -613,10 +675,20 @@ export async function handleDashboardRoute(
         message: `Database connectivity error: ${dbHealthRes.error.message}`,
       });
     }
+    const pendingJobsCount = outboxPendingRes.count ?? 0;
+    const failedJobsCount = (outboxFailedRes.count ?? 0) + (outboxDeadRes.count ?? 0);
+    if (failedJobsCount > 0) {
+      warnings.push({
+        level: 'warning',
+        source: 'QStash Outbox',
+        message: `${failedJobsCount} background job(s) require inspection or recovery sweep.`,
+      });
+    }
 
     sendJson(res, 200, {
       ok: true,
       checkedAt: new Date().toISOString(),
+      configStatus: cfg.statusReport,
       redis: {
         ...redisHealth,
         dailyReferenceLimit: dailyRedisLimitRef,
@@ -635,6 +707,18 @@ export async function handleDashboardRoute(
         sentToday,
         dailyBudget: brevoBudget,
         usagePct: brevoPct,
+      },
+      jobs: {
+        pendingOutbox: pendingJobsCount,
+        failedOutbox: failedJobsCount,
+        sentOutbox: outboxSentRes.count ?? 0,
+        completedExecutions: jobsCompletedRes.count ?? 0,
+        failedExecutions: jobsFailedRes.count ?? 0,
+        activePushDevices: pushTokensRes.count ?? 0,
+        qstashDailyFreeLimit: 500,
+        lastMaintenance: maintLatestRes.data ?? null,
+        recentJobErrors: recentJobErrorsRes.data ?? [],
+        recentSecurityAlerts: secErrorsRes.data ?? [],
       },
       api: {
         ...apiPerf,

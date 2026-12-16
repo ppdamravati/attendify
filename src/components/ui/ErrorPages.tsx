@@ -2,6 +2,7 @@ import React from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, ArrowLeft, Lock, RefreshCw, SearchX, WifiOff } from 'lucide-react';
 import { CHUNK_RELOAD_GUARD_KEY, clearCachesAndReloadApp, isChunkLoadFailure } from '../../utils/security';
+import { captureClientException } from '../../lib/sentry';
 import { BrandLogo } from './BrandLogo';
 
 export function NotFoundPage() {
@@ -97,7 +98,9 @@ export class AppErrorBoundary extends React.Component<{ children: React.ReactNod
     if (typeof window !== 'undefined' && isChunkLoadFailure(msg) && !sessionStorage.getItem(CHUNK_RELOAD_GUARD_KEY)) {
       sessionStorage.setItem(CHUNK_RELOAD_GUARD_KEY, '1');
       clearCachesAndReloadApp();
+      return;
     }
+    captureClientException(error, { boundary: 'AppErrorBoundary' });
   }
 
   render() {

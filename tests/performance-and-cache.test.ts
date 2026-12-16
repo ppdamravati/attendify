@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { attendifyQueryClient, clearPrivateQueryCache } from '../src/lib/queryClient';
+import { attendifyQueryClient, clearPrivateQueryCache, invalidateAttendanceQueries } from '../src/lib/queryClient';
+import { apiRequest, invalidateInflightGetRequests, setCsrfToken } from '../src/utils/apiClient';
+import { flushBackgroundTasks, runInBackground, runWithRequestScope } from '../server/lib/http';
 import { getApiPerformanceSummary, recordApiTiming } from '../server/lib/perf';
 import { buildCacheKey, redisCacheGetOrSet, redisConsumeRateLimit } from '../server/lib/redis';
 
@@ -140,5 +142,113 @@ describe('Attendify 6.0 Caching, Telemetry & Dashboard API Security', () => {
     // so consumeRateLimit falls back cleanly to PostgreSQL auth_rate_limits.
     const rl = await redisConsumeRateLimit('test:bucket', 5, 60, 60);
     expect(rl).toBeNull();
+  });
+
+  it('prevents cross-user in-flight GET leakage when logout or session change occurs mid-request', async () => {
+    const origFetch = globalThis.fetch;
+    let resolveUserA!: (val: Response) => void;
+    let callCount = 0;
+
+    globalThis.fetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<Response>((resolve, reject) => {
+          resolveUserA = resolve;
+          init?.signal?.addEventListener('abort', () => {
+            const abortErr = new Error('Aborted');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          });
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ user: 'userB', pct: 95 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+    }) as typeof fetch;
+
+    try {
+      setCsrfToken('csrf-user-a');
+      const reqUserA = apiRequest<{ user: string }>('/api/dashboard/student/overview');
+
+      // User A signs out / switches accounts while User A GET is still in flight
+      setCsrfToken(null);
+      setCsrfToken('csrf-user-b');
+
+      const reqUserB = apiRequest<{ user: string }>('/api/dashboard/student/overview');
+      // Even if a stale promise somehow resolves later, User A payload must not poison User B
+      resolveUserA(
+        new Response(JSON.stringify({ user: 'userA', pct: 40 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+
+      const [resA, resB] = await Promise.all([reqUserA, reqUserB]);
+      expect(resA.ok).toBe(false);
+      expect(resA.data).toBeNull();
+      expect(resB.ok).toBe(true);
+      expect(resB.data?.user).toBe('userB');
+      expect(callCount).toBe(2);
+    } finally {
+      invalidateInflightGetRequests();
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('aborts pre-commit in-flight dashboard GETs and marks cached dashboard queries invalid on attendance commit', async () => {
+    attendifyQueryClient.setQueryData(['dashboard', 'teacher', 'overview', 't-1'], { total: 1 });
+    attendifyQueryClient.setQueryData(['student', 'stats'], { pct: 75 });
+
+    invalidateAttendanceQueries();
+    // Allow microtasks from cancelQueries().finally() to settle
+    await new Promise((r) => setTimeout(r, 10));
+
+    const teacherState = attendifyQueryClient.getQueryState(['dashboard', 'teacher', 'overview', 't-1']);
+    const studentState = attendifyQueryClient.getQueryState(['student', 'stats']);
+    expect(teacherState?.isInvalidated).toBe(true);
+    expect(studentState?.isInvalidated).toBe(true);
+  });
+
+  it('registers background tasks with Vercel waitUntil when present and flushes durably when absent', async () => {
+    const vercelCtxSym = Symbol.for('@vercel/request-context');
+    const g = globalThis as Record<symbol, unknown>;
+    const prevCtx = g[vercelCtxSym];
+
+    // Case 1: waitUntil absent -> flushBackgroundTasks guarantees completion before serverless exit
+    delete g[vercelCtxSym];
+    let durableDone = false;
+    await runWithRequestScope(async () => {
+      runInBackground(
+        async () => {
+          await new Promise((r) => setTimeout(r, 25));
+          durableDone = true;
+        },
+        { label: 'test_flush' }
+      );
+      expect(durableDone).toBe(false);
+      await flushBackgroundTasks({ timeoutMs: 500 });
+      expect(durableDone).toBe(true);
+    });
+
+    // Case 2: waitUntil present -> registered directly with Vercel request context
+    const waited: Promise<unknown>[] = [];
+    g[vercelCtxSym] = {
+      get: () => ({
+        waitUntil: (p: Promise<unknown>) => waited.push(p),
+      }),
+    };
+    try {
+      await runWithRequestScope(async () => {
+        runInBackground(async () => 'ok', { label: 'test_waituntil' });
+      });
+      expect(waited.length).toBe(1);
+      await Promise.all(waited);
+    } finally {
+      if (prevCtx !== undefined) g[vercelCtxSym] = prevCtx;
+      else delete g[vercelCtxSym];
+    }
   });
 });

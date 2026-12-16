@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AlertTriangle, BookOpen, CheckCircle2, ClipboardCheck, Clock, Edit3, Plus, Trash2, Users, XCircle } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
+import { invalidateAttendanceQueries } from '../../lib/queryClient';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { Modal } from '../../components/ui/Modal';
@@ -680,6 +681,7 @@ export function TeacherHistoryPage() {
     }
     setCorrectTarget(null);
     setReason('');
+    invalidateAttendanceQueries();
     if (selectedSession) void openSessionDetail(selectedSession);
   };
 

@@ -1,20 +1,31 @@
+import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { sendJson } from './lib/http';
-import { getServerConfig } from './lib/env';
-import { recordApiTiming } from './lib/perf';
+import { HttpError, sendJson } from './lib/http';
+import { getServerConfig, getServerDb } from './lib/env';
+import { getApiPerformanceSummary, recordApiTiming } from './lib/perf';
+import { pingRedisHealth } from './lib/redis';
+import { captureServerException } from './lib/sentry';
 import { handleAuthRoute } from './routes/authRoutes';
 import { handleAdminRoute } from './routes/adminRoutes';
 import { handleDashboardRoute } from './routes/dashboardRoutes';
 import { handleDataRoute } from './routes/dataRoutes';
 import { handleRestGateway } from './routes/dbGateway';
+import { handleNotificationRoute } from './routes/notificationRoutes';
+import { handleQstashCallback } from './services/qstash';
+import { getSessionFromRequest, isAdminMfaSatisfied } from './services/sessions';
 
 export async function dispatchApiRequest(
   rawUrl: string,
   req: IncomingMessage,
   res: ServerResponse
 ): Promise<void> {
-  const pathOnly = rawUrl.split('?')[0].replace(/^\/api/, '') || '/';
+  const urlObj = new URL(rawUrl || '/', 'http://localhost');
+  const pathOnly = urlObj.pathname.replace(/^\/api/, '') || '/';
   const startedAt = performance.now();
+  const correlationId =
+    typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()
+      ? req.headers['x-request-id'].trim().slice(0, 64)
+      : crypto.randomUUID();
 
   const originalEnd = res.end.bind(res);
   res.end = ((...args: Parameters<ServerResponse['end']>) => {
@@ -22,6 +33,7 @@ export async function dispatchApiRequest(
     if (!res.headersSent) {
       res.setHeader('Server-Timing', `app;dur=${durationMs}`);
       res.setHeader('X-Response-Time-Ms', String(durationMs));
+      res.setHeader('X-Request-Id', correlationId);
     }
     recordApiTiming({
       route: pathOnly,
@@ -33,18 +45,66 @@ export async function dispatchApiRequest(
     return originalEnd(...args);
   }) as ServerResponse['end'];
 
-  // Safe health endpoint (never exposes secrets)
+  // Safe health endpoint for Better Stack & uptime monitors (never returns HTML or leaks secrets/PII)
   if (pathOnly === '/health' && req.method === 'GET') {
     const cfg = getServerConfig();
+    if (!res.headersSent) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    }
+    if (!cfg.statusReport.supabaseConfigured) {
+      sendJson(res, 503, {
+        ok: false,
+        service: 'attendify-server',
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    if (urlObj.searchParams.get('probe') === '1') {
+      const session = await getSessionFromRequest(req);
+      if (!session || session.role !== 'admin' || session.profileStatus !== 'active' || !(await isAdminMfaSatisfied(session))) {
+        sendJson(res, 403, {
+          ok: false,
+          error: 'Administrator authentication with verified MFA is required for dependency probes.',
+        });
+        return;
+      }
+      const db = getServerDb();
+      const [dbCheck, redisCheck] = await Promise.all([
+        db.from('institution_settings').select('id').limit(1).maybeSingle(),
+        pingRedisHealth(),
+      ]);
+      const healthy = !dbCheck.error;
+      sendJson(res, healthy ? 200 : 503, {
+        ok: healthy,
+        service: 'attendify-server',
+        timestamp: new Date().toISOString(),
+        databaseOk: !dbCheck.error,
+        redisConnected: redisCheck.connected,
+        config: cfg.statusReport,
+      });
+      return;
+    }
+
     sendJson(res, 200, {
       ok: true,
       service: 'attendify-server',
-      config: cfg.statusReport,
+      timestamp: new Date().toISOString(),
     });
     return;
   }
 
   try {
+    if (pathOnly === '/jobs/qstash') {
+      const handled = await handleQstashCallback(req, res);
+      if (handled) return;
+    }
+
+    if (pathOnly.startsWith('/notifications/')) {
+      const handled = await handleNotificationRoute(pathOnly.slice('/notifications'.length), req, res);
+      if (handled) return;
+    }
+
     if (pathOnly.startsWith('/auth/')) {
       const handled = await handleAuthRoute(pathOnly.slice('/auth'.length), req, res);
       if (handled) return;
@@ -70,10 +130,24 @@ export async function dispatchApiRequest(
       if (handled) return;
     }
 
+    if (pathOnly === '/perf' && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, api: getApiPerformanceSummary() });
+      return;
+    }
+
     sendJson(res, 404, { error: 'API endpoint not found.' });
   } catch (err) {
+    if (err instanceof HttpError) {
+      if (err.status >= 500) {
+        captureServerException(err, { route: pathOnly, method: req.method, status: err.status, correlationId });
+      }
+      sendJson(res, err.status, { error: err.message });
+      return;
+    }
     const msg = err instanceof Error ? err.message : 'Internal server error';
-    console.error('[attendify-api-error]', pathOnly, msg);
+    const errName = err instanceof Error ? err.name : '';
+    console.error('[attendify-api-error]', correlationId, pathOnly, msg);
+    captureServerException(err, { route: pathOnly, method: req.method, status: 500, correlationId });
     if (msg.includes('Server database credentials are not configured')) {
       const cfg = getServerConfig();
       sendJson(res, 503, {
@@ -81,6 +155,14 @@ export async function dispatchApiRequest(
       });
       return;
     }
-    sendJson(res, 500, { error: msg.includes('JSON') ? 'Invalid request payload.' : 'Unexpected server error.' });
+    if (errName === 'AbortError' || errName === 'TimeoutError' || /timed out|timeout/i.test(msg)) {
+      sendJson(res, 504, { error: 'Upstream database request timed out. Please retry.', correlationId });
+      return;
+    }
+    if (/fetch failed|ECONNREFUSED|ENOTFOUND|ECONNRESET|ETIMEDOUT/i.test(msg)) {
+      sendJson(res, 503, { error: 'Database connection temporarily unavailable. Please retry shortly.', correlationId });
+      return;
+    }
+    sendJson(res, 500, { error: msg.includes('JSON') ? 'Invalid request payload.' : 'Unexpected server error.', correlationId });
   }
 }

@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { getServerDb } from '../lib/env';
 import { sendJson } from '../lib/http';
-import { invalidateAttendanceMutationCaches, invalidateNotificationUnreadCache } from '../lib/redis';
+import { invalidateAttendanceMutationCaches, invalidateNotificationUnreadCache, invalidateTimetableCaches } from '../lib/redis';
+import { enqueueBackgroundJob } from './qstash';
 import type { ActiveSessionContext } from './sessions';
 
 function sendRpcError(res: ServerResponse, status: number, message: string, code = 'P0001'): boolean {
@@ -180,6 +181,21 @@ export async function handleGatewayRpc(
       }),
       invalidateAttendanceMutationCaches({ studentIds, teacherId }),
       ...notifRows.map((n) => invalidateNotificationUnreadCache(n.user_id)),
+      notifRows.length > 0
+        ? enqueueBackgroundJob({
+            jobType: 'attendance_submitted_batch',
+            idempotencyKey: `att_push:${sessRow.id}`,
+            channel: 'push',
+            payload: {
+              userIds: notifRows.map((n) => n.user_id),
+              title: 'Attendance Updated',
+              body: `Classroom attendance recorded for ${pSessionDate}. Open Attendify to review.`,
+              category: 'attendance',
+              link: '/student/history',
+              preferenceKey: 'attendance_updates',
+            },
+          })
+        : Promise.resolve(),
     ]);
 
     res.statusCode = 200;
@@ -394,6 +410,16 @@ export async function handleGatewayRpc(
       if (!tRow || corr.teacher_id !== tRow.id) {
         return sendRpcError(res, 403, 'Only administrators or the owning teacher can review this correction request');
       }
+    } else if (session.role === 'hod') {
+      const [{ data: hodRows }, { data: stCourse }] = await Promise.all([
+        db.from('hod_departments').select('department_id').eq('profile_id', session.userId),
+        db.from('students').select('course:courses(department_id)').eq('id', corr.student_id).maybeSingle(),
+      ]);
+      const hodDepts = new Set((hodRows ?? []).map((r) => String(r.department_id)));
+      const stDept = String((stCourse as unknown as { course?: { department_id?: string } | null })?.course?.department_id ?? '');
+      if (!stDept || !hodDepts.has(stDept)) {
+        return sendRpcError(res, 403, 'HOD may only review correction requests within their assigned department');
+      }
     }
 
     const nowIso = new Date().toISOString();
@@ -432,6 +458,21 @@ export async function handleGatewayRpc(
       }),
       invalidateAttendanceMutationCaches({ studentIds: [corr.student_id], teacherId: corr.teacher_id }),
       stRow?.profile_id ? invalidateNotificationUnreadCache(stRow.profile_id) : Promise.resolve(),
+      stRow?.profile_id
+        ? enqueueBackgroundJob({
+            jobType: 'attendance_correction_notify',
+            idempotencyKey: `corr_push:${pCorrectionId}:${pDecision}`,
+            channel: 'push',
+            payload: {
+              userIds: [stRow.profile_id],
+              title: `Correction ${pDecision === 'approved' ? 'Approved' : 'Rejected'}`,
+              body: 'An attendance correction request was reviewed. Open Attendify for details.',
+              category: 'correction',
+              link: '/student/corrections',
+              preferenceKey: 'corrections',
+            },
+          })
+        : Promise.resolve(),
     ]);
 
     res.statusCode = 204;
@@ -455,6 +496,52 @@ export async function handleGatewayRpc(
 
     const { data: leave } = await db.from('leave_applications').select('*').eq('id', pLeaveId).maybeSingle();
     if (!leave) return sendRpcError(res, 404, 'Leave application not found');
+
+    if (session.role === 'teacher' || session.role === 'hod') {
+      const { data: stInfo } = await db
+        .from('students')
+        .select('id, course_id, division_id, semester:semesters(semester_number), course:courses(department_id)')
+        .eq('id', leave.student_id)
+        .maybeSingle();
+
+      if (session.role === 'hod') {
+        const { data: hodRows } = await db.from('hod_departments').select('department_id').eq('profile_id', session.userId);
+        const hodDepts = new Set((hodRows ?? []).map((r) => String(r.department_id)));
+        const stDept = String((stInfo as unknown as { course?: { department_id?: string } | null })?.course?.department_id ?? '');
+        if (!stDept || !hodDepts.has(stDept)) {
+          return sendRpcError(res, 403, 'HOD may only review leave requests for students in their department');
+        }
+      } else {
+        const { data: tRow } = await db
+          .from('teachers')
+          .select('id, class_teacher_course_id, class_teacher_year')
+          .eq('profile_id', session.userId)
+          .maybeSingle();
+        if (!tRow) return sendRpcError(res, 403, 'Active teacher profile required');
+
+        const semNum = Number((stInfo as unknown as { semester?: { semester_number?: number } | null })?.semester?.semester_number ?? 1);
+        const stYear = Math.ceil(semNum / 2);
+        const isClassTeacher =
+          Boolean(stInfo?.course_id) &&
+          tRow.class_teacher_course_id === stInfo?.course_id &&
+          Number(tRow.class_teacher_year) === stYear;
+
+        if (!isClassTeacher && stInfo?.division_id) {
+          const { data: assign } = await db
+            .from('teacher_subject_assignments')
+            .select('id')
+            .eq('teacher_id', tRow.id)
+            .eq('division_id', stInfo.division_id)
+            .limit(1)
+            .maybeSingle();
+          if (!assign) {
+            return sendRpcError(res, 403, 'Teachers may only review leave requests for their own class or division');
+          }
+        } else if (!isClassTeacher) {
+          return sendRpcError(res, 403, 'Teachers may only review leave requests for their own class or division');
+        }
+      }
+    }
 
     const startMs = new Date(`${leave.start_date}T00:00:00Z`).getTime();
     const endMs = new Date(`${leave.end_date}T00:00:00Z`).getTime();
@@ -530,6 +617,21 @@ export async function handleGatewayRpc(
       }),
       invalidateAttendanceMutationCaches({ studentIds: [leave.student_id], teacherId: null }),
       stRow?.profile_id ? invalidateNotificationUnreadCache(stRow.profile_id) : Promise.resolve(),
+      stRow?.profile_id
+        ? enqueueBackgroundJob({
+            jobType: 'leave_decision_notify',
+            idempotencyKey: `leave_push:${pLeaveId}:${finalStatus}`,
+            channel: 'push',
+            payload: {
+              userIds: [stRow.profile_id],
+              title: 'Leave Request Updated',
+              body: `Your leave application status is now ${finalStatus.replace('_', ' ')}.`,
+              category: 'approval',
+              link: '/student/leaves',
+              preferenceKey: 'attendance_updates',
+            },
+          })
+        : Promise.resolve(),
     ]);
 
     res.statusCode = 204;
@@ -680,6 +782,199 @@ export async function handleGatewayRpc(
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify(payRow.id));
+    return true;
+  }
+
+  // 8. teacher_add_own_subject_allocation
+  if (rpcName === 'teacher_add_own_subject_allocation') {
+    if (session.role !== 'teacher') {
+      return sendRpcError(res, 403, 'Only approved teachers can manage their subject allocations');
+    }
+    const { data: tRow } = await db
+      .from('teachers')
+      .select('id, department_id, approval_status, is_active')
+      .eq('profile_id', session.userId)
+      .maybeSingle();
+
+    if (!tRow || tRow.approval_status !== 'approved' || !tRow.is_active) {
+      return sendRpcError(res, 403, 'Only approved active teachers can add subject allocations');
+    }
+
+    const pDivisionId = String(payload.p_division_id ?? '').trim();
+    const pAcademicYearId = String(payload.p_academic_year_id ?? '').trim();
+    const pSemesterId = String(payload.p_semester_id ?? '').trim();
+    const pExistingSubjectId = payload.p_existing_subject_id ? String(payload.p_existing_subject_id).trim() : null;
+    if (!pDivisionId || !pAcademicYearId || !pSemesterId) {
+      return sendRpcError(res, 400, 'Division, academic year, and semester are required');
+    }
+
+    let subjectId = pExistingSubjectId;
+    if (!subjectId) {
+      const code = String(payload.p_code ?? '').trim().toUpperCase();
+      const name = String(payload.p_name ?? '').trim();
+      if (!code || !name) {
+        return sendRpcError(res, 400, 'Subject code and name are required');
+      }
+      const { data: createdSub, error: subErr } = await db
+        .from('subjects')
+        .insert({
+          department_id: tRow.department_id,
+          course_id: payload.p_course_id ? String(payload.p_course_id) : null,
+          semester_id: pSemesterId,
+          code,
+          name,
+          credits: Number(payload.p_credits ?? 4),
+          lecture_type: String(payload.p_lecture_type ?? 'Theory'),
+          total_planned_lectures: Number(payload.p_total_planned_lectures ?? 40),
+          is_active: true,
+        })
+        .select('id')
+        .single();
+      if (subErr || !createdSub) {
+        return sendRpcError(res, 400, subErr?.message ?? 'Failed to create subject');
+      }
+      subjectId = createdSub.id;
+    }
+
+    const { error: assignErr } = await db.from('teacher_subject_assignments').insert({
+      teacher_id: tRow.id,
+      subject_id: subjectId,
+      division_id: pDivisionId,
+      academic_year_id: pAcademicYearId,
+      semester_id: pSemesterId,
+    });
+    if (assignErr) {
+      return sendRpcError(res, assignErr.code === '23505' ? 409 : 400, assignErr.message);
+    }
+
+    await Promise.all([
+      invalidateTimetableCaches(),
+      invalidateAttendanceMutationCaches({ studentIds: [], teacherId: tRow.id }),
+    ]);
+    res.statusCode = 204;
+    res.end();
+    return true;
+  }
+
+  // 9. set_own_class_teacher_role
+  if (rpcName === 'set_own_class_teacher_role') {
+    if (session.role !== 'teacher') {
+      return sendRpcError(res, 403, 'Only teachers can update class teacher assignments');
+    }
+    const { data: tRow } = await db
+      .from('teachers')
+      .select('id, approval_status, is_active')
+      .eq('profile_id', session.userId)
+      .maybeSingle();
+
+    if (!tRow || tRow.approval_status !== 'approved' || !tRow.is_active) {
+      return sendRpcError(res, 403, 'Active approved teacher profile required');
+    }
+
+    const pCourseId = payload.p_course_id ? String(payload.p_course_id) : null;
+    const pYear = payload.p_year !== null && payload.p_year !== undefined ? Number(payload.p_year) : null;
+
+    if (pCourseId && pYear) {
+      const { data: conflict } = await db
+        .from('teachers')
+        .select('id')
+        .eq('class_teacher_course_id', pCourseId)
+        .eq('class_teacher_year', pYear)
+        .neq('id', tRow.id)
+        .maybeSingle();
+
+      if (conflict) {
+        return sendRpcError(res, 409, 'Another teacher is already assigned as Class Teacher for this course and year');
+      }
+    }
+
+    const { error: updErr } = await db
+      .from('teachers')
+      .update({
+        class_teacher_course_id: pCourseId,
+        class_teacher_year: pYear,
+      })
+      .eq('id', tRow.id);
+
+    if (updErr) return sendRpcError(res, 400, updErr.message);
+    res.statusCode = 204;
+    res.end();
+    return true;
+  }
+
+  // 10. delete_subject_and_analytics
+  if (rpcName === 'delete_subject_and_analytics') {
+    if (!['admin', 'teacher'].includes(session.role)) {
+      return sendRpcError(res, 403, 'Unauthorized to delete subject analytics');
+    }
+    const pSubjectId = String(payload.p_subject_id ?? '').trim();
+    if (!pSubjectId) {
+      return sendRpcError(res, 400, 'Subject ID is required');
+    }
+
+    let actorTeacherId: string | null = null;
+    if (session.role === 'teacher') {
+      const { data: tRow } = await db
+        .from('teachers')
+        .select('id, approval_status, is_active')
+        .eq('profile_id', session.userId)
+        .maybeSingle();
+      if (!tRow || tRow.approval_status !== 'approved' || !tRow.is_active) {
+        return sendRpcError(res, 403, 'Active approved teacher record required');
+      }
+      actorTeacherId = tRow.id;
+
+      const { data: allAssigns } = await db
+        .from('teacher_subject_assignments')
+        .select('teacher_id')
+        .eq('subject_id', pSubjectId);
+
+      const assigns = allAssigns ?? [];
+      const ownsSubject = assigns.some((a) => a.teacher_id === tRow.id);
+      const sharedWithOther = assigns.some((a) => a.teacher_id !== tRow.id);
+      if (!ownsSubject || sharedWithOther) {
+        return sendRpcError(
+          res,
+          403,
+          'Teachers can only delete subjects exclusively assigned to themselves. Contact an administrator for shared subjects.'
+        );
+      }
+    }
+
+    const { data: sessions } = await db
+      .from('attendance_sessions')
+      .select('id')
+      .eq('subject_id', pSubjectId);
+    const sessionIds = (sessions ?? []).map((s) => s.id);
+    if (sessionIds.length > 0) {
+      await db.from('attendance_records').delete().in('session_id', sessionIds);
+    }
+
+    await db.from('attendance_sessions').delete().eq('subject_id', pSubjectId);
+    await db.from('timetable_entries').delete().eq('subject_id', pSubjectId);
+    await db.from('qr_attendance_tokens').delete().eq('subject_id', pSubjectId);
+    await db.from('attendance_drafts').delete().eq('subject_id', pSubjectId);
+    await db.from('teacher_subject_assignments').delete().eq('subject_id', pSubjectId);
+    const { error: subDelErr } = await db.from('subjects').delete().eq('id', pSubjectId);
+    if (subDelErr) {
+      return sendRpcError(res, 400, subDelErr.message);
+    }
+
+    await Promise.all([
+      db.from('activity_logs').insert({
+        actor_id: session.userId,
+        actor_role: session.role,
+        action: 'SUBJECT_DELETED_WITH_ANALYTICS',
+        entity_type: 'subject',
+        entity_id: pSubjectId,
+        metadata: { deleted_sessions: sessionIds.length },
+      }),
+      invalidateTimetableCaches(),
+      invalidateAttendanceMutationCaches({ studentIds: [], teacherId: actorTeacherId }),
+    ]);
+
+    res.statusCode = 204;
+    res.end();
     return true;
   }
 

@@ -214,7 +214,7 @@ export async function handleAuthRoute(
 
     // Run Turnstile check, email conflict check, and PRN conflict check in parallel
     const [turnstile, existingProfileRes, existingPrnRes] = await Promise.all([
-      verifyTurnstileServer(parsed.data.turnstileToken, req),
+      verifyTurnstileServer(parsed.data.turnstileToken, req, { expectedAction: 'register_start' }),
       db.from('profiles').select('id, status').eq('email', email).maybeSingle(),
       db.from('students').select('id, profile_id').ilike('prn_number', prn).not('profile_id', 'is', null).maybeSingle(),
     ]);
@@ -298,7 +298,7 @@ export async function handleAuthRoute(
     const body = await readJsonBody(req);
     const email = String(body.email ?? '').trim().toLowerCase();
     const firstName = String(body.firstName ?? 'Student').trim() || 'Student';
-    const turnstile = await verifyTurnstileServer(body.turnstileToken as string | undefined, req);
+    const turnstile = await verifyTurnstileServer(body.turnstileToken as string | undefined, req, { expectedAction: 'register_resend' });
     if (!turnstile.verified) {
       return sendJson(res, 400, { error: turnstile.error }), true;
     }
@@ -526,38 +526,39 @@ export async function handleAuthRoute(
         isRestricted: false,
         rememberMe: true,
       }),
+      logSecurityEvent({
+        actorId: userId,
+        actorEmail: email,
+        actorRole: 'student',
+        eventType: 'STUDENT_REGISTRATION_SUBMITTED',
+        severity: 'info',
+        targetUserId: userId,
+        ipHash,
+        userAgent: ua,
+        metadata: { applicationRef, matchStatus },
+      }),
     ]);
 
-    runInBackground(async () => {
-      await Promise.all([
-        sendTransactionalEmail({
-          recipientEmail: email,
-          recipientName: parsed.data.fullName,
-          templateKey: 'registration_submitted',
-          variables: {
-            firstName: parsed.data.fullName.split(/\s+/)[0] || 'Student',
-            applicationRef,
-            submittedDate: new Date().toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' }),
-          },
-          idempotencyKey: `reg_confirm:${userId}`,
-        }),
-        logSecurityEvent({
-          actorId: userId,
-          actorEmail: email,
-          actorRole: 'student',
-          eventType: 'STUDENT_REGISTRATION_SUBMITTED',
-          severity: 'info',
-          targetUserId: userId,
-          ipHash,
-          userAgent: ua,
-          metadata: { applicationRef, matchStatus },
-        }),
-        adminsRes.data && adminsRes.data.length > 0
-          ? db.from('notifications').insert(
-              adminsRes.data.map((a) => ({
-                user_id: a.id,
-                title: 'New Student Application Pending Review',
-                message: `${parsed.data.fullName} (PRN ${parsed.data.prnNumber}) verified email via Brevo and awaits enrollment approval.`,
+    runInBackground(
+      async () => {
+        await Promise.all([
+          sendTransactionalEmail({
+            recipientEmail: email,
+            recipientName: parsed.data.fullName,
+            templateKey: 'registration_submitted',
+            variables: {
+              firstName: parsed.data.fullName.split(/\s+/)[0] || 'Student',
+              applicationRef,
+              submittedDate: new Date().toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' }),
+            },
+            idempotencyKey: `reg_confirm:${userId}`,
+          }),
+          adminsRes.data && adminsRes.data.length > 0
+            ? db.from('notifications').insert(
+                adminsRes.data.map((a) => ({
+                  user_id: a.id,
+                  title: 'New Student Application Pending Review',
+                  message: `${parsed.data.fullName} (PRN ${parsed.data.prnNumber}) verified email via Brevo and awaits enrollment approval.`,
                 category: 'approval',
                 link: '/admin/registrations',
               }))
@@ -591,15 +592,20 @@ export async function handleAuthRoute(
     const failBucketKey = `login_fail5:${emailHash}`;
     const now = new Date();
 
-    // Roundtrip 1: peek Redis rate buckets (or DB fallback) + embedded profile + L2 cached settings
-    const [redisCounts, profileRes, settings] = await Promise.all([
+    // Roundtrip 1: peek Redis rate buckets + minimal profile lookup + L2 cached settings + parallel Turnstile check
+    const [redisCounts, profileRes, settings, parallelTurnstile] = await Promise.all([
       redisPeekRateBuckets([ipBucketKey, failBucketKey]),
       db
         .from('profiles')
-        .select('*, auth_credentials(password_hash, hash_algorithm), mfa_totp_factors(id, verified_at)')
+        .select(
+          'id, email, full_name, role, avatar_url, phone, status, notification_preferences, must_change_password, email_verified_at, password_set_at, login_email_verification_enabled, mfa_enrolled_at, auth_credentials(password_hash, hash_algorithm), mfa_totp_factors(id, verified_at)'
+        )
         .eq('email', email)
         .maybeSingle(),
       getInstitutionSettingsWithRedis(),
+      parsed.data.turnstileToken
+        ? verifyTurnstileServer(parsed.data.turnstileToken, req, { expectedAction: 'login' })
+        : Promise.resolve(null),
     ]);
 
     let recentFailCount = 0;
@@ -636,8 +642,9 @@ export async function handleAuthRoute(
       }), true;
     }
 
-    if (recentFailCount >= 4 || recentIpCount >= 200) {
-      const turnstile = await verifyTurnstileServer(parsed.data.turnstileToken, req);
+    if (settings?.enable_turnstile !== false) {
+      const turnstile =
+        parallelTurnstile ?? (await verifyTurnstileServer(parsed.data.turnstileToken, req, { expectedAction: 'login' }));
       if (!turnstile.verified) {
         return sendJson(res, 400, { error: turnstile.error, captchaRequired: true }), true;
       }
@@ -661,19 +668,17 @@ export async function handleAuthRoute(
         'TimingSafeDummy!23',
         '$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
       );
-      runInBackground(async () => {
-        await Promise.all([
-          consumeRateLimit(ipBucketKey, 350, 900, 300),
-          consumeRateLimit(failBucketKey, 5, 900, 120),
-          logSecurityEvent({
-            actorEmail: email,
-            eventType: 'LOGIN_FAILED_UNKNOWN',
-            severity: 'warning',
-            ipHash,
-            userAgent: ua,
-          }),
-        ]);
-      });
+      await Promise.all([
+        consumeRateLimit(ipBucketKey, 350, 900, 300),
+        consumeRateLimit(failBucketKey, 5, 900, 120),
+        logSecurityEvent({
+          actorEmail: email,
+          eventType: 'LOGIN_FAILED_UNKNOWN',
+          severity: 'warning',
+          ipHash,
+          userAgent: ua,
+        }),
+      ]);
       return sendJson(res, 401, {
         error: genericFail,
         captchaRequired: recentFailCount + 1 >= 3,
@@ -682,8 +687,9 @@ export async function handleAuthRoute(
 
     const { auth_credentials: embeddedCred, mfa_totp_factors: embeddedMfa, ...profile } = rawProfile;
     const credObj = Array.isArray(embeddedCred) ? embeddedCred[0] : embeddedCred;
-    const mfaObj = Array.isArray(embeddedMfa) ? embeddedMfa[0] : embeddedMfa;
-    const hasVerifiedMfa = Boolean(mfaObj?.verified_at);
+    const hasVerifiedMfa = Array.isArray(embeddedMfa)
+      ? embeddedMfa.some((f) => Boolean(f?.verified_at))
+      : Boolean(embeddedMfa?.verified_at);
 
     let passwordValid = false;
 
@@ -738,10 +744,7 @@ export async function handleAuthRoute(
       const [failBucket] = await Promise.all([
         consumeRateLimit(failBucketKey, 5, 900, 120),
         consumeRateLimit(ipBucketKey, 350, 900, 300),
-      ]);
-
-      runInBackground(async () => {
-        await logSecurityEvent({
+        logSecurityEvent({
           actorId: profile.id,
           actorEmail: email,
           actorRole: profile.role,
@@ -750,20 +753,25 @@ export async function handleAuthRoute(
           targetUserId: profile.id,
           ipHash,
           userAgent: ua,
-        });
-        if (failBucket.attemptCount === 5) {
-          await sendTransactionalEmail({
-            recipientEmail: email,
-            recipientName: profile.full_name,
-            templateKey: 'security_incident_warning',
-            variables: {
-              firstName: profile.full_name.split(/\s+/)[0] || 'User',
-              detectedAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
-            },
-            idempotencyKey: `sec_warn:${profile.id}:${Math.floor(Date.now() / 3_600_000)}`,
-          });
-        }
-      });
+        }),
+      ]);
+
+      if (failBucket.attemptCount === 5) {
+        runInBackground(
+          () =>
+            sendTransactionalEmail({
+              recipientEmail: email,
+              recipientName: profile.full_name,
+              templateKey: 'security_incident_warning',
+              variables: {
+                firstName: profile.full_name.split(/\s+/)[0] || 'User',
+                detectedAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+              },
+              idempotencyKey: `sec_warn:${profile.id}:${Math.floor(Date.now() / 3_600_000)}`,
+            }),
+          { label: 'security_incident_warning' }
+        );
+      }
 
       return sendJson(res, 401, {
         error: genericFail,
@@ -839,94 +847,50 @@ export async function handleAuthRoute(
       Boolean(cfg.brevoApiKey && cfg.brevoSenderEmail) &&
       (emailPolicy === 'every_login' || emailPolicy === 'new_device' || Boolean(profile.login_email_verification_enabled));
 
-    const [trustedRes, roleSubRes] = await Promise.all([
-      shouldCheckDeviceForOtp
-        ? db.from('trusted_devices').select('id').eq('user_id', profile.id).eq('device_hash', deviceHash).maybeSingle()
-        : Promise.resolve({ data: { id: 'skipped' } }),
+    const fetchRoleEntity = () =>
       profile.role === 'teacher'
-        ? db.from('teachers').select('*, department:departments(*)').eq('profile_id', profile.id).maybeSingle()
+        ? db
+            .from('teachers')
+            .select('id, profile_id, faculty_id, department_id, designation, approval_status, is_active, can_approve_leaves, can_edit_within_window, class_teacher_course_id, class_teacher_year, department:departments(id, name, code)')
+            .eq('profile_id', profile.id)
+            .maybeSingle()
         : profile.role === 'student'
-          ? db.from('students').select('*, course:courses(*), academic_year:academic_years(*), semester:semesters(*), division:divisions(*), batch:batches(*)').eq('profile_id', profile.id).maybeSingle()
+          ? db
+              .from('students')
+              .select('id, profile_id, full_name, email, roll_number, prn_number, course_id, academic_year_id, semester_id, division_id, batch_id, verification_status, is_active, avatar_url, graduation_status, course:courses(id, name, code), academic_year:academic_years(id, label), semester:semesters(id, name, semester_number), division:divisions(id, name), batch:batches(id, name)')
+              .eq('profile_id', profile.id)
+              .maybeSingle()
           : profile.role === 'hod'
-            ? db.from('hod_departments').select('*, department:departments(*)').eq('profile_id', profile.id)
+            ? db.from('hod_departments').select('id, profile_id, department_id, department:departments(id, name, code)').eq('profile_id', profile.id)
             : profile.role === 'parent'
-              ? db.from('parent_student_links').select('*, student:students(*, course:courses(*), semester:semesters(*), division:divisions(*))').eq('parent_profile_id', profile.id).eq('verification_status', 'verified')
-              : Promise.resolve({ data: null }),
-    ]);
+              ? db
+                  .from('parent_student_links')
+                  .select('id, parent_profile_id, student_id, verification_status, student:students(id, full_name, roll_number, prn_number, course:courses(id, name, code), semester:semesters(id, name, semester_number), division:divisions(id, name))')
+                  .eq('parent_profile_id', profile.id)
+                  .eq('verification_status', 'verified')
+              : Promise.resolve({ data: null });
 
-    const isNewDevice = !trustedRes.data;
-    const requireEmailChallenge =
-      !skipLoginEmailChallenge &&
-      Boolean(cfg.brevoApiKey && cfg.brevoSenderEmail) &&
-      (emailPolicy === 'every_login' ||
-        Boolean(profile.login_email_verification_enabled) ||
-        (emailPolicy === 'new_device' && isNewDevice));
-
-    if (requireEmailChallenge) {
-      const otpRes = await createOtpChallenge({
-        purpose: 'login',
-        email,
-        userId: profile.id,
-        metadata: { deviceHash, rememberMe: parsed.data.rememberMe, deviceLabel: ua },
-        req,
-      });
-
-      if (otpRes.ok && otpRes.challengeId && otpRes.otp) {
-        const emailSend = await sendTransactionalEmail({
-          recipientEmail: email,
-          recipientName: profile.full_name,
-          templateKey: 'login_verification_code',
-          variables: {
-            firstName: profile.full_name.split(/\s+/)[0] || 'User',
-            otp: otpRes.otp,
-            requestedAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
-            deviceInfo: ua,
-          },
-          idempotencyKey: `login_otp:${otpRes.challengeId}`,
-        });
-
-        if (emailSend.status === 'accepted') {
-          const restricted = await createServerSession({
-            req,
-            res,
-            userId: profile.id,
-            deviceFingerprint: parsed.data.deviceFingerprint,
-            aalLevel: 'aal1',
-            isRestricted: true,
-            pendingChallengeId: otpRes.challengeId,
-            rememberMe: parsed.data.rememberMe,
-            idleMinutes,
-            maxHours,
-          });
-          return sendJson(res, 200, {
-            ok: true,
-            emailChallengeRequired: true,
-            challengeId: otpRes.challengeId,
-            maskedEmail: maskEmail(email),
-            csrfToken: restricted.csrfToken,
-          }), true;
-        }
-      }
-    }
-
-    const fullSess = await createServerSession({
-      req,
-      res,
-      userId: profile.id,
-      deviceFingerprint: parsed.data.deviceFingerprint,
-      aalLevel: 'aal1',
-      isRestricted: false,
-      rememberMe: parsed.data.rememberMe,
-      idleMinutes,
-      maxHours,
-    });
-
+    let roleSubRes: { data: unknown };
+    let fullSess: { sessionId: string; csrfToken: string };
+    let isNewDevice = false;
     const nowDt = new Date();
     const nowIso = nowDt.toISOString();
 
-    // Telemetry, trusted-device recording & non-admin alerts never block sign-in speed
-    runInBackground(async () => {
-      await Promise.all([
+    if (skipLoginEmailChallenge) {
+      // Teacher & Admin never require email OTP challenge: create session, load role entity, and durably persist login audit in parallel
+      const [sessCreated, roleRes] = await Promise.all([
+        createServerSession({
+          req,
+          res,
+          userId: profile.id,
+          deviceFingerprint: parsed.data.deviceFingerprint,
+          aalLevel: 'aal1',
+          isRestricted: false,
+          rememberMe: parsed.data.rememberMe,
+          idleMinutes,
+          maxHours,
+        }),
+        fetchRoleEntity(),
         db.from('trusted_devices').upsert(
           {
             user_id: profile.id,
@@ -955,23 +919,135 @@ export async function handleAuthRoute(
           userAgent: ua,
           aalLevel: 'aal1',
         }),
-        !skipLoginEmailChallenge && isNewDevice && cfg.brevoApiKey
-          ? sendTransactionalEmail({
-              recipientEmail: email,
-              recipientName: profile.full_name,
-              templateKey: 'new_device_login',
-              variables: {
-                firstName: profile.full_name.split(/\s+/)[0] || 'User',
-                loginDate: nowDt.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' }),
-                loginTime: nowDt.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' }),
-                browser: ua.slice(0, 80),
-                deviceType: /mobile|android|iphone/i.test(ua) ? 'Mobile Device' : 'Desktop Browser',
-              },
-              idempotencyKey: `new_dev:${profile.id}:${deviceHash.slice(0, 10)}:${nowIso.slice(0, 13)}`,
-            })
-          : Promise.resolve(),
       ]);
-    });
+      fullSess = sessCreated;
+      roleSubRes = roleRes;
+    } else {
+      const [trustedRes, roleRes] = await Promise.all([
+        shouldCheckDeviceForOtp
+          ? db.from('trusted_devices').select('id').eq('user_id', profile.id).eq('device_hash', deviceHash).maybeSingle()
+          : Promise.resolve({ data: { id: 'skipped' } }),
+        fetchRoleEntity(),
+      ]);
+      roleSubRes = roleRes;
+
+      isNewDevice = !trustedRes.data;
+      const requireEmailChallenge =
+        Boolean(cfg.brevoApiKey && cfg.brevoSenderEmail) &&
+        (emailPolicy === 'every_login' ||
+          Boolean(profile.login_email_verification_enabled) ||
+          (emailPolicy === 'new_device' && isNewDevice));
+
+      if (requireEmailChallenge) {
+        const otpRes = await createOtpChallenge({
+          purpose: 'login',
+          email,
+          userId: profile.id,
+          metadata: { deviceHash, rememberMe: parsed.data.rememberMe, deviceLabel: ua },
+          req,
+        });
+
+        if (otpRes.ok && otpRes.challengeId && otpRes.otp) {
+          const emailSend = await sendTransactionalEmail({
+            recipientEmail: email,
+            recipientName: profile.full_name,
+            templateKey: 'login_verification_code',
+            variables: {
+              firstName: profile.full_name.split(/\s+/)[0] || 'User',
+              otp: otpRes.otp,
+              requestedAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+              deviceInfo: ua,
+            },
+            idempotencyKey: `login_otp:${otpRes.challengeId}`,
+          });
+
+          if (emailSend.status === 'accepted') {
+            const restricted = await createServerSession({
+              req,
+              res,
+              userId: profile.id,
+              deviceFingerprint: parsed.data.deviceFingerprint,
+              aalLevel: 'aal1',
+              isRestricted: true,
+              pendingChallengeId: otpRes.challengeId,
+              rememberMe: parsed.data.rememberMe,
+              idleMinutes,
+              maxHours,
+            });
+            return sendJson(res, 200, {
+              ok: true,
+              emailChallengeRequired: true,
+              challengeId: otpRes.challengeId,
+              maskedEmail: maskEmail(email),
+              csrfToken: restricted.csrfToken,
+            }), true;
+          }
+        }
+      }
+
+      const [sessCreated] = await Promise.all([
+        createServerSession({
+          req,
+          res,
+          userId: profile.id,
+          deviceFingerprint: parsed.data.deviceFingerprint,
+          aalLevel: 'aal1',
+          isRestricted: false,
+          rememberMe: parsed.data.rememberMe,
+          idleMinutes,
+          maxHours,
+        }),
+        db.from('trusted_devices').upsert(
+          {
+            user_id: profile.id,
+            device_hash: deviceHash,
+            device_label: ua,
+            last_ip_hash: ipHash,
+            last_seen_at: nowIso,
+          },
+          { onConflict: 'user_id,device_hash' }
+        ),
+        db.from('profiles').update({ last_login_at: nowIso }).eq('id', profile.id),
+        db.from('login_history').insert({
+          user_id: profile.id,
+          email,
+          event_type: 'login',
+          user_agent: ua,
+        }),
+        logSecurityEvent({
+          actorId: profile.id,
+          actorEmail: email,
+          actorRole: profile.role,
+          eventType: 'LOGIN_SUCCESS',
+          severity: 'info',
+          targetUserId: profile.id,
+          ipHash,
+          userAgent: ua,
+          aalLevel: 'aal1',
+        }),
+      ]);
+      fullSess = sessCreated;
+    }
+
+    if (!skipLoginEmailChallenge && isNewDevice && cfg.brevoApiKey) {
+      runInBackground(
+        () =>
+          sendTransactionalEmail({
+            recipientEmail: email,
+            recipientName: profile.full_name,
+            templateKey: 'new_device_login',
+            variables: {
+              firstName: profile.full_name.split(/\s+/)[0] || 'User',
+              loginDate: nowDt.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' }),
+              loginTime: nowDt.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' }),
+              browser: ua.slice(0, 80),
+              deviceType: /mobile|android|iphone/i.test(ua) ? 'Mobile Device' : 'Desktop Browser',
+            },
+            idempotencyKey: `new_dev:${profile.id}:${deviceHash.slice(0, 10)}:${nowIso.slice(0, 13)}`,
+          }),
+        { label: 'login_new_device_email' }
+      );
+    }
 
     sendJson(res, 200, {
       ok: true,
@@ -1053,29 +1129,40 @@ export async function handleAuthRoute(
       return sendJson(res, 400, { error: 'Invalid authenticator or recovery code.' }), true;
     }
 
-    const rotated = await promoteRestrictedSession({
-      req,
-      res,
-      sessionId: session.sessionId,
-      userId: session.userId,
-      aalLevel: 'aal2',
-      rememberMe: true,
-    });
+    const [rotated, profRes, settings] = await Promise.all([
+      promoteRestrictedSession({
+        req,
+        res,
+        sessionId: session.sessionId,
+        userId: session.userId,
+        aalLevel: 'aal2',
+        rememberMe: true,
+      }),
+      db.from('profiles').select('id, email, full_name, role, avatar_url, phone, status, notification_preferences, must_change_password, email_verified_at, password_set_at, login_email_verification_enabled, mfa_enrolled_at').eq('id', session.userId).maybeSingle(),
+      getInstitutionSettingsWithRedis(),
+      db.from('profiles').update({ last_login_at: new Date().toISOString() }).eq('id', session.userId),
+      db.from('login_history').insert({ user_id: session.userId, email: session.email, event_type: 'mfa_verified', user_agent: ua }),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: 'MFA_VERIFIED_AAL2',
+        severity: 'info',
+        aalLevel: 'aal2',
+        ipHash,
+        userAgent: ua,
+      }),
+    ]);
 
-    await db.from('profiles').update({ last_login_at: new Date().toISOString() }).eq('id', session.userId);
-    await db.from('login_history').insert({ user_id: session.userId, email: session.email, event_type: 'mfa_verified', user_agent: ua });
-    await logSecurityEvent({
-      actorId: session.userId,
-      actorEmail: session.email,
-      actorRole: session.role,
-      eventType: 'MFA_VERIFIED_AAL2',
-      severity: 'info',
+    sendJson(res, 200, {
+      ok: true,
+      role: session.role,
       aalLevel: 'aal2',
-      ipHash,
-      userAgent: ua,
+      hasVerifiedMfa: true,
+      csrfToken: rotated.csrfToken,
+      profile: profRes.data ?? null,
+      settings,
     });
-
-    sendJson(res, 200, { ok: true, role: session.role, aalLevel: 'aal2', csrfToken: rotated.csrfToken });
     return true;
   }
 
@@ -1100,38 +1187,46 @@ export async function handleAuthRoute(
       return sendJson(res, check.code === 'MAX_ATTEMPTS' ? 429 : 400, { error: check.error }), true;
     }
 
-    await db.from('trusted_devices').upsert(
-      {
-        user_id: session.userId,
-        device_hash: session.deviceHash,
-        device_label: ua,
-        last_ip_hash: ipHash,
-        last_seen_at: new Date().toISOString(),
-      },
-      { onConflict: 'user_id,device_hash' }
-    );
-    await db.from('profiles').update({ last_login_at: new Date().toISOString() }).eq('id', session.userId);
+    const [rotated, profRes, settings] = await Promise.all([
+      promoteRestrictedSession({
+        req,
+        res,
+        sessionId: session.sessionId,
+        userId: session.userId,
+        aalLevel: session.aalLevel,
+        rememberMe: true,
+      }),
+      db.from('profiles').select('id, email, full_name, role, avatar_url, phone, status, notification_preferences, must_change_password, email_verified_at, password_set_at, login_email_verification_enabled, mfa_enrolled_at').eq('id', session.userId).maybeSingle(),
+      getInstitutionSettingsWithRedis(),
+      db.from('trusted_devices').upsert(
+        {
+          user_id: session.userId,
+          device_hash: session.deviceHash,
+          device_label: ua,
+          last_ip_hash: ipHash,
+          last_seen_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id,device_hash' }
+      ),
+      db.from('profiles').update({ last_login_at: new Date().toISOString() }).eq('id', session.userId),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: 'LOGIN_EMAIL_VERIFIED',
+        severity: 'info',
+        ipHash,
+        userAgent: ua,
+      }),
+    ]);
 
-    const rotated = await promoteRestrictedSession({
-      req,
-      res,
-      sessionId: session.sessionId,
-      userId: session.userId,
-      aalLevel: session.aalLevel,
-      rememberMe: true,
+    sendJson(res, 200, {
+      ok: true,
+      role: session.role,
+      csrfToken: rotated.csrfToken,
+      profile: profRes.data ?? null,
+      settings,
     });
-
-    await logSecurityEvent({
-      actorId: session.userId,
-      actorEmail: session.email,
-      actorRole: session.role,
-      eventType: 'LOGIN_EMAIL_VERIFIED',
-      severity: 'info',
-      ipHash,
-      userAgent: ua,
-    });
-
-    sendJson(res, 200, { ok: true, role: session.role, csrfToken: rotated.csrfToken });
     return true;
   }
 
@@ -1228,7 +1323,7 @@ export async function handleAuthRoute(
   if (subPath === '/recovery/start' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const email = String(body.email ?? '').trim().toLowerCase();
-    const turnstile = await verifyTurnstileServer(body.turnstileToken as string | undefined, req);
+    const turnstile = await verifyTurnstileServer(body.turnstileToken as string | undefined, req, { expectedAction: 'recovery_start' });
     if (!turnstile.verified) {
       return sendJson(res, 400, { error: turnstile.error }), true;
     }

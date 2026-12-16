@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { CHUNK_RELOAD_GUARD_KEY, clearCachesAndReloadApp } from './utils/security';
+import { scheduleClientSentryInit } from './lib/sentry';
 import App from './App.tsx';
 import './index.css';
 
@@ -17,3 +18,5 @@ createRoot(document.getElementById('root')!).render(
     <App />
   </StrictMode>
 );
+
+scheduleClientSentryInit();

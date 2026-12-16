@@ -1,11 +1,15 @@
+import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   Activity,
   AlertTriangle,
+  Bell,
   CheckCircle2,
+  Clock,
   Database,
   Gauge,
   Mail,
+  Play,
   RefreshCw,
   Server,
   ShieldCheck,
@@ -13,11 +17,19 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiRequest } from '../../utils/apiClient';
+import { useToast } from '../../contexts/ToastContext';
 import { TableSkeleton } from '../../components/ui/Skeleton';
 
 interface SystemHealthResponse {
   ok: boolean;
   checkedAt: string;
+  configStatus?: {
+    qstashConfigured?: boolean;
+    fcmConfigured?: boolean;
+    sentryConfigured?: boolean;
+    betterstackConfigured?: boolean;
+    turnstileConfigured?: boolean;
+  };
   redis: {
     configured: boolean;
     connected: boolean;
@@ -52,6 +64,40 @@ interface SystemHealthResponse {
     dailyBudget: number;
     usagePct: number;
   };
+  jobs?: {
+    pendingOutbox: number;
+    failedOutbox: number;
+    sentOutbox: number;
+    completedExecutions: number;
+    failedExecutions: number;
+    activePushDevices: number;
+    qstashDailyFreeLimit: number;
+    lastMaintenance: {
+      status: string;
+      heartbeat_sent: boolean;
+      heartbeat_status: number | null;
+      cleaned_sessions: number;
+      retried_jobs: number;
+      removed_push_tokens: number;
+      low_attendance_alerts: number;
+      duration_ms: number | null;
+      completed_at: string | null;
+      started_at: string;
+    } | null;
+    recentJobErrors: Array<{
+      id: string;
+      job_type: string;
+      status: string;
+      error_message: string | null;
+      created_at: string;
+    }>;
+    recentSecurityAlerts: Array<{
+      id: string;
+      event_type: string;
+      severity: string;
+      created_at: string;
+    }>;
+  };
   api: {
     sampleCount: number;
     totalRequests: number;
@@ -75,9 +121,11 @@ interface SystemHealthResponse {
 }
 
 export function AdminSystemHealthPage() {
+  const { showToast } = useToast();
+  const [runningMaint, setRunningMaint] = useState(false);
   const { data, isLoading, isFetching, error, refetch } = useQuery<SystemHealthResponse>({
     queryKey: ['admin', 'system-health'],
-    staleTime: 10_000,
+    staleTime: 15_000,
     queryFn: async () => {
       const res = await apiRequest<SystemHealthResponse>('/api/dashboard/system-health', { method: 'GET' });
       if (!res.ok || !res.data) {
@@ -86,6 +134,26 @@ export function AdminSystemHealthPage() {
       return res.data;
     },
   });
+
+  const handleRunMaintenance = async () => {
+    setRunningMaint(true);
+    const res = await apiRequest<{
+      ok: boolean;
+      retriedJobs?: number;
+      cleanedSessions?: number;
+      heartbeatSent?: boolean;
+    }>('/api/admin/jobs/maintenance', { method: 'POST', body: {} });
+    setRunningMaint(false);
+    if (!res.ok) {
+      showToast('Maintenance run failed', { message: res.error ?? 'Check administrator MFA & server logs.', variant: 'error' });
+      return;
+    }
+    showToast('Maintenance & outbox recovery completed', {
+      message: `Retried ${res.data?.retriedJobs ?? 0} outbox job(s), cleaned ${res.data?.cleanedSessions ?? 0} expired session(s)${res.data?.heartbeatSent ? ', Better Stack heartbeat confirmed' : ''}.`,
+      variant: 'success',
+    });
+    void refetch();
+  };
 
   const hits = data?.redis.telemetry.hits ?? 0;
   const misses = data?.redis.telemetry.misses ?? 0;
@@ -105,15 +173,26 @@ export function AdminSystemHealthPage() {
             {data?.checkedAt ? ` Last sampled ${new Date(data.checkedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })} IST` : ''}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void refetch()}
-          disabled={isFetching}
-          className="btn-secondary text-xs px-4 py-2 min-h-[40px]"
-        >
-          <RefreshCw className={`w-4 h-4 ${isFetching ? 'animate-spin' : ''}`} />
-          {isFetching ? 'Refreshing…' : 'Refresh Diagnostics'}
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => void handleRunMaintenance()}
+            disabled={runningMaint}
+            className="btn-primary text-xs px-4 py-2 min-h-[40px]"
+          >
+            <Play className="w-4 h-4" />
+            {runningMaint ? 'Running Sweep…' : 'Run Maintenance & Heartbeat'}
+          </button>
+          <button
+            type="button"
+            onClick={() => void refetch()}
+            disabled={isFetching}
+            className="btn-secondary text-xs px-4 py-2 min-h-[40px]"
+          >
+            <RefreshCw className={`w-4 h-4 ${isFetching ? 'animate-spin' : ''}`} />
+            {isFetching ? 'Refreshing…' : 'Refresh Diagnostics'}
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -237,6 +316,105 @@ export function AdminSystemHealthPage() {
           <p className="text-xs text-[#64748B]">
             Requests routed safely to PostgreSQL during Redis timeouts or circuit backoff.
           </p>
+        </div>
+      </div>
+
+      {/* Background Jobs, Push Devices & Daily Maintenance Telemetry */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 tabular-metrics">
+        <div className="card-surface p-5 space-y-1.5">
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
+            <span>QStash Outbox Queue</span>
+            <Activity className="w-4 h-4 text-[#4F46E5]" />
+          </div>
+          <p className="text-xl font-bold">
+            {data?.jobs?.pendingOutbox ?? 0} pending{' '}
+            <span className="text-xs font-normal text-[#64748B]">/ {data?.jobs?.failedOutbox ?? 0} failed</span>
+          </p>
+          <p className="text-xs text-[#64748B]">
+            Sent: <strong>{data?.jobs?.sentOutbox ?? 0}</strong> &middot; Completed jobs: <strong>{data?.jobs?.completedExecutions ?? 0}</strong>
+          </p>
+        </div>
+
+        <div className="card-surface p-5 space-y-1.5">
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
+            <span>FCM Push Devices</span>
+            <Bell className="w-4 h-4 text-[#4F46E5]" />
+          </div>
+          <p className="text-xl font-bold">{data?.jobs?.activePushDevices ?? 0}</p>
+          <p className="text-xs text-[#64748B]">
+            FCM Server: <strong>{data?.configStatus?.fcmConfigured ? 'Ready' : 'Pending'}</strong> &middot; QStash Cap:{' '}
+            <strong>{data?.jobs?.qstashDailyFreeLimit ?? 500}/d</strong>
+          </p>
+        </div>
+
+        <div className="card-surface p-5 space-y-1.5">
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
+            <span>Daily Maintenance</span>
+            <Clock className="w-4 h-4 text-[#059669]" />
+          </div>
+          <p className={`text-xl font-bold ${data?.jobs?.lastMaintenance?.status === 'completed' ? 'text-[#059669]' : 'text-[#64748B]'}`}>
+            {data?.jobs?.lastMaintenance?.status ?? 'Not Run Yet'}
+          </p>
+          <p className="text-xs text-[#64748B]">
+            {data?.jobs?.lastMaintenance?.completed_at
+              ? `Ran ${new Date(data.jobs.lastMaintenance.completed_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}`
+              : 'Schedule via Upstash QStash (24h cron)'}
+          </p>
+        </div>
+
+        <div className="card-surface p-5 space-y-1.5">
+          <div className="flex items-center justify-between text-xs font-semibold uppercase text-[#64748B]">
+            <span>Monitoring &amp; Turnstile</span>
+            <ShieldCheck className="w-4 h-4 text-[#059669]" />
+          </div>
+          <p className="text-sm font-semibold pt-1">
+            Heartbeat:{' '}
+            <span className={data?.jobs?.lastMaintenance?.heartbeat_sent ? 'text-[#059669]' : 'text-[#D97706]'}>
+              {data?.jobs?.lastMaintenance?.heartbeat_sent ? 'Confirmed' : data?.configStatus?.betterstackConfigured ? 'Configured' : 'Off'}
+            </span>
+          </p>
+          <p className="text-xs text-[#64748B]">
+            Sentry: <strong>{data?.configStatus?.sentryConfigured ? 'Active (5%)' : 'Off'}</strong> &middot; Turnstile:{' '}
+            <strong>{data?.configStatus?.turnstileConfigured ? 'Active' : 'Off'}</strong>
+          </p>
+        </div>
+      </div>
+
+      {/* Recent System & Background Job Errors */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="card-surface p-5 space-y-3">
+          <h2 className="text-sm font-semibold">Recent Background Job Errors</h2>
+          {!data?.jobs?.recentJobErrors || data.jobs.recentJobErrors.length === 0 ? (
+            <p className="text-xs text-[#64748B]">No recent QStash / outbox failures recorded.</p>
+          ) : (
+            <ul className="space-y-2 text-xs">
+              {data.jobs.recentJobErrors.map((je) => (
+                <li key={je.id} className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900">
+                  <div className="flex justify-between font-medium text-[#DC2626]">
+                    <span>{je.job_type} ({je.status})</span>
+                    <span>{new Date(je.created_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}</span>
+                  </div>
+                  <p className="text-[#64748B] dark:text-[#A1A1AA] mt-0.5">{je.error_message || 'Execution failed'}</p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="card-surface p-5 space-y-3">
+          <h2 className="text-sm font-semibold">Recent High-Severity Security Events</h2>
+          {!data?.jobs?.recentSecurityAlerts || data.jobs.recentSecurityAlerts.length === 0 ? (
+            <p className="text-xs text-[#64748B]">No high or critical security alerts recorded.</p>
+          ) : (
+            <ul className="space-y-2 text-xs">
+              {data.jobs.recentSecurityAlerts.map((se) => (
+                <li key={se.id} className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 flex justify-between">
+                  <span className="font-medium">{se.event_type}</span>
+                  <span className="text-[#64748B]">{new Date(se.created_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}</span>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       </div>
 

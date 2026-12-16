@@ -213,6 +213,36 @@ describe('Attendify 5.0 Server Crypto, Auth, OTP, MFA, Email Templates & RBAC', 
     expect(screen.getByRole('heading', { name: /Administrator MFA Step-Up Required/i })).toBeInTheDocument();
   });
 
+  it('fails closed and forces Mandatory Administrator 2FA Setup when admin has missing MFA enrollment', () => {
+    mockUseAuth.mockReturnValue({
+      user: { id: 'admin-2' },
+      profile: { id: 'admin-2', role: 'admin', full_name: 'Admin 2', email: 'a2@edu.in', status: 'active' },
+      settings: {},
+      aalLevel: 'aal1',
+      hasVerifiedMfa: false,
+      loading: false,
+      signOut: vi.fn(),
+      refreshAuthData: vi.fn(),
+    });
+
+    renderWithProviders(
+      <Routes>
+        <Route
+          path="/admin/security-center"
+          element={
+            <ProtectedRoute allowedRoles={['admin']}>
+              <div>Secret Admin Security Center</div>
+            </ProtectedRoute>
+          }
+        />
+      </Routes>,
+      ['/admin/security-center']
+    );
+
+    expect(screen.queryByText('Secret Admin Security Center')).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /Mandatory Administrator 2FA Setup/i })).toBeInTheDocument();
+  });
+
   it('renders generic forgot-password recovery message without confirming email existence', async () => {
     mockUseAuth.mockReturnValue({
       sendPasswordReset: vi.fn().mockResolvedValue({ error: null, challengeId: 'c1', maskedEmail: 'no***@college.edu' }),

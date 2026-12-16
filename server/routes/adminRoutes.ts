@@ -11,7 +11,14 @@ import {
 } from '../lib/http';
 import { EMAIL_TEMPLATE_CATALOG, renderAttendifyEmail, type EmailTemplateKey } from '../services/emailTemplates';
 import { getBrevoQuotaStats, sendTransactionalEmail } from '../services/brevo';
-import { getSessionFromRequest, revokeUserSessions, verifyCsrfHeader, type ActiveSessionContext } from '../services/sessions';
+import { enqueueBackgroundJob, runDailyMaintenanceTask } from '../services/qstash';
+import {
+  getSessionFromRequest,
+  isAdminMfaSatisfied,
+  revokeUserSessions,
+  verifyCsrfHeader,
+  type ActiveSessionContext,
+} from '../services/sessions';
 
 async function requireVerifiedAdmin(
   req: IncomingMessage,
@@ -29,7 +36,7 @@ async function requireVerifiedAdmin(
     return null;
   }
 
-  if (options?.requireMfa && session.hasVerifiedMfa && session.aalLevel !== 'aal2') {
+  if (options?.requireMfa !== false && !(await isAdminMfaSatisfied(session))) {
     sendJson(res, 403, { error: 'Administrator TOTP MFA (AAL2) verification is required for this operation.' });
     return null;
   }
@@ -302,6 +309,25 @@ export async function handleAdminRoute(
       metadata: { applicationId, emailStatus: emailRes.status },
     });
 
+    if (decision === 'approved' || decision === 'rejected') {
+      void enqueueBackgroundJob({
+        jobType: 'account_approval_notify',
+        idempotencyKey: `acct_decision:${applicationId}:${decision}`,
+        channel: 'push',
+        payload: {
+          userIds: [String(app.user_id)],
+          insertInApp: true,
+          title: decision === 'approved' ? 'Account Approved' : 'Registration Update',
+          body:
+            decision === 'approved'
+              ? 'Your student registration has been approved. Open Attendify to access your portal.'
+              : 'An administrator updated your registration status. Check your email for details.',
+          category: 'approval',
+          link: decision === 'approved' ? '/student/dashboard' : '/account/pending',
+        },
+      });
+    }
+
     sendJson(res, 200, { ok: true, decision, emailStatus: emailRes.status, emailError: emailRes.error ?? null });
     return true;
   }
@@ -481,6 +507,28 @@ export async function handleAdminRoute(
     }
 
     sendJson(res, 200, { ok: true, result });
+    return true;
+  }
+
+  // 8. POST /api/admin/jobs/maintenance -> Run maintenance sweep & send Better Stack heartbeat on success
+  if ((subPath === '/jobs/maintenance' || subPath === '/jobs/recover-outbox') && req.method === 'POST') {
+    const admin = await requireVerifiedAdmin(req, res, { requireCsrf: true, requireMfa: true });
+    if (!admin) return true;
+
+    const result = await runDailyMaintenanceTask('admin_manual');
+    await logSecurityEvent({
+      actorId: admin.userId,
+      actorEmail: admin.email,
+      actorRole: 'admin',
+      eventType: 'ADMIN_MAINTENANCE_EXECUTED',
+      severity: 'info',
+      aalLevel: admin.aalLevel,
+      ipHash,
+      userAgent: ua,
+      metadata: result,
+    });
+
+    sendJson(res, 200, result);
     return true;
   }
 

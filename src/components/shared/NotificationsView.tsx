@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Bell, CheckCheck } from 'lucide-react';
+import { Bell, CheckCheck, BellRing } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { supabase } from '../../lib/supabase';
+import { isFcmClientConfigured, registerFcmDeviceToken } from '../../lib/fcmClient';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { StatusBadge } from '../ui/StatusBadge';
@@ -39,18 +40,12 @@ export function NotificationsView() {
 
   useEffect(() => {
     if (!user) return;
-    const channel = supabase
-      .channel(`notifications-list-${user.id}`)
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'notifications', filter: `user_id=eq.${user.id}` },
-        () => {
-          void load();
-        }
-      )
-      .subscribe();
+    const pollTimer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void load();
+    }, 30_000);
     return () => {
-      void supabase.removeChannel(channel);
+      window.clearInterval(pollTimer);
     };
   }, [user, load]);
 
@@ -66,13 +61,39 @@ export function NotificationsView() {
     showToast('All notifications marked as read', { variant: 'success' });
   };
 
+  const [pushSyncError, setPushSyncError] = useState<string | null>(null);
+
   const requestPush = async () => {
     if (!pushSupported) return;
+    setPushSyncError(null);
     const perm = await Notification.requestPermission();
     setPushPerm(perm);
-    showToast(perm === 'granted' ? 'Browser notifications enabled' : 'Notification permission unchanged', {
-      variant: perm === 'granted' ? 'success' : 'info',
-    });
+    if (perm === 'granted' && isFcmClientConfigured()) {
+      const res = await registerFcmDeviceToken(user?.id);
+      if (!res.ok) {
+        setPushSyncError(res.reason ?? 'token_registration_failed');
+      }
+      showToast(
+        res.ok
+          ? 'Push alerts enabled and device registered'
+          : `Notification permission granted, but device sync failed: ${res.reason ?? 'unknown error'}`,
+        { variant: res.ok ? 'success' : 'error' }
+      );
+      return;
+    }
+    if (perm === 'denied') {
+      const hint = 'Browser blocked notifications for this site. Allow Notifications in site settings (lock icon) or avoid Incognito, then retry.';
+      setPushSyncError(hint);
+      showToast(hint, { variant: 'error' });
+      return;
+    }
+    if (perm === 'default') {
+      const hint = 'Permission prompt remained Default (dismissed or suppressed in private/incognito window). Click the site lock icon -> Notifications -> Allow.';
+      setPushSyncError(hint);
+      showToast(hint, { variant: 'info' });
+      return;
+    }
+    showToast('Browser notifications enabled', { variant: 'success' });
   };
 
   const unreadCount = items.filter((i) => !i.is_read).length;
@@ -90,10 +111,21 @@ export function NotificationsView() {
             Real-time attendance updates, shortage warnings, and timetable changes.
           </p>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {pushSupported && (
+            <span className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-[#27272A] text-[#64748B] dark:text-[#A1A1AA]">
+              <BellRing className="w-3.5 h-3.5 text-[#4F46E5] dark:text-[#818CF8]" />
+              Push: <strong className="text-[#0F172A] dark:text-[#FAFAFA] capitalize">{pushPerm}</strong>
+            </span>
+          )}
           {pushSupported && pushPerm !== 'granted' && (
             <button type="button" onClick={() => void requestPush()} className="btn-secondary text-xs px-3 py-2 min-h-[38px]">
               Enable Browser Alerts
+            </button>
+          )}
+          {pushSupported && pushPerm === 'granted' && isFcmClientConfigured() && (
+            <button type="button" onClick={() => void requestPush()} className="btn-secondary text-xs px-3 py-2 min-h-[38px]">
+              Sync Push Device
             </button>
           )}
           {unreadCount > 0 && (
@@ -103,6 +135,15 @@ export function NotificationsView() {
           )}
         </div>
       </div>
+
+      {pushSyncError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200"
+        >
+          {pushSyncError}
+        </div>
+      )}
 
       {/* Categories */}
       <div className="flex flex-wrap gap-2">

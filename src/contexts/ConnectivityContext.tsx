@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { isSupabaseConfigured } from '../lib/supabase';
 
 interface ConnectivityContextValue {
   isOnline: boolean;
@@ -19,13 +19,19 @@ export function ConnectivityProvider({ children }: { children: React.ReactNode }
   const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
 
   const verifyConnection = async (): Promise<boolean> => {
-    if (!isSupabaseConfigured || !navigator.onLine) {
+    if (!navigator.onLine) {
       setIsDatabaseReachable(false);
       return false;
     }
     try {
-      const { error } = await supabase.from('institution_settings').select('id').limit(1);
-      const ok = !error;
+      const res = await fetch('/api/health', { method: 'GET', cache: 'no-store' });
+      let ok = res.ok;
+      if (res.ok) {
+        const json = (await res.json()) as { config?: { supabaseConfigured?: boolean } };
+        if (json?.config && typeof json.config.supabaseConfigured === 'boolean') {
+          ok = json.config.supabaseConfigured || isSupabaseConfigured;
+        }
+      }
       setIsDatabaseReachable(ok);
       setLastCheckedAt(new Date().toISOString());
       return ok;

@@ -18,7 +18,7 @@ import { evaluatePasswordStrength, maskEmailAddress } from '../../utils/security
 import type { AcademicYear, Course, Division, Semester } from '../../types/database';
 import { BrandLogo } from '../../components/ui/BrandLogo';
 import { ConnectivityBanner } from '../../components/ui/ConnectivityBanner';
-import { TurnstileWidget } from '../../components/ui/TurnstileWidget';
+import { isTurnstileConfigured, TurnstileWidget } from '../../components/ui/TurnstileWidget';
 import { OtpSixDigitInput, PasswordStrengthField } from '../../components/auth/OtpAndPasswordWidgets';
 
 type RegistrationStep = 'info' | 'otp' | 'password';
@@ -188,6 +188,8 @@ export function StudentRegisterPage() {
     const firstName = fullName.trim().split(/\s+/)[0] || 'Student';
     const res = await auth.resendStudentOtp(email, firstName, turnstileToken);
     setSubmitting(false);
+    setTurnstileResetSignal((n) => n + 1);
+    setTurnstileToken(undefined);
 
     if (res.error || !res.challengeId) {
       setOtpState('delivery_error');
@@ -420,6 +422,7 @@ export function StudentRegisterPage() {
                   </div>
 
                   <TurnstileWidget
+                    action="register_start"
                     onVerify={handleTurnstileVerify}
                     onExpire={handleTurnstileExpire}
                     resetSignal={turnstileResetSignal}
@@ -481,6 +484,15 @@ export function StudentRegisterPage() {
                     disabled={submitting || otpState === 'locked'}
                     autoFocus
                   />
+
+                  {isTurnstileConfigured() && (
+                    <TurnstileWidget
+                      action="register_resend"
+                      onVerify={handleTurnstileVerify}
+                      onExpire={handleTurnstileExpire}
+                      resetSignal={turnstileResetSignal}
+                    />
+                  )}
 
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#64748B] dark:text-[#A1A1AA]">
                     <span className="inline-flex items-center gap-1.5 tabular-metrics">

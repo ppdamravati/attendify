@@ -71,6 +71,14 @@ export default defineConfig({
         clientsClaim: true,
         skipWaiting: true,
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+        globIgnores: [
+          '**/vendor-export*.js',
+          '**/vendor-charts*.js',
+          '**/vendor-monitoring*.js',
+          '**/Admin*.js',
+          '**/HodAndParentPages*.js',
+          '**/TeacherEnterprisePages*.js',
+        ],
         navigateFallback: '/index.html',
         navigateFallbackDenylist: [/^\/api\//, /^\/functions\//, /^\/assets\//, /\.[a-zA-Z0-9]+$/],
         // Security: Never cache API routes, auth cookies, tokens, or private student records
@@ -87,6 +95,17 @@ export default defineConfig({
               url.pathname.startsWith('/storage/'),
             handler: 'NetworkOnly',
           },
+          {
+            urlPattern: ({ url, request }) =>
+              url.origin === self.location.origin &&
+              url.pathname.startsWith('/assets/') &&
+              ['script', 'style'].includes(request.destination),
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'attendify-static-assets-v1',
+              expiration: { maxEntries: 60, maxAgeSeconds: 30 * 24 * 60 * 60 },
+            },
+          },
         ],
       },
     }),
@@ -96,6 +115,12 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (id.includes('node_modules')) {
+            if (id.includes('@sentry')) {
+              return 'vendor-monitoring';
+            }
+            if (id.includes('firebase')) {
+              return 'vendor-firebase';
+            }
             if (id.includes('react-dom') || id.includes('react-router') || id.includes('/react/')) {
               return 'vendor-react';
             }
@@ -121,6 +146,7 @@ export default defineConfig({
     globals: true,
     environment: 'jsdom',
     setupFiles: ['./tests/setup.ts'],
+    exclude: ['tests/e2e/**', 'node_modules/**', 'dist/**'],
     css: true,
   },
 });

@@ -24,7 +24,7 @@ const attendifySupabaseFetch: typeof fetch = async (input, init) => {
   const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
   const csrf = getCsrfToken();
 
-  if (csrf && urlStr.startsWith(resolvedUrl) && urlStr.includes('/rest/v1/')) {
+  if (urlStr.startsWith(resolvedUrl) && urlStr.includes('/rest/v1/')) {
     const parsed = new URL(urlStr);
     const headersObj = new Headers(init?.headers);
     let parsedPayload: unknown = undefined;
@@ -36,14 +36,18 @@ const attendifySupabaseFetch: typeof fetch = async (input, init) => {
       }
     }
 
+    const reqHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (csrf) {
+      reqHeaders['X-Attendify-CSRF'] = csrf;
+    }
+
     return fetch('/api/db/rest', {
       method: 'POST',
       credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'X-Attendify-CSRF': csrf,
-      },
+      headers: reqHeaders,
       body: JSON.stringify({
         method: init?.method || 'GET',
         pathAndQuery: `${parsed.pathname}${parsed.search}`,
