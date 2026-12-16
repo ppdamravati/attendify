@@ -778,4 +778,84 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
 
     expect(diag.pageErrors).toEqual([]);
   });
+
+  test('student trusted devices settings UI, revocation modals, and Sign Out & Forget This Device work cleanly', async ({ page }) => {
+    const diag = attachDiagnostics(page);
+    await mockAuthenticatedRole(page, 'student');
+
+    let devices = [
+      {
+        id: 'td-cur-1',
+        deviceLabel: 'Chrome 131 · Windows',
+        userAgentSummary: 'Mozilla/5.0 Chrome/131',
+        firstSeenAt: '2026-12-01T08:00:00.000Z',
+        lastSeenAt: '2026-12-16T10:30:00.000Z',
+        lastVerifiedOtpAt: '2026-12-01T08:00:00.000Z',
+        expiresAt: '2027-03-01T08:00:00.000Z',
+        isCurrent: true,
+      },
+      {
+        id: 'td-other-2',
+        deviceLabel: 'Firefox 130 · Android',
+        userAgentSummary: 'Mozilla/5.0 Firefox/130',
+        firstSeenAt: '2026-12-05T09:15:00.000Z',
+        lastSeenAt: '2026-12-10T11:45:00.000Z',
+        lastVerifiedOtpAt: '2026-12-05T09:15:00.000Z',
+        expiresAt: '2027-03-05T09:15:00.000Z',
+        isCurrent: false,
+      },
+    ];
+    const logoutPayloads: Array<Record<string, unknown>> = [];
+
+    await page.route('**/api/auth/trusted-devices/revoke-all', async (route) => {
+      devices = [];
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, revokedCount: 1 }) });
+    });
+
+    await page.route('**/api/auth/trusted-devices/td-*', async (route) => {
+      if (route.request().method() === 'DELETE') {
+        const id = route.request().url().split('/').pop();
+        devices = devices.filter((d) => d.id !== id);
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, isCurrent: false }) });
+        return;
+      }
+      await route.fallback();
+    });
+
+    await page.route('**/api/auth/trusted-devices', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, devices, trustWindowDays: 90 }) });
+    });
+
+    await page.route('**/api/auth/logout', async (route) => {
+      const payload = (route.request().postDataJSON() ?? {}) as Record<string, unknown>;
+      logoutPayloads.push(payload);
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) });
+    });
+
+    await page.goto('/student/settings');
+    await expect(page.getByText('Verified Trusted Browsers (2)')).toBeVisible();
+    await expect(page.getByText('Chrome 131 · Windows')).toBeVisible();
+    await expect(page.getByText('Current Device', { exact: true })).toBeVisible();
+    await expect(page.getByText('Firefox 130 · Android')).toBeVisible();
+
+    // Verify individual device removal works cleanly
+    await page.getByRole('button', { name: 'Remove' }).nth(1).click();
+    await expect(page.getByText('Verified Trusted Browsers (1)')).toBeVisible();
+
+    // Verify Revoke All Trusted Devices confirmation modal & confirm
+    await page.getByRole('button', { name: /Revoke All Trusted Devices/i }).click();
+    await expect(page.getByText('Revoke All Trusted Devices?')).toBeVisible();
+    await page.getByRole('button', { name: 'Confirm Revoke All' }).click();
+    await expect(page.getByText('Verified Trusted Browsers (0)')).toBeVisible();
+
+    // Verify sidebar "Sign out & forget this device" passes forgetDevice: true
+    await Promise.all([
+      page.waitForRequest((req) => req.url().includes('/api/auth/logout') && req.method() === 'POST'),
+      page.getByRole('button', { name: /Sign out & forget this device/i }).first().click(),
+    ]);
+    expect(logoutPayloads[0]?.forgetDevice).toBe(true);
+
+    expect(diag.pageErrors).toEqual([]);
+    expect(diag.serverErrors).toEqual([]);
+  });
 });

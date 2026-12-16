@@ -19,6 +19,7 @@ import {
   verifyCsrfHeader,
   type ActiveSessionContext,
 } from '../services/sessions';
+import { revokeTrustedDevicesForUser } from '../services/trustedDevices';
 
 async function requireVerifiedAdmin(
   req: IncomingMessage,
@@ -370,7 +371,10 @@ export async function handleAdminRoute(
     await db.from('teachers').update({ is_active: newStatus === 'active' }).eq('profile_id', targetUserId);
 
     if (newStatus !== 'active') {
-      await revokeUserSessions(targetUserId, null, `Account ${newStatus}: ${reason}`);
+      await Promise.all([
+        revokeUserSessions(targetUserId, null, `Account ${newStatus}: ${reason}`),
+        revokeTrustedDevicesForUser(targetUserId, `Account ${newStatus}: ${reason}`),
+      ]);
     }
 
     const mailRes = await sendTransactionalEmail({
@@ -412,7 +416,10 @@ export async function handleAdminRoute(
       return sendJson(res, 400, { error: 'targetUserId is required.' }), true;
     }
 
-    const count = await revokeUserSessions(targetUserId, null, 'Administrator security revocation');
+    const [count, devicesRevoked] = await Promise.all([
+      revokeUserSessions(targetUserId, null, 'Administrator security revocation'),
+      revokeTrustedDevicesForUser(targetUserId, 'Administrator security revocation'),
+    ]);
     await logSecurityEvent({
       actorId: admin.userId,
       actorEmail: admin.email,
@@ -423,10 +430,10 @@ export async function handleAdminRoute(
       aalLevel: admin.aalLevel,
       ipHash,
       userAgent: ua,
-      metadata: { revokedCount: count },
+      metadata: { revokedCount: count, devicesRevoked },
     });
 
-    sendJson(res, 200, { ok: true, revokedCount: count });
+    sendJson(res, 200, { ok: true, revokedCount: count, devicesRevoked });
     return true;
   }
 

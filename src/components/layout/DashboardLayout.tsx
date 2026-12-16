@@ -279,8 +279,8 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
     };
   }, [userId, role]);
 
-  const handleLogout = async () => {
-    await signOut();
+  const handleLogout = async (forgetDevice = false) => {
+    await signOut({ forgetDevice });
     navigate('/');
   };
 
@@ -362,13 +362,22 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
             )}
             <button
               type="button"
-              onClick={() => void handleLogout()}
+              onClick={() => void handleLogout(false)}
               title={collapsed ? 'Sign out' : undefined}
               className="w-full flex items-center justify-center lg:justify-start gap-2.5 px-3 py-2 rounded-lg text-sm font-medium text-[#DC2626] dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
             >
               <LogOut className="w-4 h-4 shrink-0" />
               {!collapsed && <span>Sign out</span>}
             </button>
+            {!collapsed && role === 'student' && (
+              <button
+                type="button"
+                onClick={() => void handleLogout(true)}
+                className="w-full text-left px-3 py-1 rounded-lg text-[11px] font-medium text-[#64748B] dark:text-[#A1A1AA] hover:text-[#DC2626] hover:bg-red-50/70 dark:hover:bg-red-950/30"
+              >
+                Sign out &amp; forget this device
+              </button>
+            )}
           </div>
         </aside>
 
@@ -405,11 +414,16 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
                   );
                 })}
               </nav>
-              <div className="p-3 border-t border-[#E2E8F0] dark:border-[#3F3F46]">
-                <button type="button" onClick={() => void handleLogout()} className="w-full flex items-center gap-2.5 px-3 py-3 rounded-lg text-sm font-medium text-[#DC2626] hover:bg-red-50">
+              <div className="p-3 border-t border-[#E2E8F0] dark:border-[#3F3F46] space-y-1">
+                <button type="button" onClick={() => void handleLogout(false)} className="w-full flex items-center gap-2.5 px-3 py-3 rounded-lg text-sm font-medium text-[#DC2626] hover:bg-red-50 dark:hover:bg-red-950/30">
                   <LogOut className="w-4 h-4" />
                   Sign out
                 </button>
+                {role === 'student' && (
+                  <button type="button" onClick={() => void handleLogout(true)} className="w-full text-left px-3 py-1.5 rounded-lg text-xs font-medium text-[#64748B] hover:text-[#DC2626] hover:bg-red-50/70">
+                    Sign out &amp; forget this device
+                  </button>
+                )}
               </div>
             </aside>
           </div>

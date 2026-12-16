@@ -29,6 +29,7 @@ export async function flushBackgroundTasks(options?: { timeoutMs?: number }): Pr
 }
 
 export const SESSION_COOKIE_NAME = 'attendify_sid';
+export const TRUSTED_DEVICE_COOKIE_NAME = 'attendify_td';
 
 export interface ServerRequestLike extends IncomingMessage {
   body?: unknown;
@@ -117,6 +118,19 @@ export function parseCookies(req: IncomingMessage): Record<string, string> {
   return out;
 }
 
+export function appendSetCookieHeader(res: ServerResponse, cookieValue: string): void {
+  const existing = typeof res.getHeader === 'function' ? res.getHeader('Set-Cookie') : undefined;
+  if (!existing) {
+    res.setHeader('Set-Cookie', cookieValue);
+    return;
+  }
+  const list = Array.isArray(existing) ? existing.map(String) : [String(existing)];
+  const cookieName = cookieValue.split('=')[0];
+  const filtered = list.filter((c) => !c.startsWith(`${cookieName}=`));
+  filtered.push(cookieValue);
+  res.setHeader('Set-Cookie', filtered);
+}
+
 export function buildSessionCookie(
   rawToken: string,
   maxAgeSeconds: number | null,
@@ -142,8 +156,35 @@ export function buildSessionCookie(
   return parts.join('; ');
 }
 
+export function buildTrustedDeviceCookie(
+  rawToken: string,
+  maxAgeSeconds: number,
+  req: IncomingMessage
+): string {
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    req.headers['x-forwarded-proto'] === 'https' ||
+    Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+
+  const parts = [
+    `${TRUSTED_DEVICE_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    'HttpOnly',
+    'Path=/',
+    'SameSite=Lax',
+    `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
+  ];
+  if (isProd) {
+    parts.push('Secure');
+  }
+  return parts.join('; ');
+}
+
 export function clearSessionCookie(req: IncomingMessage): string {
   return buildSessionCookie('', 0, req);
+}
+
+export function clearTrustedDeviceCookie(req: IncomingMessage): string {
+  return buildTrustedDeviceCookie('', 0, req);
 }
 
 export function getClientIp(req: IncomingMessage): string {

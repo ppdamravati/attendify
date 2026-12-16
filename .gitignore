@@ -43,9 +43,11 @@ supabase/*
 supabase/migrations/*
 !supabase/migrations/017_qstash_fcm_turnstile_monitoring.sql
 !supabase/migrations/018_performance_indexes.sql
+!supabase/migrations/019_student_trusted_devices.sql
 *.sql
 !supabase/migrations/017_qstash_fcm_turnstile_monitoring.sql
 !supabase/migrations/018_performance_indexes.sql
+!supabase/migrations/019_student_trusted_devices.sql
 
 .vercel
 .env*

@@ -204,7 +204,7 @@ interface AuthContextValue {
   ) => Promise<{ error: string | null; challengeId?: string; maskedEmail?: string }>;
   signUpStudent: (payload: StudentSignupPayload) => Promise<{ error: string | null; requiresEmailVerification?: boolean }>;
   acceptTeacherInvite: (payload: TeacherInviteSignupPayload) => Promise<{ error: string | null; requiresEmailVerification?: boolean }>;
-  signOut: () => Promise<void>;
+  signOut: (options?: { forgetDevice?: boolean }) => Promise<void>;
   revokeOtherSessions: () => Promise<{ error: string | null }>;
   sendPasswordReset: (email: string, turnstileToken?: string) => Promise<{ error: string | null; challengeId?: string; maskedEmail?: string }>;
   verifyRecoveryOtp: (challengeId: string, email: string, otp: string) => Promise<{ error: string | null; recoveryToken?: string }>;
@@ -748,7 +748,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return { error: null, requiresEmailVerification: true };
   };
 
-  const signOut = async () => {
+  const signOut = async (options?: { forgetDevice?: boolean }) => {
     invalidateInflightGetRequests();
     clearPrivateQueryCache();
     localStorage.setItem('attendify-manual-signout', '1');
@@ -763,7 +763,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // Ignore storage or channel errors during sign-out broadcast
     }
     await unregisterFcmDeviceToken();
-    await apiRequest('/api/auth/logout', { method: 'POST', body: {} });
+    await apiRequest('/api/auth/logout', {
+      method: 'POST',
+      body: { forgetDevice: Boolean(options?.forgetDevice) },
+    });
     if (isSupabaseConfigured) {
       await supabase.auth.signOut().catch(() => undefined);
     }

@@ -3,6 +3,7 @@ import { getCachedInstitutionSettings, getServerDb } from '../lib/env';
 import { constantTimeEqualHex, generateOpaqueToken, hashToken, sha256Hex } from '../lib/crypto';
 import { getRedisKeyPrefix, redisDeleteKeys, redisGetJson, redisSetJson } from '../lib/redis';
 import {
+  appendSetCookieHeader,
   buildSessionCookie,
   clearSessionCookie,
   getIpHash,
@@ -108,7 +109,7 @@ export async function createServerSession(params: {
   // Session-only cookie (omits Max-Age) unless user explicitly opted into persistent login,
   // ensuring closing the browser clears the session cookie automatically.
   const maxAgeSeconds = params.isRestricted ? 600 : params.rememberMe === true ? effectiveMax * 3600 : null;
-  params.res.setHeader('Set-Cookie', buildSessionCookie(rawToken, maxAgeSeconds, params.req));
+  appendSetCookieHeader(params.res, buildSessionCookie(rawToken, maxAgeSeconds, params.req));
   return { sessionId: data.id, csrfToken };
 }
 
@@ -337,7 +338,7 @@ export async function revokeCurrentSession(req: IncomingMessage, res: ServerResp
       redisDeleteKeys([sessionCacheKey(tokenHash)]),
     ]);
   }
-  res.setHeader('Set-Cookie', clearSessionCookie(req));
+  appendSetCookieHeader(res, clearSessionCookie(req));
 }
 
 export async function revokeUserSessions(

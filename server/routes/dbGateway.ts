@@ -160,6 +160,12 @@ async function handleSharedSelfGateway(
 ): Promise<boolean | null> {
   if (method === 'GET' && ['notifications', 'login_history', 'trusted_devices'].includes(targetName)) {
     parsedUrl.searchParams.set('user_id', `eq.${session.userId}`);
+    if (targetName === 'trusted_devices') {
+      parsedUrl.searchParams.set(
+        'select',
+        'id,user_id,device_label,user_agent_summary,first_seen_at,last_seen_at,expires_at,is_trusted'
+      );
+    }
     return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, `${parsedUrl.pathname}${parsedUrl.search}`, payload, preferHeader, res);
   }
 

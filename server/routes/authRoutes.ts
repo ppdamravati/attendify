@@ -16,6 +16,8 @@ import {
   verifyTotpCode,
 } from '../lib/crypto';
 import {
+  appendSetCookieHeader,
+  clearTrustedDeviceCookie,
   consumeRateLimit,
   getIpHash,
   getUserAgentLabel,
@@ -25,6 +27,14 @@ import {
   sendJson,
   verifyTurnstileServer,
 } from '../lib/http';
+import {
+  forgetCurrentTrustedDevice,
+  issueOrRotateStudentTrustedDevice,
+  listTrustedDevicesForUser,
+  revokeTrustedDeviceById,
+  revokeTrustedDevicesForUser,
+  verifyStudentTrustedDevice,
+} from '../services/trustedDevices';
 import {
   consumeChallengeAuthorizationToken,
   createOtpChallenge,
@@ -864,8 +874,10 @@ export async function handleAuthRoute(
 
     // Admin & Teacher direct sign-in: never send email verification codes or block on login alerts
     const skipLoginEmailChallenge = profile.role === 'admin' || profile.role === 'teacher';
+    const isStudentRole = profile.role === 'student';
     const deviceHash = sha256Hex(`dev:${profile.id}:${parsed.data.deviceFingerprint || ua}`);
     const emailPolicy = String(settings?.require_login_email_verification_policy ?? 'new_device');
+    const trustTtlDays = Number((settings as { student_trusted_device_days?: number } | null)?.student_trusted_device_days ?? 90);
     const shouldCheckDeviceForOtp =
       !skipLoginEmailChallenge &&
       Boolean(cfg.brevoApiKey && cfg.brevoSenderEmail) &&
@@ -897,6 +909,7 @@ export async function handleAuthRoute(
     let roleSubRes: { data: unknown };
     let fullSess: { sessionId: string; csrfToken: string };
     let isNewDevice = false;
+    let trustedDeviceUsed = false;
     const nowDt = new Date();
     const nowIso = nowDt.toISOString();
 
@@ -915,16 +928,6 @@ export async function handleAuthRoute(
           maxHours,
         }),
         fetchRoleEntity(),
-        db.from('trusted_devices').upsert(
-          {
-            user_id: profile.id,
-            device_hash: deviceHash,
-            device_label: ua,
-            last_ip_hash: ipHash,
-            last_seen_at: nowIso,
-          },
-          { onConflict: 'user_id,device_hash' }
-        ),
         db.from('profiles').update({ last_login_at: nowIso }).eq('id', profile.id),
         db.from('login_history').insert({
           user_id: profile.id,
@@ -946,6 +949,137 @@ export async function handleAuthRoute(
       ]);
       fullSess = sessCreated;
       roleSubRes = roleRes;
+    } else if (isStudentRole) {
+      const [trustedCheck, roleRes] = await Promise.all([
+        shouldCheckDeviceForOtp
+          ? verifyStudentTrustedDevice({
+              req,
+              userId: profile.id,
+              ua,
+              recentFailCount,
+            })
+          : Promise.resolve({ trusted: false as const, reason: 'no_cookie' as const }),
+        fetchRoleEntity(),
+      ]);
+      roleSubRes = roleRes;
+
+      const trustedStudentDeviceValid = trustedCheck.trusted === true;
+      trustedDeviceUsed = trustedStudentDeviceValid;
+      isNewDevice = !trustedStudentDeviceValid;
+
+      const requireEmailChallenge =
+        Boolean(cfg.brevoApiKey && cfg.brevoSenderEmail) &&
+        (emailPolicy === 'every_login' ||
+          Boolean(profile.login_email_verification_enabled) ||
+          (emailPolicy === 'new_device' && !trustedStudentDeviceValid));
+
+      if (requireEmailChallenge) {
+        const otpRes = await createOtpChallenge({
+          purpose: 'login',
+          email,
+          userId: profile.id,
+          metadata: {
+            deviceHash,
+            deviceFingerprint: parsed.data.deviceFingerprint ?? '',
+            rememberMe: parsed.data.rememberMe,
+            deviceLabel: ua,
+            reason: trustedCheck.trusted ? 'policy_reverify' : trustedCheck.reason,
+          },
+          req,
+        });
+
+        if (!otpRes.ok || !otpRes.challengeId || !otpRes.otp) {
+          return sendJson(res, otpRes.retryAfterSeconds ? 429 : 503, {
+            error: otpRes.error ?? 'Unable to initialize verification code. Please try again shortly.',
+            ...(otpRes.retryAfterSeconds ? { retryAfterSeconds: otpRes.retryAfterSeconds } : {}),
+          }), true;
+        }
+
+        const emailSend = await sendTransactionalEmail({
+          recipientEmail: email,
+          recipientName: profile.full_name,
+          templateKey: 'login_verification_code',
+          variables: {
+            firstName: profile.full_name.split(/\s+/)[0] || 'User',
+            otp: otpRes.otp,
+            requestedAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+            deviceInfo: ua,
+          },
+          idempotencyKey: `login_otp:${otpRes.challengeId}`,
+        });
+
+        if (emailSend.status !== 'accepted') {
+          return sendJson(res, 503, {
+            error: 'Unable to deliver verification email right now. Please try again shortly.',
+          }), true;
+        }
+
+        const restricted = await createServerSession({
+          req,
+          res,
+          userId: profile.id,
+          deviceFingerprint: parsed.data.deviceFingerprint,
+          aalLevel: 'aal1',
+          isRestricted: true,
+          pendingChallengeId: otpRes.challengeId,
+          rememberMe: parsed.data.rememberMe,
+          idleMinutes,
+          maxHours,
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          emailChallengeRequired: true,
+          challengeId: otpRes.challengeId,
+          maskedEmail: maskEmail(email),
+          csrfToken: restricted.csrfToken,
+        }), true;
+      }
+
+      const [sessCreated] = await Promise.all([
+        createServerSession({
+          req,
+          res,
+          userId: profile.id,
+          deviceFingerprint: parsed.data.deviceFingerprint,
+          aalLevel: 'aal1',
+          isRestricted: false,
+          rememberMe: parsed.data.rememberMe,
+          idleMinutes,
+          maxHours,
+        }),
+        trustedCheck.trusted
+          ? issueOrRotateStudentTrustedDevice({
+              req,
+              res,
+              userId: profile.id,
+              deviceFingerprint: parsed.data.deviceFingerprint,
+              ttlDays: trustTtlDays,
+              existingDeviceId: trustedCheck.deviceId,
+              oldTokenHash: trustedCheck.tokenHash,
+              existingExpiresAtIso: trustedCheck.expiresAtIso,
+            })
+          : Promise.resolve(null),
+        db.from('profiles').update({ last_login_at: nowIso }).eq('id', profile.id),
+        db.from('login_history').insert({
+          user_id: profile.id,
+          email,
+          event_type: trustedStudentDeviceValid ? 'login_trusted_device' : 'login',
+          user_agent: ua,
+        }),
+        logSecurityEvent({
+          actorId: profile.id,
+          actorEmail: email,
+          actorRole: profile.role,
+          eventType: trustedStudentDeviceValid ? 'LOGIN_SUCCESS_TRUSTED_DEVICE' : 'LOGIN_SUCCESS',
+          severity: 'info',
+          targetUserId: profile.id,
+          ipHash,
+          userAgent: ua,
+          aalLevel: 'aal1',
+          metadata: trustedStudentDeviceValid ? { deviceId: trustedCheck.deviceId } : {},
+        }),
+      ]);
+      fullSess = sessCreated;
     } else {
       const [trustedRes, roleRes] = await Promise.all([
         shouldCheckDeviceForOtp
@@ -971,42 +1105,51 @@ export async function handleAuthRoute(
           req,
         });
 
-        if (otpRes.ok && otpRes.challengeId && otpRes.otp) {
-          const emailSend = await sendTransactionalEmail({
-            recipientEmail: email,
-            recipientName: profile.full_name,
-            templateKey: 'login_verification_code',
-            variables: {
-              firstName: profile.full_name.split(/\s+/)[0] || 'User',
-              otp: otpRes.otp,
-              requestedAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
-              deviceInfo: ua,
-            },
-            idempotencyKey: `login_otp:${otpRes.challengeId}`,
-          });
-
-          if (emailSend.status === 'accepted') {
-            const restricted = await createServerSession({
-              req,
-              res,
-              userId: profile.id,
-              deviceFingerprint: parsed.data.deviceFingerprint,
-              aalLevel: 'aal1',
-              isRestricted: true,
-              pendingChallengeId: otpRes.challengeId,
-              rememberMe: parsed.data.rememberMe,
-              idleMinutes,
-              maxHours,
-            });
-            return sendJson(res, 200, {
-              ok: true,
-              emailChallengeRequired: true,
-              challengeId: otpRes.challengeId,
-              maskedEmail: maskEmail(email),
-              csrfToken: restricted.csrfToken,
-            }), true;
-          }
+        if (!otpRes.ok || !otpRes.challengeId || !otpRes.otp) {
+          return sendJson(res, otpRes.retryAfterSeconds ? 429 : 503, {
+            error: otpRes.error ?? 'Unable to initialize verification code. Please try again shortly.',
+            ...(otpRes.retryAfterSeconds ? { retryAfterSeconds: otpRes.retryAfterSeconds } : {}),
+          }), true;
         }
+
+        const emailSend = await sendTransactionalEmail({
+          recipientEmail: email,
+          recipientName: profile.full_name,
+          templateKey: 'login_verification_code',
+          variables: {
+            firstName: profile.full_name.split(/\s+/)[0] || 'User',
+            otp: otpRes.otp,
+            requestedAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+            deviceInfo: ua,
+          },
+          idempotencyKey: `login_otp:${otpRes.challengeId}`,
+        });
+
+        if (emailSend.status !== 'accepted') {
+          return sendJson(res, 503, {
+            error: 'Unable to deliver verification email right now. Please try again shortly.',
+          }), true;
+        }
+
+        const restricted = await createServerSession({
+          req,
+          res,
+          userId: profile.id,
+          deviceFingerprint: parsed.data.deviceFingerprint,
+          aalLevel: 'aal1',
+          isRestricted: true,
+          pendingChallengeId: otpRes.challengeId,
+          rememberMe: parsed.data.rememberMe,
+          idleMinutes,
+          maxHours,
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          emailChallengeRequired: true,
+          challengeId: otpRes.challengeId,
+          maskedEmail: maskEmail(email),
+          csrfToken: restricted.csrfToken,
+        }), true;
       }
 
       const [sessCreated] = await Promise.all([
@@ -1053,7 +1196,7 @@ export async function handleAuthRoute(
       fullSess = sessCreated;
     }
 
-    if (!skipLoginEmailChallenge && isNewDevice && cfg.brevoApiKey) {
+    if (!skipLoginEmailChallenge && !trustedDeviceUsed && isNewDevice && cfg.brevoApiKey) {
       runInBackground(
         () =>
           sendTransactionalEmail({
@@ -1221,10 +1364,12 @@ export async function handleAuthRoute(
       return sendJson(res, check.code === 'MAX_ATTEMPTS' ? 429 : 400, { error: check.error }), true;
     }
 
-    const challengeMeta = (check.challenge?.metadata ?? {}) as { rememberMe?: unknown };
+    const challengeMeta = (check.challenge?.metadata ?? {}) as { rememberMe?: unknown; deviceFingerprint?: unknown };
     const rememberMe = typeof challengeMeta.rememberMe === 'boolean' ? challengeMeta.rememberMe : true;
+    const settings = await getInstitutionSettingsWithRedis();
+    const trustTtlDays = Number((settings as { student_trusted_device_days?: number } | null)?.student_trusted_device_days ?? 90);
 
-    const [rotated, profRes, settings, roleContext] = await Promise.all([
+    const [rotated, profRes, roleContext, issuedTrust] = await Promise.all([
       promoteRestrictedSession({
         req,
         res,
@@ -1238,19 +1383,33 @@ export async function handleAuthRoute(
         .select('id, email, full_name, role, avatar_url, phone, status, notification_preferences, must_change_password, email_verified_at, password_set_at, login_email_verification_enabled, mfa_enrolled_at, created_at')
         .eq('id', session.userId)
         .maybeSingle(),
-      getInstitutionSettingsWithRedis(),
       fetchRoleContextForUser(db, session.role, session.userId, session.profileStatus, false),
-      db.from('trusted_devices').upsert(
-        {
-          user_id: session.userId,
-          device_hash: session.deviceHash,
-          device_label: ua,
-          last_ip_hash: ipHash,
-          last_seen_at: new Date().toISOString(),
-        },
-        { onConflict: 'user_id,device_hash' }
-      ),
+      session.role === 'student'
+        ? issueOrRotateStudentTrustedDevice({
+            req,
+            res,
+            userId: session.userId,
+            deviceFingerprint: String(challengeMeta.deviceFingerprint ?? ''),
+            ttlDays: trustTtlDays,
+            verifiedOtpNow: true,
+          })
+        : db.from('trusted_devices').upsert(
+            {
+              user_id: session.userId,
+              device_hash: session.deviceHash,
+              device_label: ua,
+              last_ip_hash: ipHash,
+              last_seen_at: new Date().toISOString(),
+            },
+            { onConflict: 'user_id,device_hash' }
+          ),
       db.from('profiles').update({ last_login_at: new Date().toISOString() }).eq('id', session.userId),
+      db.from('login_history').insert({
+        user_id: session.userId,
+        email: session.email,
+        event_type: 'login_email_verified',
+        user_agent: ua,
+      }),
       logSecurityEvent({
         actorId: session.userId,
         actorEmail: session.email,
@@ -1259,6 +1418,7 @@ export async function handleAuthRoute(
         severity: 'info',
         ipHash,
         userAgent: ua,
+        metadata: session.role === 'student' ? { trustedDeviceIssued: true } : {},
       }),
     ]);
 
@@ -1268,6 +1428,7 @@ export async function handleAuthRoute(
       aalLevel: session.aalLevel,
       hasVerifiedMfa: session.hasVerifiedMfa,
       csrfToken: rotated.csrfToken,
+      trustedDeviceId: (issuedTrust as { deviceId?: string | null } | null)?.deviceId ?? null,
       profile: profRes.data ?? null,
       settings,
       teacher: roleContext.teacher,
@@ -1474,8 +1635,12 @@ export async function handleAuthRoute(
       password_set_at: new Date().toISOString(),
     }).eq('id', prof.id);
 
-    // Revoke ALL active sessions upon security-sensitive password reset
-    await revokeUserSessions(prof.id, null, 'Password recovery reset');
+    // Revoke ALL active sessions and persistent trusted devices upon security-sensitive password reset
+    await Promise.all([
+      revokeUserSessions(prof.id, null, 'Password recovery reset'),
+      revokeTrustedDevicesForUser(prof.id, 'Password recovery reset'),
+    ]);
+    appendSetCookieHeader(res, clearTrustedDeviceCookie(req));
 
     await sendTransactionalEmail({
       recipientEmail: email,
@@ -1528,8 +1693,12 @@ export async function handleAuthRoute(
       password_set_at: new Date().toISOString(),
     }).eq('id', session.userId);
 
-    // Revoke other sessions & notify via Brevo
-    await revokeUserSessions(session.userId, session.sessionId, 'Password updated by user');
+    // Revoke other sessions and invalidate old trusted devices after password change & notify via Brevo
+    await Promise.all([
+      revokeUserSessions(session.userId, session.sessionId, 'Password updated by user'),
+      revokeTrustedDevicesForUser(session.userId, 'Password updated by user'),
+    ]);
+    appendSetCookieHeader(res, clearTrustedDeviceCookie(req));
     const { data: prof } = await db.from('profiles').select('full_name').eq('id', session.userId).maybeSingle();
     await sendTransactionalEmail({
       recipientEmail: session.email,
@@ -1556,9 +1725,80 @@ export async function handleAuthRoute(
     return true;
   }
 
+  // 12. Trusted Devices Management (List / Remove Single / Revoke All)
+  if (subPath === '/trusted-devices' && req.method === 'GET') {
+    const session = await getSessionFromRequest(req);
+    if (!session || session.profileStatus !== 'active') {
+      return sendJson(res, 401, { error: 'Active authenticated session required.' }), true;
+    }
+    const [devices, settings] = await Promise.all([
+      listTrustedDevicesForUser(req, session.userId),
+      getInstitutionSettingsWithRedis(),
+    ]);
+    const trustDays = Number((settings as { student_trusted_device_days?: number } | null)?.student_trusted_device_days ?? 90);
+    sendJson(res, 200, { ok: true, devices, trustDays });
+    return true;
+  }
+
+  if (subPath === '/trusted-devices/revoke-all' && req.method === 'POST') {
+    const session = await getSessionFromRequest(req);
+    if (!session || !verifyCsrfHeader(req, session)) {
+      return sendJson(res, 403, { error: 'Invalid session or CSRF token.' }), true;
+    }
+    const [revokedCount] = await Promise.all([
+      revokeTrustedDevicesForUser(session.userId, 'User revoked all trusted devices'),
+      forgetCurrentTrustedDevice(req, res, session.userId, 'User revoked all trusted devices'),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: 'ALL_TRUSTED_DEVICES_REVOKED',
+        severity: 'warning',
+        targetUserId: session.userId,
+        ipHash,
+        userAgent: ua,
+      }),
+    ]);
+    sendJson(res, 200, { ok: true, revokedCount });
+    return true;
+  }
+
+  if (subPath.startsWith('/trusted-devices/') && req.method === 'DELETE') {
+    const session = await getSessionFromRequest(req);
+    if (!session || !verifyCsrfHeader(req, session)) {
+      return sendJson(res, 403, { error: 'Invalid session or CSRF token.' }), true;
+    }
+    const deviceId = subPath.slice('/trusted-devices/'.length).trim();
+    if (!deviceId || !/^[0-9a-f-]{36}$/i.test(deviceId)) {
+      return sendJson(res, 400, { error: 'Valid device ID is required.' }), true;
+    }
+    const result = await revokeTrustedDeviceById(req, res, session.userId, deviceId, 'User removed trusted device');
+    if (!result.revoked) {
+      return sendJson(res, 404, { error: 'Trusted device not found or already revoked.' }), true;
+    }
+    await logSecurityEvent({
+      actorId: session.userId,
+      actorEmail: session.email,
+      actorRole: session.role,
+      eventType: 'TRUSTED_DEVICE_REVOKED',
+      severity: 'info',
+      targetUserId: session.userId,
+      targetResource: deviceId,
+      ipHash,
+      userAgent: ua,
+    });
+    sendJson(res, 200, { ok: true, wasCurrent: result.wasCurrent });
+    return true;
+  }
+
   if (subPath === '/logout' && req.method === 'POST') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const forgetDevice = Boolean((body as { forgetDevice?: unknown }).forgetDevice);
     await revokeCurrentSession(req, res);
-    sendJson(res, 200, { ok: true });
+    if (forgetDevice) {
+      await forgetCurrentTrustedDevice(req, res, undefined, 'User signed out and forgot device');
+    }
+    sendJson(res, 200, { ok: true, forgotDevice: forgetDevice });
     return true;
   }
 

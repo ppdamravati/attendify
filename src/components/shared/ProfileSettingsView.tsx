@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { Award, History, KeyRound, Laptop, MailCheck, Monitor, Moon, Save, ShieldCheck, Smartphone, Sun, Trash2, User } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
+import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme, type ThemeMode } from '../../contexts/ThemeContext';
 import { useToast } from '../../contexts/ToastContext';
@@ -11,7 +12,17 @@ import { FileUploadField } from '../ui/FileUploadField';
 import { PasswordStrengthField } from '../auth/OtpAndPasswordWidgets';
 import { evaluatePasswordStrength } from '../../utils/security';
 import { formatStudyYearLabel, getYearOfStudyFromSemester } from '../../utils/attendance';
-import type { Course, LoginHistoryItem, NotificationPreferences, Teacher, TrustedDevice } from '../../types/database';
+import type { Course, LoginHistoryItem, NotificationPreferences, Teacher } from '../../types/database';
+
+interface TrustedDeviceItem {
+  id: string;
+  deviceLabel: string;
+  userAgentSummary: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  expiresAt: string | null;
+  isCurrent: boolean;
+}
 
 export function ProfileView() {
   const { profile, teacher, student, hodDepartments, parentLinks, user, refreshAuthData } = useAuth();
@@ -368,7 +379,11 @@ export function AccountSettingsView() {
 
   // Login history & Trusted devices
   const [loginHistory, setLoginHistory] = useState<LoginHistoryItem[]>([]);
-  const [trustedDevices, setTrustedDevices] = useState<TrustedDevice[]>([]);
+  const [trustedDevices, setTrustedDevices] = useState<TrustedDeviceItem[]>([]);
+  const [trustDays, setTrustDays] = useState<number>(90);
+  const [loadingDevices, setLoadingDevices] = useState<boolean>(false);
+  const [confirmRevokeAllOpen, setConfirmRevokeAllOpen] = useState<boolean>(false);
+  const [revokingDevices, setRevokingDevices] = useState<boolean>(false);
 
   // Two-Factor Authentication (Encrypted Server TOTP + Recovery Codes)
   const [mfaEnabled, setMfaEnabled] = useState(Boolean(hasVerifiedMfa));
@@ -390,6 +405,19 @@ export function AccountSettingsView() {
     setMfaEnabled(Boolean(hasVerifiedMfa));
   }, [hasVerifiedMfa]);
 
+  const loadTrustedDevices = useCallback(async () => {
+    if (!user) return;
+    setLoadingDevices(true);
+    const res = await apiRequest<{ devices?: TrustedDeviceItem[]; trustDays?: number }>('/api/auth/trusted-devices', {
+      method: 'GET',
+    });
+    if (res.ok && res.data?.devices) {
+      setTrustedDevices(res.data.devices);
+      if (typeof res.data.trustDays === 'number') setTrustDays(res.data.trustDays);
+    }
+    setLoadingDevices(false);
+  }, [user]);
+
   useEffect(() => {
     if (!user) return;
     supabase
@@ -402,15 +430,8 @@ export function AccountSettingsView() {
         if (data) setLoginHistory(data as LoginHistoryItem[]);
       });
 
-    supabase
-      .from('trusted_devices')
-      .select('*')
-      .eq('user_id', user.id)
-      .order('last_seen_at', { ascending: false })
-      .then(({ data }) => {
-        if (data) setTrustedDevices(data as TrustedDevice[]);
-      });
-  }, [user]);
+    void loadTrustedDevices();
+  }, [user, loadTrustedDevices]);
 
   const startMfaEnrollment = async () => {
     const res = await setupMfaFactor();
@@ -478,11 +499,39 @@ export function AccountSettingsView() {
   };
 
   const removeTrustedDevice = async (deviceId: string) => {
-    const { error } = await supabase.from('trusted_devices').delete().eq('id', deviceId);
-    if (!error) {
-      setTrustedDevices((prev) => prev.filter((d) => d.id !== deviceId));
-      showToast('Device removed from trusted list', { variant: 'info' });
+    const res = await apiRequest<{ wasCurrent?: boolean }>(`/api/auth/trusted-devices/${deviceId}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) {
+      showToast('Failed to remove device', { message: res.error ?? 'Unable to revoke trusted device.', variant: 'error' });
+      return;
     }
+    setTrustedDevices((prev) => prev.filter((d) => d.id !== deviceId));
+    showToast(
+      res.data?.wasCurrent
+        ? 'This device was removed. Next login will request an email OTP.'
+        : 'Device removed from trusted list',
+      { variant: 'info' }
+    );
+  };
+
+  const handleRevokeAllTrustedDevices = async () => {
+    setRevokingDevices(true);
+    const res = await apiRequest<{ revokedCount?: number }>('/api/auth/trusted-devices/revoke-all', {
+      method: 'POST',
+      body: {},
+    });
+    setRevokingDevices(false);
+    setConfirmRevokeAllOpen(false);
+    if (!res.ok) {
+      showToast('Failed to revoke trusted devices', { message: res.error ?? 'Try again shortly.', variant: 'error' });
+      return;
+    }
+    setTrustedDevices([]);
+    showToast('All trusted devices revoked', {
+      message: 'Every device will verify via email OTP on its next student sign-in.',
+      variant: 'success',
+    });
   };
 
   const savePrefs = async (next: NotificationPreferences) => {
@@ -696,7 +745,8 @@ export function AccountSettingsView() {
             </h2>
             <p className="text-xs text-[#64748B] flex items-center gap-1.5 mt-0.5">
               <ShieldCheck className="w-3.5 h-3.5 text-[#059669]" />
-              {session ? `Signed in as ${profile?.email}` : 'No active session'}
+              {profile || session ? `Signed in as ${profile?.email}` : 'No active session'}
+              {profile?.role === 'student' && ` · Devices stay trusted for up to ${trustDays} days`}
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -708,35 +758,99 @@ export function AccountSettingsView() {
             >
               {revokingSessions ? 'Revoking...' : 'Log Out All Other Devices'}
             </button>
-            <button type="button" onClick={() => void signOut()} className="btn-secondary text-xs text-[#DC2626]">
+            <button type="button" onClick={() => void signOut({ forgetDevice: false })} className="btn-secondary text-xs text-[#DC2626]">
               Sign Out Here
             </button>
+            {profile?.role === 'student' && (
+              <button type="button" onClick={() => void signOut({ forgetDevice: true })} className="btn-secondary text-xs text-[#DC2626]">
+                Sign Out &amp; Forget Device
+              </button>
+            )}
           </div>
         </div>
 
-        {trustedDevices.length > 0 && (
-          <div className="divide-y divide-[#E2E8F0] dark:divide-[#3F3F46] text-xs pt-2">
-            {trustedDevices.map((dev) => (
-              <div key={dev.id} className="py-2 flex items-center justify-between gap-3">
-                <div>
-                  <p className="font-medium truncate max-w-xs sm:max-w-md">{dev.device_label || 'Browser Device'}</p>
-                  <p className="text-[11px] text-[#64748B]">
-                    Last seen {new Date(dev.last_seen_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void removeTrustedDevice(dev.id)}
-                  className="p-1.5 rounded-lg text-[#64748B] hover:text-[#DC2626] hover:bg-red-50 dark:hover:bg-red-950/30"
-                  title="Remove trusted device"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            ))}
+        <div className="pt-2 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-[#0F172A] dark:text-[#FAFAFA]">
+              Verified Trusted Browsers ({trustedDevices.length})
+            </p>
+            {trustedDevices.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setConfirmRevokeAllOpen(true)}
+                className="text-xs font-semibold text-[#DC2626] hover:underline"
+              >
+                Revoke All Trusted Devices
+              </button>
+            )}
           </div>
-        )}
+
+          {loadingDevices ? (
+            <p className="text-xs text-[#64748B]">Loading trusted devices...</p>
+          ) : trustedDevices.length === 0 ? (
+            <p className="text-xs text-[#64748B] py-2">
+              No active persistent trusted devices. Completing Email OTP verification on a new browser registers it here automatically.
+            </p>
+          ) : (
+            <div className="divide-y divide-[#E2E8F0] dark:divide-[#3F3F46] text-xs">
+              {trustedDevices.map((dev) => (
+                <div key={dev.id} className="py-2.5 flex items-center justify-between gap-3">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <p className="font-medium truncate max-w-xs sm:max-w-md">{dev.deviceLabel}</p>
+                      {dev.isCurrent && (
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/40 text-[#059669] text-[10px] font-semibold">
+                          Current Device
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-[#64748B]">
+                      Verified {new Date(dev.firstSeenAt).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' })}
+                      {' · '}Last used {new Date(dev.lastSeenAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}
+                      {dev.expiresAt && ` · Expires ${new Date(dev.expiresAt).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' })}`}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void removeTrustedDevice(dev.id)}
+                    className="btn-secondary text-[11px] px-2.5 py-1.5 text-[#DC2626] shrink-0"
+                    title="Remove trusted device"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Remove
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
+
+      <Modal
+        isOpen={confirmRevokeAllOpen}
+        onClose={() => !revokingDevices && setConfirmRevokeAllOpen(false)}
+        title="Revoke All Trusted Devices?"
+        subtitle="Every browser including this device will require Email OTP verification on your next login."
+        footer={
+          <>
+            <button type="button" disabled={revokingDevices} onClick={() => setConfirmRevokeAllOpen(false)} className="btn-secondary">
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={revokingDevices}
+              onClick={() => void handleRevokeAllTrustedDevices()}
+              className="btn-primary bg-[#DC2626] hover:bg-red-700"
+            >
+              {revokingDevices ? 'Revoking...' : 'Confirm Revoke All'}
+            </button>
+          </>
+        }
+      >
+        <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">
+          Active trusted-device cookies will be invalidated immediately without resetting your password or academic records.
+        </p>
+      </Modal>
 
       {/* Login Activity History */}
       <div className="card-surface p-6 space-y-3">

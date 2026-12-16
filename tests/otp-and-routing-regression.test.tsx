@@ -30,6 +30,9 @@ function createResCapture() {
   const res = {
     statusCode: 200,
     headersSent: false,
+    getHeader(k: string) {
+      return headers[k.toLowerCase()];
+    },
     setHeader(k: string, v: string | string[]) {
       headers[k.toLowerCase()] = v;
     },
@@ -190,8 +193,11 @@ describe('OTP Hydration, Redirect-Loop Prevention & Error Recovery Regression Su
       getServerConfig: () => ({
         supabaseUrl: 'https://example.supabase.co',
         supabaseSecretKey: 'secret',
+        sessionSecret: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        otpHmacSecret: 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
         statusReport: { supabaseConfigured: true },
       }),
+      getCachedInstitutionSettings: async () => ({ id: 'inst-1', min_attendance_percentage: 75, student_trusted_device_days: 90 }),
       getServerDb: () => ({
         from: (table: string) => {
           const chain: Record<string, unknown> = {
@@ -200,7 +206,7 @@ describe('OTP Hydration, Redirect-Loop Prevention & Error Recovery Regression Su
             is: () => chain,
             update: () => chain,
             upsert: () => Promise.resolve({ data: null, error: null }),
-            insert: () => Promise.resolve({ data: null, error: null }),
+            insert: () => (table === 'trusted_devices' ? chain : Promise.resolve({ data: null, error: null })),
             maybeSingle: async () => {
               if (table === 'profiles') {
                 return {
@@ -254,8 +260,12 @@ describe('OTP Hydration, Redirect-Loop Prevention & Error Recovery Regression Su
     }));
 
     vi.doMock('../server/lib/redis', () => ({
-      getInstitutionSettingsWithRedis: async () => ({ id: 'inst-1', min_attendance_percentage: 75 }),
+      getRedisKeyPrefix: () => 'attendify:test:v1',
+      getInstitutionSettingsWithRedis: async () => ({ id: 'inst-1', min_attendance_percentage: 75, student_trusted_device_days: 90 }),
       redisPeekRateBuckets: async () => [],
+      redisGetJson: async () => null,
+      redisSetJson: async () => true,
+      redisDeleteKeys: async () => 0,
     }));
     vi.doMock('../server/services/sessions', () => ({
       getSessionFromRequest: async () => ({
