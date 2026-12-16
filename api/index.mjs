@@ -2622,6 +2622,32 @@ var LoginSchema = z.object({
   turnstileToken: z.string().optional(),
   deviceFingerprint: z.string().max(240).optional()
 });
+async function fetchRoleContextForUser(db, role, userId, status, isRestricted = false) {
+  if (status === "active" && !isRestricted) {
+    if (role === "teacher") {
+      const { data } = await db.from("teachers").select("id, profile_id, faculty_id, department_id, designation, approval_status, is_active, can_approve_leaves, can_edit_within_window, class_teacher_course_id, class_teacher_year, department:departments(id, name, code)").eq("profile_id", userId).maybeSingle();
+      return { teacher: data ?? null, student: null, hodDepartments: [], parentLinks: [], application: null };
+    }
+    if (role === "student") {
+      const { data } = await db.from("students").select("id, profile_id, full_name, email, roll_number, prn_number, course_id, academic_year_id, semester_id, division_id, batch_id, verification_status, is_active, avatar_url, graduation_status, course:courses(id, name, code), academic_year:academic_years(id, label), semester:semesters(id, name, semester_number), division:divisions(id, name), batch:batches(id, name)").eq("profile_id", userId).maybeSingle();
+      return { teacher: null, student: data ?? null, hodDepartments: [], parentLinks: [], application: null };
+    }
+    if (role === "hod") {
+      const { data } = await db.from("hod_departments").select("id, profile_id, department_id, department:departments(id, name, code)").eq("profile_id", userId);
+      return { teacher: null, student: null, hodDepartments: data ?? [], parentLinks: [], application: null };
+    }
+    if (role === "parent") {
+      const { data } = await db.from("parent_student_links").select("id, parent_profile_id, student_id, verification_status, student:students(id, full_name, roll_number, prn_number, course:courses(id, name, code), semester:semesters(id, name, semester_number), division:divisions(id, name))").eq("parent_profile_id", userId).eq("verification_status", "verified");
+      return { teacher: null, student: null, hodDepartments: [], parentLinks: data ?? [], application: null };
+    }
+    return { teacher: null, student: null, hodDepartments: [], parentLinks: [], application: null };
+  }
+  if (role === "student") {
+    const { data } = await db.from("student_registration_applications").select("id, application_ref, status, created_at, submitted_at, reviewed_at, rejection_reason, info_request_note, email_verified_at, password_set_at").eq("user_id", userId).maybeSingle();
+    return { teacher: null, student: null, hodDepartments: [], parentLinks: [], application: data ?? null };
+  }
+  return { teacher: null, student: null, hodDepartments: [], parentLinks: [], application: null };
+}
 async function handleAuthRoute(subPath, req, res) {
   const cfg = getServerConfig();
   const ipHash = getIpHash(req);
@@ -2642,29 +2668,13 @@ async function handleAuthRoute(subPath, req, res) {
     if (!profile) {
       return sendJson(res, 200, { authenticated: false }), true;
     }
-    let teacher = null;
-    let student = null;
-    let hodDepartments = [];
-    let parentLinks = [];
-    let application = null;
-    if (profile.status === "active" && !session.isRestricted) {
-      if (profile.role === "teacher") {
-        const { data } = await db2.from("teachers").select("*, department:departments(*)").eq("profile_id", profile.id).maybeSingle();
-        teacher = data;
-      } else if (profile.role === "student") {
-        const { data } = await db2.from("students").select("*, course:courses(*), academic_year:academic_years(*), semester:semesters(*), division:divisions(*), batch:batches(*)").eq("profile_id", profile.id).maybeSingle();
-        student = data;
-      } else if (profile.role === "hod") {
-        const { data } = await db2.from("hod_departments").select("*, department:departments(*)").eq("profile_id", profile.id);
-        hodDepartments = data ?? [];
-      } else if (profile.role === "parent") {
-        const { data } = await db2.from("parent_student_links").select("*, student:students(*, course:courses(*), semester:semesters(*), division:divisions(*))").eq("parent_profile_id", profile.id).eq("verification_status", "verified");
-        parentLinks = data ?? [];
-      }
-    } else if (profile.role === "student") {
-      const { data } = await db2.from("student_registration_applications").select("id, application_ref, status, created_at, submitted_at, reviewed_at, rejection_reason, info_request_note, email_verified_at, password_set_at").eq("user_id", profile.id).maybeSingle();
-      application = data;
-    }
+    const roleContext = await fetchRoleContextForUser(
+      db2,
+      profile.role,
+      profile.id,
+      profile.status,
+      session.isRestricted
+    );
     sendJson(res, 200, {
       authenticated: !session.isRestricted,
       restricted: session.isRestricted,
@@ -2673,12 +2683,12 @@ async function handleAuthRoute(subPath, req, res) {
       aalLevel: session.aalLevel,
       hasVerifiedMfa: session.hasVerifiedMfa,
       profile,
-      teacher,
-      student,
-      hodDepartments,
-      parentLinks,
+      teacher: roleContext.teacher,
+      student: roleContext.student,
+      hodDepartments: roleContext.hodDepartments,
+      parentLinks: roleContext.parentLinks,
       settings,
-      application
+      application: roleContext.application
     });
     return true;
   }
@@ -3438,7 +3448,7 @@ async function handleAuthRoute(subPath, req, res) {
       });
       return sendJson(res, 400, { error: "Invalid authenticator or recovery code." }), true;
     }
-    const [rotated, profRes, settings] = await Promise.all([
+    const [rotated, profRes, settings, roleContext] = await Promise.all([
       promoteRestrictedSession({
         req,
         res,
@@ -3447,8 +3457,9 @@ async function handleAuthRoute(subPath, req, res) {
         aalLevel: "aal2",
         rememberMe: true
       }),
-      db.from("profiles").select("id, email, full_name, role, avatar_url, phone, status, notification_preferences, must_change_password, email_verified_at, password_set_at, login_email_verification_enabled, mfa_enrolled_at").eq("id", session.userId).maybeSingle(),
+      db.from("profiles").select("id, email, full_name, role, avatar_url, phone, status, notification_preferences, must_change_password, email_verified_at, password_set_at, login_email_verification_enabled, mfa_enrolled_at, created_at").eq("id", session.userId).maybeSingle(),
       getInstitutionSettingsWithRedis(),
+      fetchRoleContextForUser(db, session.role, session.userId, session.profileStatus, false),
       db.from("profiles").update({ last_login_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", session.userId),
       db.from("login_history").insert({ user_id: session.userId, email: session.email, event_type: "mfa_verified", user_agent: ua }),
       logSecurityEvent({
@@ -3469,7 +3480,12 @@ async function handleAuthRoute(subPath, req, res) {
       hasVerifiedMfa: true,
       csrfToken: rotated.csrfToken,
       profile: profRes.data ?? null,
-      settings
+      settings,
+      teacher: roleContext.teacher,
+      student: roleContext.student,
+      hodDepartments: roleContext.hodDepartments,
+      parentLinks: roleContext.parentLinks,
+      application: roleContext.application
     });
     return true;
   }
@@ -3489,17 +3505,20 @@ async function handleAuthRoute(subPath, req, res) {
     if (!check.ok) {
       return sendJson(res, check.code === "MAX_ATTEMPTS" ? 429 : 400, { error: check.error }), true;
     }
-    const [rotated, profRes, settings] = await Promise.all([
+    const challengeMeta = check.challenge?.metadata ?? {};
+    const rememberMe = typeof challengeMeta.rememberMe === "boolean" ? challengeMeta.rememberMe : true;
+    const [rotated, profRes, settings, roleContext] = await Promise.all([
       promoteRestrictedSession({
         req,
         res,
         sessionId: session.sessionId,
         userId: session.userId,
         aalLevel: session.aalLevel,
-        rememberMe: true
+        rememberMe
       }),
-      db.from("profiles").select("id, email, full_name, role, avatar_url, phone, status, notification_preferences, must_change_password, email_verified_at, password_set_at, login_email_verification_enabled, mfa_enrolled_at").eq("id", session.userId).maybeSingle(),
+      db.from("profiles").select("id, email, full_name, role, avatar_url, phone, status, notification_preferences, must_change_password, email_verified_at, password_set_at, login_email_verification_enabled, mfa_enrolled_at, created_at").eq("id", session.userId).maybeSingle(),
       getInstitutionSettingsWithRedis(),
+      fetchRoleContextForUser(db, session.role, session.userId, session.profileStatus, false),
       db.from("trusted_devices").upsert(
         {
           user_id: session.userId,
@@ -3524,9 +3543,16 @@ async function handleAuthRoute(subPath, req, res) {
     sendJson(res, 200, {
       ok: true,
       role: session.role,
+      aalLevel: session.aalLevel,
+      hasVerifiedMfa: session.hasVerifiedMfa,
       csrfToken: rotated.csrfToken,
       profile: profRes.data ?? null,
-      settings
+      settings,
+      teacher: roleContext.teacher,
+      student: roleContext.student,
+      hodDepartments: roleContext.hodDepartments,
+      parentLinks: roleContext.parentLinks,
+      application: roleContext.application
     });
     return true;
   }

@@ -11,10 +11,10 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { BrandLogo, BrandedLoader } from '../../components/ui/BrandLogo';
-import { getDashboardPathForRole } from '../../components/routes/ProtectedRoute';
+import { getDashboardPathForRole, isRoleProfileReady } from '../../components/routes/ProtectedRoute';
 
 export function AccountPendingPage() {
-  const { user, profile, application, loading, refreshAuthData, signOut } = useAuth();
+  const { user, profile, student, teacher, application, loading, refreshAuthData, signOut } = useAuth();
   const [refreshing, setRefreshing] = useState(false);
 
   if (loading) {
@@ -25,7 +25,7 @@ export function AccountPendingPage() {
     return <Navigate to="/login" replace />;
   }
 
-  if (profile.status === 'active') {
+  if (profile.status === 'active' && isRoleProfileReady(profile, student, teacher)) {
     return <Navigate to={getDashboardPathForRole(profile.role)} replace />;
   }
 

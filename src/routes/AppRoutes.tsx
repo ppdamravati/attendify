@@ -17,7 +17,9 @@ function lazyWithRetry<T extends ComponentType<any>>(
       if (typeof window !== 'undefined' && isChunkLoadFailure(msg) && !sessionStorage.getItem(CHUNK_RELOAD_GUARD_KEY)) {
         sessionStorage.setItem(CHUNK_RELOAD_GUARD_KEY, '1');
         clearCachesAndReloadApp();
-        return new Promise<{ default: T }>(() => undefined);
+        return await new Promise<{ default: T }>((_, reject) => {
+          window.setTimeout(() => reject(err), 4000);
+        });
       }
       throw err;
     }

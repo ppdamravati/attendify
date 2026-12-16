@@ -4,10 +4,26 @@ import QRCode from 'qrcode';
 import { ShieldAlert, Clock, KeyRound, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { evaluatePasswordStrength } from '../../utils/security';
-import type { UserRole } from '../../types/database';
+import type { Profile, Student, Teacher, UserRole } from '../../types/database';
 import { BrandedLoader } from '../ui/BrandLogo';
+import { AppErrorBoundary } from '../ui/ErrorPages';
 import { DashboardLayout } from '../layout/DashboardLayout';
 import { PasswordStrengthField, OtpSixDigitInput } from '../auth/OtpAndPasswordWidgets';
+
+export function isRoleProfileReady(
+  profile: Profile | null,
+  student: Student | null,
+  teacher: Teacher | null
+): boolean {
+  if (!profile || profile.status !== 'active') return false;
+  if (profile.role === 'teacher') {
+    return Boolean(teacher && teacher.approval_status === 'approved' && teacher.is_active);
+  }
+  if (profile.role === 'student') {
+    return Boolean(student && student.verification_status === 'verified' && student.is_active);
+  }
+  return true;
+}
 
 interface ProtectedRouteProps {
   allowedRoles: UserRole[];
@@ -32,6 +48,7 @@ export function ProtectedRoute({ allowedRoles, children }: ProtectedRouteProps) 
     parentLinks = [],
     settings,
     loading,
+    authError,
     aalLevel = 'aal1',
     hasVerifiedMfa = false,
     signOut,
@@ -60,6 +77,25 @@ export function ProtectedRoute({ allowedRoles, children }: ProtectedRouteProps) 
   }
 
   if (!user || !profile) {
+    if (authError) {
+      return (
+        <div className="min-h-screen flex items-center justify-center p-4 bg-[#F8FAFC] dark:bg-[#09090B]">
+          <div className="card-surface max-w-md w-full p-8 text-center space-y-4">
+            <ShieldAlert className="w-10 h-10 text-[#DC2626] mx-auto" />
+            <h1 className="text-xl font-bold">Connection Issue</h1>
+            <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">{authError}</p>
+            <div className="flex justify-center gap-2">
+              <button type="button" onClick={() => void refreshAuthData()} className="btn-primary">
+                Retry
+              </button>
+              <a href="/login" className="btn-secondary">
+                Sign In
+              </a>
+            </div>
+          </div>
+        </div>
+      );
+    }
     return <Navigate to="/login" state={{ from: location.pathname }} replace />;
   }
 
@@ -312,29 +348,67 @@ export function ProtectedRoute({ allowedRoles, children }: ProtectedRouteProps) 
   }
 
   if (profile.role === 'teacher' && (!teacher || teacher.approval_status !== 'approved' || !teacher.is_active)) {
-    return <Navigate to="/account/pending" replace />;
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4 bg-[#F8FAFC] dark:bg-[#09090B]">
+        <div className="card-surface max-w-md w-full p-8 text-center space-y-4">
+          <Clock className="w-10 h-10 text-[#D97706] mx-auto" />
+          <h1 className="text-xl font-bold">Faculty Record Verification Incomplete</h1>
+          <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">
+            Your faculty workspace record could not be loaded or is still pending active institutional assignment.
+          </p>
+          <div className="flex flex-wrap justify-center gap-2">
+            <button type="button" onClick={() => void refreshAuthData()} className="btn-primary">
+              Retry Sync
+            </button>
+            <button type="button" onClick={() => void signOut()} className="btn-secondary">
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   if (profile.role === 'student' && (!student || student.verification_status !== 'verified' || !student.is_active)) {
-    return <Navigate to="/account/pending" replace />;
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4 bg-[#F8FAFC] dark:bg-[#09090B]">
+        <div className="card-surface max-w-md w-full p-8 text-center space-y-4">
+          <Clock className="w-10 h-10 text-[#D97706] mx-auto" />
+          <h1 className="text-xl font-bold">Student Enrollment Sync Required</h1>
+          <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">
+            Your verified student enrollment details are still loading or require institutional confirmation.
+          </p>
+          <div className="flex flex-wrap justify-center gap-2">
+            <button type="button" onClick={() => void refreshAuthData()} className="btn-primary">
+              Retry Sync
+            </button>
+            <button type="button" onClick={() => void signOut()} className="btn-secondary">
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   return (
     <DashboardLayout role={profile.role}>
-      <Suspense
-        fallback={
-          <div className="space-y-4 py-4">
-            <div className="h-8 w-56 rounded-lg bg-slate-200 dark:bg-zinc-800 animate-pulse" />
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-              {Array.from({ length: 4 }).map((_, i) => (
-                <div key={i} className="h-24 rounded-xl bg-slate-200 dark:bg-zinc-800 animate-pulse" />
-              ))}
+      <AppErrorBoundary>
+        <Suspense
+          fallback={
+            <div className="space-y-4 py-4">
+              <div className="h-8 w-56 rounded-lg bg-slate-200 dark:bg-zinc-800 animate-pulse" />
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                {Array.from({ length: 4 }).map((_, i) => (
+                  <div key={i} className="h-24 rounded-xl bg-slate-200 dark:bg-zinc-800 animate-pulse" />
+                ))}
+              </div>
             </div>
-          </div>
-        }
-      >
-        {children ?? <Outlet />}
-      </Suspense>
+          }
+        >
+          {children ?? <Outlet />}
+        </Suspense>
+      </AppErrorBoundary>
     </DashboardLayout>
   );
 }

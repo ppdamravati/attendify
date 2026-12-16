@@ -536,4 +536,246 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
     await expect(tab2).toHaveURL(/\/login/, { timeout: 5000 });
     await context.close();
   });
+
+  test('student email/password -> Email OTP verification -> /student/dashboard render, refresh, account switch, and API failure recovery', async ({ page }) => {
+    const diag = attachDiagnostics(page);
+    let loggedInRole: 'none' | 'student' | 'teacher' = 'none';
+    let remainingDashboardFailures = 2;
+
+    await page.route('**/api/auth/session', async (route) => {
+      if (loggedInRole === 'none') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            authenticated: false,
+            restricted: false,
+            settings: {
+              id: 'inst-1',
+              institution_name: 'Attendify Staging Institute',
+              min_attendance_percentage: 75,
+              enable_qr_attendance: true,
+              enable_turnstile: false,
+            },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          authenticated: true,
+          restricted: false,
+          csrfToken: `csrf-${loggedInRole}`,
+          aalLevel: 'aal1',
+          hasVerifiedMfa: false,
+          settings: {
+            id: 'inst-1',
+            institution_name: 'Attendify Staging Institute',
+            min_attendance_percentage: 75,
+            enable_qr_attendance: true,
+          },
+          profile: {
+            id: loggedInRole === 'student' ? 'prof-otp-stu' : 'prof-otp-tchr',
+            full_name: loggedInRole === 'student' ? 'OTP Student User' : 'OTP Teacher User',
+            email: loggedInRole === 'student' ? 'student@college.edu' : 'teacher@college.edu',
+            role: loggedInRole,
+            status: 'active',
+            created_at: new Date().toISOString(),
+          },
+          student:
+            loggedInRole === 'student'
+              ? {
+                  id: 'stud-otp-1',
+                  profile_id: 'prof-otp-stu',
+                  full_name: 'OTP Student User',
+                  email: 'student@college.edu',
+                  roll_number: 'BCA109',
+                  prn_number: 'PRN2026109',
+                  course_id: 'c1',
+                  academic_year_id: 'ay1',
+                  semester_id: 'sem1',
+                  division_id: 'div1',
+                  verification_status: 'verified',
+                  is_active: true,
+                }
+              : null,
+          teacher:
+            loggedInRole === 'teacher'
+              ? {
+                  id: 'tchr-otp-1',
+                  profile_id: 'prof-otp-tchr',
+                  faculty_id: 'FAC109',
+                  approval_status: 'approved',
+                  is_active: true,
+                }
+              : null,
+        }),
+      });
+    });
+
+    await page.route('**/api/auth/login', async (route) => {
+      const payload = route.request().postDataJSON() as { email?: string };
+      if (payload?.email === 'teacher@college.edu') {
+        loggedInRole = 'teacher';
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            role: 'teacher',
+            accountStatus: 'active',
+            csrfToken: 'csrf-teacher',
+            profile: {
+              id: 'prof-otp-tchr',
+              full_name: 'OTP Teacher User',
+              email: 'teacher@college.edu',
+              role: 'teacher',
+              status: 'active',
+              created_at: new Date().toISOString(),
+            },
+            teacher: {
+              id: 'tchr-otp-1',
+              profile_id: 'prof-otp-tchr',
+              faculty_id: 'FAC109',
+              approval_status: 'approved',
+              is_active: true,
+            },
+          }),
+        });
+        return;
+      }
+
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: true,
+          emailChallengeRequired: true,
+          challengeId: 'ch-otp-1',
+          maskedEmail: 'st***@college.edu',
+          csrfToken: 'csrf-restricted',
+        }),
+      });
+    });
+
+    await page.route('**/api/auth/login-email-verify', async (route) => {
+      loggedInRole = 'student';
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: true,
+          role: 'student',
+          aalLevel: 'aal1',
+          hasVerifiedMfa: false,
+          csrfToken: 'csrf-student-verified',
+          profile: {
+            id: 'prof-otp-stu',
+            full_name: 'OTP Student User',
+            email: 'student@college.edu',
+            role: 'student',
+            status: 'active',
+            created_at: new Date().toISOString(),
+          },
+          student: {
+            id: 'stud-otp-1',
+            profile_id: 'prof-otp-stu',
+            full_name: 'OTP Student User',
+            email: 'student@college.edu',
+            roll_number: 'BCA109',
+            prn_number: 'PRN2026109',
+            course_id: 'c1',
+            academic_year_id: 'ay1',
+            semester_id: 'sem1',
+            division_id: 'div1',
+            verification_status: 'verified',
+            is_active: true,
+          },
+        }),
+      });
+    });
+
+    await page.route('**/api/auth/logout', async (route) => {
+      loggedInRole = 'none';
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) });
+    });
+
+    await page.route('**/api/dashboard/notifications/unread', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, count: 0 }) });
+    });
+
+    await page.route('**/api/dashboard/student/overview', async (route) => {
+      if (remainingDashboardFailures > 0) {
+        remainingDashboardFailures -= 1;
+        await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'Temporary outage' }) });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: true,
+          subjectStats: [],
+          typeBreakdown: { theoryTotal: 0, theoryAttended: 0, practicalTotal: 0, practicalAttended: 0 },
+          todayLectures: [],
+          calendarEvents: [],
+          announcements: [],
+          recentRecords: [],
+          compactRecords: [],
+        }),
+      });
+    });
+
+    await page.route('**/api/dashboard/teacher/overview', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: true,
+          assignments: [],
+          todayLectures: [],
+          todaySessions: [],
+          recentSessions: [],
+          drafts: [],
+          pendingCorrections: 0,
+        }),
+      });
+    });
+
+    await page.goto('/login');
+    await page.fill('input[type="email"]', 'student@college.edu');
+    await page.fill('input[type="password"]', 'ValidPass!2026');
+    await page.click('button[type="submit"]');
+
+    await expect(page.getByText('Verify Your Sign-In')).toBeVisible();
+    const digits = page.locator('input[inputmode="numeric"]');
+    for (let i = 0; i < 6; i += 1) {
+      await digits.nth(i).fill(String(i + 1));
+    }
+    await page.click('button:has-text("Verify Device & Continue")');
+
+    await expect(page).toHaveURL(/\/student\/dashboard/);
+    await expect(page.getByText('OTP Student User').first()).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Retry' })).toBeVisible();
+    await page.getByRole('button', { name: 'Retry' }).click();
+    await expect(page.getByRole('main').getByRole('link', { name: 'Recovery Plan' })).toBeVisible();
+
+    // F5 refresh stays on /student/dashboard cleanly
+    await page.reload();
+    await expect(page).toHaveURL(/\/student\/dashboard/);
+    await expect(page.getByText('OTP Student User').first()).toBeVisible();
+
+    // Switch account: Sign out -> Teacher login
+    await page.getByRole('button', { name: /Sign Out/i }).first().click();
+    await expect(page).toHaveURL(/\/login/);
+    await page.fill('input[type="email"]', 'teacher@college.edu');
+    await page.fill('input[type="password"]', 'ValidPass!2026');
+    await page.click('button[type="submit"]');
+    await expect(page).toHaveURL(/\/teacher\/dashboard/);
+    await expect(page.getByText('OTP Teacher User').first()).toBeVisible();
+
+    expect(diag.pageErrors).toEqual([]);
+  });
 });

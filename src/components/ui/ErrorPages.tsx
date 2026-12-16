@@ -123,17 +123,31 @@ export class AppErrorBoundary extends React.Component<{ children: React.ReactNod
                 ? 'Your cached browser files were out of date after a recent update. Click below to load the latest version.'
                 : this.state.errorMessage}
             </p>
-            <button
-              type="button"
-              onClick={() => {
-                sessionStorage.removeItem(CHUNK_RELOAD_GUARD_KEY);
-                clearCachesAndReloadApp();
-              }}
-              className="btn-primary inline-flex"
-            >
-              <RefreshCw className="w-4 h-4" />
-              Reload Application
-            </button>
+            <div className="flex flex-wrap justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  this.setState({ hasError: false, errorMessage: '' });
+                }}
+                className="btn-secondary inline-flex"
+              >
+                Try Again
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  sessionStorage.removeItem(CHUNK_RELOAD_GUARD_KEY);
+                  clearCachesAndReloadApp();
+                }}
+                className="btn-primary inline-flex"
+              >
+                <RefreshCw className="w-4 h-4" />
+                Reload Application
+              </button>
+              <Link to="/login" className="btn-secondary inline-flex">
+                Sign In
+              </Link>
+            </div>
           </div>
         </div>
       );

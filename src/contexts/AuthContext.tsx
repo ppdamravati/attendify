@@ -1,10 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
-import { clearPrivateQueryCache } from '../lib/queryClient';
+import { clearPrivateQueryCache, invalidateAttendanceQueries } from '../lib/queryClient';
 import { registerFcmDeviceToken, subscribeForegroundFcmMessages, unregisterFcmDeviceToken } from '../lib/fcmClient';
 import { apiRequest, invalidateInflightGetRequests, setCsrfToken } from '../utils/apiClient';
 import {
+  CHUNK_RELOAD_GUARD_KEY,
   clearApplicationRuntimeCaches,
   clearSensitiveBrowserState,
   evaluatePasswordStrength,
@@ -12,6 +13,19 @@ import {
   PERSIST_SESSION_STORAGE_KEY,
   TAB_SESSION_STORAGE_KEY,
 } from '../utils/security';
+
+export function hasCompleteRoleContext(payload: {
+  profile?: Profile | null;
+  student?: Student | null;
+  teacher?: Teacher | null;
+}): boolean {
+  const prof = payload.profile;
+  if (!prof) return false;
+  if (prof.status !== 'active') return true;
+  if (prof.role === 'student') return Boolean(payload.student);
+  if (prof.role === 'teacher') return Boolean(payload.teacher);
+  return true;
+}
 
 const TAB_LIFECYCLE_CHANNEL = 'attendify-tab-lifecycle';
 const LOGOUT_SYNC_STORAGE_KEY = 'attendify-logout-broadcast';
@@ -137,6 +151,7 @@ interface AuthContextValue {
   parentLinks: ParentStudentLink[];
   settings: InstitutionSettings | null;
   loading: boolean;
+  authError: string | null;
   sessionExpired: boolean;
   mfaFactorIdRequired: string | null;
   emailChallengeRequired: EmailChallengeState | null;
@@ -226,6 +241,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [parentLinks, setParentLinks] = useState<ParentStudentLink[]>([]);
   const [settings, setSettings] = useState<InstitutionSettings | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState<boolean>(false);
   const [mfaFactorIdRequired, setMfaFactorIdRequired] = useState<string | null>(null);
   const [emailChallengeRequired, setEmailChallengeRequired] = useState<EmailChallengeState | null>(null);
@@ -324,9 +340,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const refreshAuthData = useCallback(async () => {
     setLoading(true);
+    setAuthError(null);
     try {
       // 1. Primary Attendify 5.0 Independent HttpOnly Cookie Session
       const res = await apiRequest<SessionPayload>('/api/auth/session', { method: 'GET' });
+      if (!res.ok) {
+        setAuthError(res.error ?? 'Unable to verify your session.');
+      }
       if (res.ok && res.data?.settings) {
         setSettings(res.data.settings);
       }
@@ -379,6 +399,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setTeacher(null);
       setStudent(null);
       setApplication(null);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to reach Attendify authentication service.');
     } finally {
       setLoading(false);
     }
@@ -386,6 +408,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     void refreshAuthData();
+    if (typeof window === 'undefined') return;
+    // Clear one-time chunk-reload guard after stable mount so future deployments recover cleanly once
+    const guardTimer = window.setTimeout(() => {
+      try {
+        sessionStorage.removeItem(CHUNK_RELOAD_GUARD_KEY);
+      } catch {
+        // Ignore storage errors
+      }
+    }, 5000);
+    return () => window.clearTimeout(guardTimer);
   }, [refreshAuthData]);
 
   useEffect(() => {
@@ -449,8 +481,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const startFcm = () => {
       void registerFcmDeviceToken(profile.id);
       void subscribeForegroundFcmMessages(() => {
-        // Refresh cached unread badge automatically on foreground FCM message
-        void refreshAuthData();
+        // Refresh cached unread/dashboard queries smoothly without unmounting the dashboard behind a global auth loader
+        invalidateAttendanceQueries();
       }).then((fn) => {
         unsubscribe = fn;
       });
@@ -548,9 +580,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return { error: null, emailChallengeRequired: ch };
     }
 
-    // Hydrate directly in 0ms when server returns profile context instead of an extra /session roundtrip
-    if (res.data?.profile) {
+    // Hydrate directly in 0ms ONLY when server returns complete profile + verified role entity
+    if (res.data?.profile && hasCompleteRoleContext(res.data)) {
       clearPrivateQueryCache();
+      setAuthError(null);
       applyServerSession({
         ...res.data,
         authenticated: res.data.profile.status === 'active',
@@ -575,11 +608,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return { error: res.error ?? 'Invalid verification code.' };
     }
     setMfaFactorIdRequired(null);
+    markCurrentTabSessionActive();
     invalidateInflightGetRequests();
-    if (res.data?.profile) {
+    if (res.data?.profile && hasCompleteRoleContext(res.data)) {
       clearPrivateQueryCache();
+      setAuthError(null);
       applyServerSession({ ...res.data, authenticated: true });
     } else {
+      clearPrivateQueryCache();
       await refreshAuthData();
     }
     return { error: null, role: res.data?.role };
@@ -594,11 +630,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return { error: res.error ?? 'Invalid or expired login code.' };
     }
     setEmailChallengeRequired(null);
+    markCurrentTabSessionActive();
     invalidateInflightGetRequests();
-    if (res.data?.profile) {
+    if (res.data?.profile && hasCompleteRoleContext(res.data)) {
       clearPrivateQueryCache();
+      setAuthError(null);
       applyServerSession({ ...res.data, authenticated: true });
     } else {
+      clearPrivateQueryCache();
       await refreshAuthData();
     }
     return { error: null, role: res.data?.role };
@@ -806,6 +845,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         parentLinks,
         settings,
         loading,
+        authError,
         sessionExpired,
         mfaFactorIdRequired,
         emailChallengeRequired,

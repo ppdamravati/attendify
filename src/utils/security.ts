@@ -219,9 +219,13 @@ export function clearSensitiveBrowserState(options?: { preserveTabFlag?: boolean
   try {
     if (options?.preserveTabFlag) {
       const tabActive = sessionStorage.getItem(TAB_SESSION_STORAGE_KEY);
+      const chunkGuard = sessionStorage.getItem(CHUNK_RELOAD_GUARD_KEY);
       sessionStorage.clear();
       if (tabActive) {
         sessionStorage.setItem(TAB_SESSION_STORAGE_KEY, tabActive);
+      }
+      if (chunkGuard) {
+        sessionStorage.setItem(CHUNK_RELOAD_GUARD_KEY, chunkGuard);
       }
     } else {
       sessionStorage.clear();
