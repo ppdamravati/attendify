@@ -46,6 +46,8 @@ function computeServerConfig() {
   const betterstackHeartbeatUrl = (process.env.BETTERSTACK_HEARTBEAT_URL || "").trim();
   const otpHmacSecret = process.env.OTP_HMAC_SECRET?.trim() ? Buffer.from(process.env.OTP_HMAC_SECRET.trim(), "utf8") : hkdfFallback("otp-hmac-v1");
   const sessionSecret = process.env.SESSION_SECRET?.trim() ? Buffer.from(process.env.SESSION_SECRET.trim(), "utf8") : hkdfFallback("session-hmac-v1");
+  const qrSigningSecret = process.env.QR_SIGNING_SECRET?.trim() ? Buffer.from(process.env.QR_SIGNING_SECRET.trim(), "utf8") : hkdfFallback("presence-guard-qr-v1");
+  const disablePresenceGuard = process.env.DISABLE_PRESENCE_GUARD === "true";
   const mfaEncryptionKey = process.env.MFA_ENCRYPTION_KEY?.trim() ? crypto.createHash("sha256").update(process.env.MFA_ENCRYPTION_KEY.trim()).digest() : hkdfFallback("mfa-aes256-v1");
   return {
     supabaseUrl,
@@ -69,6 +71,8 @@ function computeServerConfig() {
     betterstackHeartbeatUrl,
     otpHmacSecret,
     sessionSecret,
+    qrSigningSecret,
+    disablePresenceGuard,
     mfaEncryptionKey,
     statusReport: {
       hasSupabaseUrl: Boolean(supabaseUrl),
@@ -84,7 +88,9 @@ function computeServerConfig() {
       betterstackConfigured: Boolean(betterstackHeartbeatUrl),
       explicitOtpSecret: Boolean(process.env.OTP_HMAC_SECRET?.trim()),
       explicitSessionSecret: Boolean(process.env.SESSION_SECRET?.trim()),
-      explicitMfaKey: Boolean(process.env.MFA_ENCRYPTION_KEY?.trim())
+      explicitQrSecret: Boolean(process.env.QR_SIGNING_SECRET?.trim()),
+      explicitMfaKey: Boolean(process.env.MFA_ENCRYPTION_KEY?.trim()),
+      presenceGuardEnabled: !disablePresenceGuard
     }
   };
 }
@@ -1063,7 +1069,7 @@ function hasForbiddenSelectEmbedding(selectExpr, scope) {
 }
 
 // server/router.ts
-import crypto7 from "node:crypto";
+import crypto9 from "node:crypto";
 
 // server/lib/perf.ts
 var MAX_SAMPLES = 250;
@@ -1264,11 +1270,14 @@ async function verifyStudentTrustedDevice(params) {
       trusted: true,
       deviceId: cached.id,
       tokenHash,
-      expiresAtIso: new Date(cached.expiresAtMs).toISOString()
+      expiresAtIso: new Date(cached.expiresAtMs).toISOString(),
+      isAttendanceApproved: Boolean(cached.isAttendanceApproved)
     };
   }
   const db = getServerDb();
-  const { data: row } = await db.from("trusted_devices").select("id, user_id, device_label, user_agent_summary, expires_at, revoked_at, is_trusted").eq("token_hash", tokenHash).eq("user_id", params.userId).maybeSingle();
+  const { data: row } = await db.from("trusted_devices").select(
+    "id, user_id, device_label, user_agent_summary, expires_at, revoked_at, is_trusted, is_attendance_approved, attendance_device_revoked_at"
+  ).eq("token_hash", tokenHash).eq("user_id", params.userId).maybeSingle();
   if (!row) {
     return { trusted: false, reason: "not_found" };
   }
@@ -1283,6 +1292,7 @@ async function verifyStudentTrustedDevice(params) {
   if (storedFamily !== "Other" && currentFamily !== "Other" && storedFamily !== currentFamily) {
     return { trusted: false, reason: "browser_mismatch" };
   }
+  const isAttendanceApproved = Boolean(row.is_attendance_approved && !row.attendance_device_revoked_at);
   const remainingSec = Math.max(1, Math.min(300, Math.floor((expiresAtMs - nowMs) / 1e3)));
   await redisSetJson(
     cacheKey,
@@ -1290,7 +1300,8 @@ async function verifyStudentTrustedDevice(params) {
       id: row.id,
       userId: params.userId,
       browserFamily: storedFamily,
-      expiresAtMs
+      expiresAtMs,
+      isAttendanceApproved
     },
     remainingSec
   );
@@ -1298,7 +1309,8 @@ async function verifyStudentTrustedDevice(params) {
     trusted: true,
     deviceId: row.id,
     tokenHash,
-    expiresAtIso: new Date(expiresAtMs).toISOString()
+    expiresAtIso: new Date(expiresAtMs).toISOString(),
+    isAttendanceApproved
   };
 }
 async function issueOrRotateStudentTrustedDevice(params) {
@@ -1325,14 +1337,18 @@ async function issueOrRotateStudentTrustedDevice(params) {
       user_agent_summary: ua,
       last_ip_hash: ipHash,
       last_seen_at: nowIso
-    }).eq("id", params.existingDeviceId).eq("user_id", params.userId).select("id").maybeSingle();
+    }).eq("id", params.existingDeviceId).eq("user_id", params.userId).select("id, is_attendance_approved, attendance_device_revoked_at").maybeSingle();
+    const rotatedAttApproved = Boolean(
+      updated?.is_attendance_approved && !updated?.attendance_device_revoked_at
+    );
     await redisSetJson(
       trustedDeviceCacheKey(params.userId, newTokenHash),
       {
         id: updated?.id ?? params.existingDeviceId,
         userId: params.userId,
         browserFamily: family,
-        expiresAtMs: new Date(expiresAtIso).getTime()
+        expiresAtMs: new Date(expiresAtIso).getTime(),
+        isAttendanceApproved: rotatedAttApproved
       },
       Math.min(300, remainingSec)
     );
@@ -1354,14 +1370,18 @@ async function issueOrRotateStudentTrustedDevice(params) {
     revoked_at: null,
     revoked_reason: null
   }).select("id").maybeSingle();
+  const cacheEntry = null;
+  void cacheEntry;
   if (inserted?.id) {
+    const isAttApp = Boolean(inserted.is_attendance_approved);
     await redisSetJson(
       trustedDeviceCacheKey(params.userId, newTokenHash),
       {
         id: inserted.id,
         userId: params.userId,
         browserFamily: family,
-        expiresAtMs: new Date(expiresAtIso).getTime()
+        expiresAtMs: new Date(expiresAtIso).getTime(),
+        isAttendanceApproved: isAttApp
       },
       Math.min(300, remainingSec)
     );
@@ -1379,7 +1399,10 @@ async function forgetCurrentTrustedDevice(req, res, userId, reason = "User forgo
   let query = db.from("trusted_devices").update({
     is_trusted: false,
     revoked_at: (/* @__PURE__ */ new Date()).toISOString(),
-    revoked_reason: reason
+    revoked_reason: reason,
+    is_attendance_approved: false,
+    attendance_device_revoked_at: (/* @__PURE__ */ new Date()).toISOString(),
+    attendance_device_revoked_reason: reason
   }).eq("token_hash", tokenHash).is("revoked_at", null);
   if (userId) {
     query = query.eq("user_id", userId);
@@ -1404,7 +1427,10 @@ async function revokeTrustedDevicesForUser(userId, reason, exceptDeviceId) {
   let upd = db.from("trusted_devices").update({
     is_trusted: false,
     revoked_at: (/* @__PURE__ */ new Date()).toISOString(),
-    revoked_reason: reason
+    revoked_reason: reason,
+    is_attendance_approved: false,
+    attendance_device_revoked_at: (/* @__PURE__ */ new Date()).toISOString(),
+    attendance_device_revoked_reason: reason
   }).eq("user_id", userId).eq("is_trusted", true).is("revoked_at", null);
   if (exceptDeviceId) {
     upd = upd.neq("id", exceptDeviceId);
@@ -1429,7 +1455,10 @@ async function revokeTrustedDeviceById(req, res, userId, deviceId, reason = "Rem
     db.from("trusted_devices").update({
       is_trusted: false,
       revoked_at: (/* @__PURE__ */ new Date()).toISOString(),
-      revoked_reason: reason
+      revoked_reason: reason,
+      is_attendance_approved: false,
+      attendance_device_revoked_at: (/* @__PURE__ */ new Date()).toISOString(),
+      attendance_device_revoked_reason: reason
     }).eq("id", deviceId).eq("user_id", userId),
     target.token_hash ? redisDeleteKeys([trustedDeviceCacheKey(userId, target.token_hash)]) : Promise.resolve(0)
   ]);
@@ -1444,7 +1473,9 @@ async function listTrustedDevicesForUser(req, userId) {
   const currentHash = rawToken && rawToken.trim().length >= 20 ? hashToken(rawToken) : null;
   const db = getServerDb();
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const { data } = await db.from("trusted_devices").select("id, device_label, user_agent_summary, first_seen_at, last_seen_at, expires_at, token_hash").eq("user_id", userId).eq("is_trusted", true).is("revoked_at", null).not("token_hash", "is", null).gt("expires_at", nowIso).order("last_seen_at", { ascending: false });
+  const { data } = await db.from("trusted_devices").select(
+    "id, device_label, user_agent_summary, first_seen_at, last_seen_at, expires_at, token_hash, is_attendance_approved, attendance_approved_at, attendance_device_revoked_at"
+  ).eq("user_id", userId).eq("is_trusted", true).is("revoked_at", null).not("token_hash", "is", null).gt("expires_at", nowIso).order("last_seen_at", { ascending: false });
   return (data ?? []).map((row) => ({
     id: row.id,
     deviceLabel: row.device_label || parseUserAgentSummary(row.user_agent_summary || ""),
@@ -1452,8 +1483,104 @@ async function listTrustedDevicesForUser(req, userId) {
     firstSeenAt: row.first_seen_at,
     lastSeenAt: row.last_seen_at,
     expiresAt: row.expires_at,
-    isCurrent: Boolean(currentHash && row.token_hash && currentHash === row.token_hash)
+    isCurrent: Boolean(currentHash && row.token_hash && currentHash === row.token_hash),
+    isAttendanceApproved: Boolean(row.is_attendance_approved && !row.attendance_device_revoked_at),
+    attendanceApprovedAt: row.attendance_approved_at ?? null
   }));
+}
+async function verifyApprovedAttendanceDevice(params) {
+  const cookies = parseCookies(params.req);
+  const rawToken = cookies[TRUSTED_DEVICE_COOKIE_NAME];
+  if (!rawToken || rawToken.trim().length < 20) {
+    return {
+      approved: false,
+      code: "NO_DEVICE_COOKIE",
+      error: "No trusted device credential found in this browser. Sign in with Email OTP first."
+    };
+  }
+  const verified = await verifyStudentTrustedDevice({ req: params.req, userId: params.userId, ua: params.ua });
+  if (!verified.trusted) {
+    if (verified.reason === "not_found") {
+      const tokenHash = hashToken(rawToken);
+      const db = getServerDb();
+      const { data: foreign } = await db.from("trusted_devices").select("id, user_id").eq("token_hash", tokenHash).maybeSingle();
+      if (foreign && foreign.user_id !== params.userId) {
+        return {
+          approved: false,
+          code: "BOUND_TO_OTHER_STUDENT",
+          error: "This device credential is bound to another student account. Sign out cleanly and authenticate your own device."
+        };
+      }
+    }
+    if (verified.reason === "browser_mismatch") {
+      return {
+        approved: false,
+        code: "BROWSER_MISMATCH",
+        error: "Browser signature changed. Re-verify this device before marking attendance."
+      };
+    }
+    return {
+      approved: false,
+      code: "DEVICE_NOT_TRUSTED",
+      error: "This browser is not currently a verified trusted device."
+    };
+  }
+  if (!verified.isAttendanceApproved) {
+    return {
+      approved: false,
+      code: "ATTENDANCE_NOT_APPROVED",
+      deviceId: verified.deviceId,
+      error: "This browser is trusted for login, but not yet approved as your registered attendance device."
+    };
+  }
+  return { approved: true, deviceId: verified.deviceId, tokenHash: verified.tokenHash };
+}
+async function inspectAndRegisterAttendanceDevice(params) {
+  const verified = await verifyStudentTrustedDevice({ req: params.req, userId: params.userId, ua: params.ua });
+  if (!verified.trusted) {
+    return {
+      ok: false,
+      code: "DEVICE_NOT_TRUSTED",
+      error: "Verify this browser with Email OTP sign-in before registering it as an attendance device."
+    };
+  }
+  if (verified.isAttendanceApproved) {
+    return { ok: true, code: "ALREADY_APPROVED", deviceId: verified.deviceId };
+  }
+  const db = getServerDb();
+  if (params.deviceFingerprint && params.deviceFingerprint.trim().length >= 8) {
+    const devHash = sha256Hex(`dev:${params.deviceFingerprint.trim()}`);
+    const { data: conflict } = await db.from("trusted_devices").select("id, user_id").eq("device_hash", devHash).neq("user_id", params.userId).eq("is_trusted", true).eq("is_attendance_approved", true).is("revoked_at", null).is("attendance_device_revoked_at", null).maybeSingle();
+    if (conflict) {
+      return {
+        ok: false,
+        code: "BOUND_TO_OTHER_STUDENT",
+        error: "This device is already registered as an attendance device for another student. Request teacher or administrator approval to transfer it."
+      };
+    }
+  }
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const { count: currentApprovedCount } = await db.from("trusted_devices").select("id", { count: "exact", head: true }).eq("user_id", params.userId).eq("is_trusted", true).eq("is_attendance_approved", true).is("revoked_at", null).is("attendance_device_revoked_at", null).gt("expires_at", nowIso);
+  if ((currentApprovedCount ?? 0) >= Math.max(1, params.maxApprovedDevices)) {
+    return {
+      ok: false,
+      code: "APPROVAL_REQUIRED",
+      deviceId: verified.deviceId,
+      error: `Your account already has ${currentApprovedCount} approved attendance device(s) (limit: ${params.maxApprovedDevices}). Submit a device replacement request for teacher or admin approval.`
+    };
+  }
+  const { error: updErr } = await db.from("trusted_devices").update({
+    is_attendance_approved: true,
+    attendance_approved_at: nowIso,
+    attendance_approved_by: params.userId,
+    attendance_device_revoked_at: null,
+    attendance_device_revoked_reason: null
+  }).eq("id", verified.deviceId).eq("user_id", params.userId);
+  if (updErr) {
+    return { ok: false, code: "DEVICE_NOT_TRUSTED", error: "Unable to approve current device." };
+  }
+  await redisDeleteKeys([trustedDeviceCacheKey(params.userId, verified.tokenHash)]);
+  return { ok: true, code: "APPROVED", deviceId: verified.deviceId };
 }
 
 // server/services/otp.ts
@@ -4281,11 +4408,255 @@ async function handleAuthRoute(subPath, req, res) {
   return false;
 }
 
+// server/services/presenceGuard.ts
+import crypto5 from "node:crypto";
+var DEFAULT_QR_ROTATION_SECONDS = 5;
+var DEFAULT_CAMPUS_RADIUS_METERS = 100;
+var DEFAULT_MAX_LOCATION_ACCURACY_METERS = 100;
+var DEFAULT_LIVE_SESSION_MINUTES = 2;
+var DEFAULT_APPROVED_DEVICES_LIMIT = 1;
+function isPresenceGuardFeatureEnabled(settings) {
+  const cfg = getServerConfig();
+  if (cfg.disablePresenceGuard) return false;
+  if (settings && settings.enable_presence_guard === false) return false;
+  return true;
+}
+function buildCampusSnapshot(settings) {
+  const latRaw = settings?.campus_latitude;
+  const lngRaw = settings?.campus_longitude;
+  const lat = typeof latRaw === "number" && Number.isFinite(latRaw) ? latRaw : null;
+  const lng = typeof lngRaw === "number" && Number.isFinite(lngRaw) ? lngRaw : null;
+  return {
+    enable_presence_guard: settings?.enable_presence_guard !== false && !getServerConfig().disablePresenceGuard,
+    campus_name: String(settings?.campus_name || "Main Campus").trim().slice(0, 120) || "Main Campus",
+    latitude: lat,
+    longitude: lng,
+    radius_meters: Math.min(5e3, Math.max(20, Math.round(Number(settings?.campus_radius_meters ?? DEFAULT_CAMPUS_RADIUS_METERS)))),
+    geofencing_enabled: Boolean(settings?.geofencing_enabled),
+    max_accuracy_meters: Math.min(
+      1e3,
+      Math.max(10, Math.round(Number(settings?.max_location_accuracy_meters ?? DEFAULT_MAX_LOCATION_ACCURACY_METERS)))
+    ),
+    approved_devices_limit: Math.min(
+      5,
+      Math.max(1, Math.round(Number(settings?.approved_attendance_devices_limit ?? DEFAULT_APPROVED_DEVICES_LIMIT)))
+    ),
+    session_duration_minutes: Math.min(
+      60,
+      Math.max(1, Math.round(Number(settings?.live_attendance_session_minutes ?? DEFAULT_LIVE_SESSION_MINUTES)))
+    ),
+    rotation_seconds: DEFAULT_QR_ROTATION_SECONDS,
+    snapshotted_at: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function validateCoordinates(lat, lng) {
+  const nLat = typeof lat === "number" ? lat : Number(lat);
+  const nLng = typeof lng === "number" ? lng : Number(lng);
+  if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) {
+    return { ok: false, error: "Latitude and longitude must be valid numbers." };
+  }
+  if (nLat < -90 || nLat > 90) {
+    return { ok: false, error: "Latitude must be between -90 and 90 degrees." };
+  }
+  if (nLng < -180 || nLng > 180) {
+    return { ok: false, error: "Longitude must be between -180 and 180 degrees." };
+  }
+  return { ok: true, lat: nLat, lng: nLng };
+}
+function computeHaversineMeters(lat1, lng1, lat2, lng2) {
+  const R = 6371e3;
+  const toRad = (deg) => deg * Math.PI / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Math.round(R * c);
+}
+function getCurrentQrSlot(nowMs = Date.now(), rotationSeconds = DEFAULT_QR_ROTATION_SECONDS) {
+  const stepMs = Math.max(5, rotationSeconds) * 1e3;
+  return Math.floor(nowMs / stepMs);
+}
+function constantTimeStrEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  return crypto5.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+function signQrSlotToken(params) {
+  const rotSec = Math.max(5, params.rotationSeconds ?? DEFAULT_QR_ROTATION_SECONDS);
+  const { qrSigningSecret } = getServerConfig();
+  const expSec = (params.slot + 1) * rotSec;
+  const nonce = crypto5.createHmac("sha256", qrSigningSecret).update(`nonce:v1:${params.sessionId}:${params.slot}:${params.secretSalt}`).digest("hex").slice(0, 12);
+  const sig = crypto5.createHmac("sha256", qrSigningSecret).update(`pgqr:v1:${params.sessionId}:${params.slot}:${expSec}:${nonce}:${params.secretSalt}`).digest("base64url").slice(0, 22);
+  return {
+    token: `PG1.${params.sessionId}.${params.slot}.${expSec}.${nonce}.${sig}`,
+    slot: params.slot,
+    validFromMs: params.slot * rotSec * 1e3,
+    validUntilMs: expSec * 1e3
+  };
+}
+function generateQrSlotBatch(params) {
+  const serverNowMs = params.nowMs ?? Date.now();
+  const rotSec = Math.max(5, params.rotationSeconds ?? DEFAULT_QR_ROTATION_SECONDS);
+  const currentSlot = getCurrentQrSlot(serverNowMs, rotSec);
+  const total = Math.min(12, Math.max(1, params.count ?? 6));
+  const slots = [];
+  for (let i = 0; i < total; i += 1) {
+    slots.push(
+      signQrSlotToken({
+        sessionId: params.sessionId,
+        secretSalt: params.secretSalt,
+        slot: currentSlot + i,
+        rotationSeconds: rotSec
+      })
+    );
+  }
+  return { serverNowMs, rotationSeconds: rotSec, currentSlot, slots };
+}
+function extractPresenceQrToken(rawInput) {
+  const trimmed = String(rawInput ?? "").trim();
+  if (!trimmed) return "";
+  if (trimmed.includes("pg=") || trimmed.includes("token=")) {
+    try {
+      const parsed = new URL(trimmed.startsWith("http") ? trimmed : `https://attendify.local/?${trimmed.split("?").pop()}`);
+      const pg = parsed.searchParams.get("pg") || parsed.searchParams.get("token");
+      if (pg) return pg.trim();
+    } catch {
+      const m = trimmed.match(/[?&]?(?:pg|token)=([^&#\s]+)/i);
+      if (m?.[1]) return decodeURIComponent(m[1]).trim();
+    }
+  }
+  return trimmed;
+}
+function verifyQrSlotToken(params) {
+  const clean = extractPresenceQrToken(params.rawToken);
+  const parts = clean.split(".");
+  if (parts.length !== 6 || parts[0] !== "PG1") {
+    return { ok: false, code: "QR_INVALID_FORMAT", slot: null, error: "Unrecognized QR token format. Scan the live projector QR code." };
+  }
+  const [, sid, slotStr, expStr, nonce, sig] = parts;
+  if (sid !== params.expectedSessionId) {
+    return { ok: false, code: "QR_SCOPE_MISMATCH", slot: null, error: "This QR code belongs to a different lecture session." };
+  }
+  const slot = Number(slotStr);
+  const expSec = Number(expStr);
+  if (!Number.isInteger(slot) || slot < 0 || !Number.isInteger(expSec) || expSec <= 0) {
+    return { ok: false, code: "QR_TAMPERED", slot: null, error: "Malformed QR challenge window." };
+  }
+  const rotSec = Math.max(5, params.rotationSeconds ?? DEFAULT_QR_ROTATION_SECONDS);
+  if (expSec !== (slot + 1) * rotSec) {
+    return { ok: false, code: "QR_TAMPERED", slot, error: "QR window binding mismatch." };
+  }
+  const { qrSigningSecret } = getServerConfig();
+  const expectedNonce = crypto5.createHmac("sha256", qrSigningSecret).update(`nonce:v1:${sid}:${slot}:${params.secretSalt}`).digest("hex").slice(0, 12);
+  const expectedSig = crypto5.createHmac("sha256", qrSigningSecret).update(`pgqr:v1:${sid}:${slot}:${expSec}:${expectedNonce}:${params.secretSalt}`).digest("base64url").slice(0, 22);
+  if (!constantTimeStrEqual(nonce, expectedNonce) || !constantTimeStrEqual(sig, expectedSig)) {
+    return { ok: false, code: "QR_TAMPERED", slot, error: "Invalid cryptographic QR signature." };
+  }
+  const nowMs = params.nowMs ?? Date.now();
+  const currentSlot = getCurrentQrSlot(nowMs, rotSec);
+  if (slot > currentSlot) {
+    return { ok: false, code: "QR_FUTURE_DATED", slot, error: "QR challenge timestamp is ahead of server clock." };
+  }
+  if (slot < currentSlot || nowMs >= expSec * 1e3) {
+    return {
+      ok: false,
+      code: "QR_EXPIRED",
+      slot,
+      error: "This 5-second QR code expired before check-in completed. Keep your camera aimed at the projector for the next code."
+    };
+  }
+  return { ok: true, slot, expSec };
+}
+function issueAttemptChallenge(params) {
+  const { qrSigningSecret } = getServerConfig();
+  const iat = params.nowMs ?? Date.now();
+  const payload = {
+    v: 1,
+    uid: params.userId,
+    sid: params.studentId,
+    qid: params.sessionId,
+    devId: params.deviceId,
+    iat,
+    exp: iat + (params.ttlMs ?? 12e4)
+  };
+  const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = crypto5.createHmac("sha256", qrSigningSecret).update(`pg_attempt:v1:${body}`).digest("base64url");
+  return `${body}.${sig}`;
+}
+function verifyAttemptChallenge(params) {
+  const raw = String(params.token ?? "").trim();
+  const dot = raw.indexOf(".");
+  if (dot <= 10) {
+    return { ok: false, error: "Missing or malformed attendance verification challenge. Tap Scan QR again." };
+  }
+  const body = raw.slice(0, dot);
+  const sig = raw.slice(dot + 1);
+  const { qrSigningSecret } = getServerConfig();
+  const expectedSig = crypto5.createHmac("sha256", qrSigningSecret).update(`pg_attempt:v1:${body}`).digest("base64url");
+  if (!constantTimeStrEqual(sig, expectedSig)) {
+    return { ok: false, error: "Invalid attendance attempt challenge signature." };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+  } catch {
+    return { ok: false, error: "Malformed attendance challenge payload." };
+  }
+  const nowMs = params.nowMs ?? Date.now();
+  if (parsed.v !== 1 || parsed.uid !== params.userId || parsed.sid !== params.studentId || parsed.qid !== params.sessionId || parsed.devId !== params.deviceId) {
+    return { ok: false, error: "Attendance verification challenge scope mismatch. Refresh and retry." };
+  }
+  if (parsed.iat > nowMs + 5e3) {
+    return { ok: false, error: "Attendance challenge timestamp invalid." };
+  }
+  if (parsed.exp < nowMs) {
+    return { ok: false, error: "Location verification window expired. Re-verify location before scanning." };
+  }
+  return { ok: true, payload: parsed };
+}
+function activeDivisionCacheKey(divisionId) {
+  return `${getRedisKeyPrefix()}:pg:active:${divisionId}`;
+}
+async function invalidateLiveSessionDivisionCache(divisionId) {
+  await redisDeleteKeys([activeDivisionCacheKey(divisionId)]);
+}
+async function getCachedActiveLiveSessionsByDivision(divisionId, fetcher) {
+  const key = activeDivisionCacheKey(divisionId);
+  const hit = await redisGetJson(key);
+  if (hit !== null) {
+    return { data: hit, cacheHit: true };
+  }
+  const fresh = await fetcher();
+  await redisSetJson(key, fresh, 20);
+  return { data: fresh, cacheHit: false };
+}
+async function recordPresenceAttempt(params) {
+  try {
+    const db = getServerDb();
+    await db.from("presence_guard_attempts").insert({
+      qr_token_id: params.qrTokenId,
+      student_id: params.studentId,
+      trusted_device_id: params.trustedDeviceId ?? null,
+      verification_outcome: params.outcome,
+      failure_code: params.failureCode ?? null,
+      failure_reason: params.failureReason ?? null,
+      distance_meters: typeof params.distanceMeters === "number" ? Math.round(params.distanceMeters) : null,
+      reported_accuracy_meters: typeof params.reportedAccuracyMeters === "number" ? Math.round(params.reportedAccuracyMeters) : null,
+      within_geofence: params.withinGeofence ?? null,
+      device_verified: params.deviceVerified,
+      qr_window_slot: typeof params.qrWindowSlot === "number" ? params.qrWindowSlot : null,
+      resolved_by: params.resolvedBy ?? null,
+      resolution_reason: params.resolutionReason ?? null
+    });
+  } catch (err) {
+    console.error("[presence-guard-attempt-log-error]", err instanceof Error ? err.message : err);
+  }
+}
+
 // server/services/qstash.ts
 import { Client as QStashClient, Receiver as QStashReceiver } from "@upstash/qstash";
 
 // server/services/fcm.ts
-import crypto5 from "node:crypto";
+import crypto6 from "node:crypto";
 var accessTokenCache = null;
 function base64UrlEncode(input) {
   return Buffer.from(input).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -4312,7 +4683,7 @@ async function getFirebaseAccessToken() {
     })
   );
   const unsignedJwt = `${header}.${claim}`;
-  const signer = crypto5.createSign("RSA-SHA256");
+  const signer = crypto6.createSign("RSA-SHA256");
   signer.update(unsignedJwt);
   signer.end();
   const signature = base64UrlEncode(signer.sign(cfg.firebasePrivateKey));
@@ -5231,6 +5602,127 @@ async function handleAdminRoute(subPath, req, res) {
     sendJson(res, 200, result);
     return true;
   }
+  if (subPath === "/campus-security" && req.method === "GET") {
+    const admin = await requireVerifiedAdmin(req, res, { requireMfa: true });
+    if (!admin) return true;
+    const [settings, devReqRes] = await Promise.all([
+      getInstitutionSettingsWithRedis(),
+      db.from("attendance_device_requests").select("*, student:students(id, full_name, roll_number, prn_number)").order("created_at", { ascending: false }).limit(40)
+    ]);
+    sendJson(res, 200, {
+      ok: true,
+      campusSecurity: {
+        enable_presence_guard: settings?.enable_presence_guard !== false,
+        campus_name: String(settings?.campus_name ?? "Main Campus"),
+        campus_latitude: typeof settings?.campus_latitude === "number" ? settings.campus_latitude : null,
+        campus_longitude: typeof settings?.campus_longitude === "number" ? settings.campus_longitude : null,
+        campus_radius_meters: Number(settings?.campus_radius_meters ?? 100),
+        geofencing_enabled: Boolean(settings?.geofencing_enabled),
+        max_location_accuracy_meters: Number(settings?.max_location_accuracy_meters ?? 100),
+        approved_attendance_devices_limit: Number(settings?.approved_attendance_devices_limit ?? 1),
+        live_attendance_session_minutes: Number(settings?.live_attendance_session_minutes ?? 2)
+      },
+      deviceRequests: devReqRes.data ?? [],
+      disablePresenceGuardEnv: cfg.disablePresenceGuard
+    });
+    return true;
+  }
+  if (subPath === "/campus-security" && req.method === "POST") {
+    const admin = await requireVerifiedAdmin(req, res, { requireCsrf: true, requireMfa: true });
+    if (!admin) return true;
+    const body = await readJsonBody(req);
+    const campusName = String(body.campus_name ?? "Main Campus").trim().slice(0, 120);
+    const geofencingEnabled = Boolean(body.geofencing_enabled);
+    const enablePresenceGuard = body.enable_presence_guard !== false;
+    const radiusMeters = Math.round(Number(body.campus_radius_meters ?? 100));
+    const maxAccuracyMeters = Math.round(Number(body.max_location_accuracy_meters ?? 100));
+    const approvedDevicesLimit = Math.round(Number(body.approved_attendance_devices_limit ?? 1));
+    const sessionMinutes = Math.round(Number(body.live_attendance_session_minutes ?? 2));
+    if (!campusName || campusName.length < 2) {
+      return sendJson(res, 400, { error: "Campus name must be at least 2 characters." }), true;
+    }
+    if (!Number.isFinite(radiusMeters) || radiusMeters < 20 || radiusMeters > 5e3) {
+      return sendJson(res, 400, { error: "Attendance radius must be between 20 and 5000 metres." }), true;
+    }
+    if (!Number.isFinite(maxAccuracyMeters) || maxAccuracyMeters < 10 || maxAccuracyMeters > 1e3) {
+      return sendJson(res, 400, { error: "Maximum acceptable location accuracy must be between 10 and 1000 metres." }), true;
+    }
+    if (!Number.isFinite(approvedDevicesLimit) || approvedDevicesLimit < 1 || approvedDevicesLimit > 5) {
+      return sendJson(res, 400, { error: "Approved attendance devices per student must be between 1 and 5." }), true;
+    }
+    if (!Number.isFinite(sessionMinutes) || sessionMinutes < 1 || sessionMinutes > 60) {
+      return sendJson(res, 400, { error: "Attendance session duration must be between 1 and 60 minutes." }), true;
+    }
+    let campusLat = null;
+    let campusLng = null;
+    const hasCoords = body.campus_latitude !== null && body.campus_latitude !== void 0 && body.campus_latitude !== "" && body.campus_longitude !== null && body.campus_longitude !== void 0 && body.campus_longitude !== "";
+    if (hasCoords) {
+      const coordCheck = validateCoordinates(body.campus_latitude, body.campus_longitude);
+      if (!coordCheck.ok) {
+        return sendJson(res, 400, { error: coordCheck.error }), true;
+      }
+      campusLat = coordCheck.lat;
+      campusLng = coordCheck.lng;
+    } else if (geofencingEnabled) {
+      return sendJson(res, 400, { error: "Valid campus latitude and longitude are required when geofencing is enabled." }), true;
+    }
+    const { data: currentSettings } = await db.from("institution_settings").select("*").limit(1).maybeSingle();
+    if (!currentSettings?.id) {
+      return sendJson(res, 404, { error: "Institution settings row not found." }), true;
+    }
+    const beforeConfig = {
+      enable_presence_guard: currentSettings.enable_presence_guard ?? true,
+      campus_name: currentSettings.campus_name ?? "Main Campus",
+      campus_latitude: currentSettings.campus_latitude ?? null,
+      campus_longitude: currentSettings.campus_longitude ?? null,
+      campus_radius_meters: currentSettings.campus_radius_meters ?? 100,
+      geofencing_enabled: currentSettings.geofencing_enabled ?? false,
+      max_location_accuracy_meters: currentSettings.max_location_accuracy_meters ?? 100,
+      approved_attendance_devices_limit: currentSettings.approved_attendance_devices_limit ?? 1,
+      live_attendance_session_minutes: currentSettings.live_attendance_session_minutes ?? 2
+    };
+    const afterConfig = {
+      enable_presence_guard: enablePresenceGuard,
+      campus_name: campusName,
+      campus_latitude: campusLat,
+      campus_longitude: campusLng,
+      campus_radius_meters: radiusMeters,
+      geofencing_enabled: geofencingEnabled,
+      max_location_accuracy_meters: maxAccuracyMeters,
+      approved_attendance_devices_limit: approvedDevicesLimit,
+      live_attendance_session_minutes: sessionMinutes
+    };
+    const { error: updErr } = await db.from("institution_settings").update(afterConfig).eq("id", currentSettings.id);
+    if (updErr) {
+      return sendJson(res, 500, { error: updErr.message || "Failed to update campus security settings." }), true;
+    }
+    invalidateInstitutionSettingsCache();
+    await Promise.all([
+      invalidateInstitutionSettingsRedisCache(),
+      logSecurityEvent({
+        actorId: admin.userId,
+        actorEmail: admin.email,
+        actorRole: "admin",
+        eventType: "CAMPUS_SECURITY_UPDATED",
+        severity: "warning",
+        targetResource: String(currentSettings.id),
+        aalLevel: admin.aalLevel,
+        ipHash,
+        userAgent: ua,
+        metadata: { before: beforeConfig, after: afterConfig, changedAt: (/* @__PURE__ */ new Date()).toISOString() }
+      }),
+      db.from("activity_logs").insert({
+        actor_id: admin.userId,
+        actor_role: "admin",
+        action: "CAMPUS_SECURITY_UPDATED",
+        entity_type: "institution_settings",
+        entity_id: currentSettings.id,
+        metadata: { before: beforeConfig, after: afterConfig }
+      })
+    ]);
+    sendJson(res, 200, { ok: true, campusSecurity: afterConfig });
+    return true;
+  }
   return false;
 }
 
@@ -5896,137 +6388,156 @@ async function handleDataRoute(subPath, req, res) {
 }
 
 // server/services/rpcBridge.ts
-import crypto6 from "node:crypto";
+import crypto7 from "node:crypto";
 function sendRpcError(res, status, message, code = "P0001") {
   sendJson(res, status, { message, error: message, code });
   return true;
 }
+async function executeSubmitAttendanceAtomic(params) {
+  const { payload, session } = params;
+  const db = getServerDb();
+  const pSubjectId = String(payload.p_subject_id ?? "");
+  const pDivisionId = String(payload.p_division_id ?? "");
+  const pAcademicYearId = String(payload.p_academic_year_id ?? "");
+  const pSemesterId = String(payload.p_semester_id ?? "");
+  const pSessionDate = String(payload.p_session_date ?? "");
+  const pTimeSlotId = String(payload.p_time_slot_id ?? "");
+  const pLectureType = String(payload.p_lecture_type ?? "Theory");
+  const pTopicCovered = payload.p_topic_covered ? String(payload.p_topic_covered).trim() : null;
+  const pBatchId = payload.p_batch_id ? String(payload.p_batch_id) : null;
+  const pRecords = Array.isArray(payload.p_records) ? payload.p_records : [];
+  if (!pSubjectId || !pDivisionId || !pAcademicYearId || !pSemesterId || !pSessionDate || !pTimeSlotId) {
+    return { ok: false, status: 400, message: "Missing required session details.", code: "P0001" };
+  }
+  if (pRecords.length === 0) {
+    return { ok: false, status: 400, message: "Attendance records cannot be empty", code: "P0001" };
+  }
+  let teacherId = null;
+  if (session.role === "teacher") {
+    const { data: tRow } = await db.from("teachers").select("id, approval_status, is_active").eq("profile_id", session.userId).maybeSingle();
+    if (!tRow || tRow.approval_status !== "approved" || !tRow.is_active) {
+      return { ok: false, status: 403, message: "Only approved active teachers can submit attendance", code: "P0001" };
+    }
+    teacherId = tRow.id;
+    const { data: assign } = await db.from("teacher_subject_assignments").select("id").eq("teacher_id", teacherId).eq("subject_id", pSubjectId).eq("division_id", pDivisionId).eq("academic_year_id", pAcademicYearId).eq("semester_id", pSemesterId).maybeSingle();
+    if (!assign) {
+      return { ok: false, status: 403, message: "You are not assigned to this subject and division", code: "P0001" };
+    }
+  } else if (session.role !== "admin") {
+    return { ok: false, status: 403, message: "Only approved active teachers can submit attendance", code: "P0001" };
+  } else {
+    const { data: tRow } = await db.from("teacher_subject_assignments").select("teacher_id").eq("subject_id", pSubjectId).eq("division_id", pDivisionId).limit(1).maybeSingle();
+    teacherId = tRow?.teacher_id ?? null;
+    if (!teacherId) {
+      return { ok: false, status: 400, message: "No teacher assignment found for target subject and division", code: "P0001" };
+    }
+  }
+  const studentIds = pRecords.map((r) => String(r.student_id ?? "")).filter(Boolean);
+  const { data: approvedLeaves } = await db.from("leave_applications").select("student_id").in("student_id", studentIds).eq("status", "approved").lte("start_date", pSessionDate).gte("end_date", pSessionDate);
+  const approvedLeaveSet = new Set((approvedLeaves ?? []).map((l) => l.student_id));
+  for (const r of pRecords) {
+    const st = String(r.status ?? "");
+    if (!["present", "absent", "late", "approved_leave"].includes(st)) {
+      return { ok: false, status: 400, message: `Invalid attendance status: ${st}`, code: "P0001" };
+    }
+  }
+  const { data: sessRow, error: sessErr } = await db.from("attendance_sessions").insert({
+    teacher_id: teacherId,
+    subject_id: pSubjectId,
+    division_id: pDivisionId,
+    batch_id: pBatchId || null,
+    academic_year_id: pAcademicYearId,
+    semester_id: pSemesterId,
+    session_date: pSessionDate,
+    time_slot_id: pTimeSlotId,
+    lecture_type: pLectureType,
+    topic_covered: pTopicCovered || null,
+    submission_status: "submitted"
+  }).select("id").single();
+  if (sessErr || !sessRow) {
+    const code = sessErr?.code === "23505" ? "23505" : "P0001";
+    return {
+      ok: false,
+      status: code === "23505" ? 409 : 400,
+      message: sessErr?.message ?? "Failed to create attendance session.",
+      code
+    };
+  }
+  const insertRows = pRecords.map((r) => {
+    const sid = String(r.student_id);
+    const hasApprovedLeave = approvedLeaveSet.has(sid);
+    const rawStatus = String(r.status);
+    const rawRemark = r.remarks ? String(r.remarks).trim() : null;
+    return {
+      session_id: sessRow.id,
+      student_id: sid,
+      status: hasApprovedLeave ? "approved_leave" : rawStatus,
+      remarks: hasApprovedLeave ? rawRemark || "Auto-marked from approved leave" : rawRemark
+    };
+  });
+  const { error: recErr } = await db.from("attendance_records").insert(insertRows);
+  if (recErr) {
+    await db.from("attendance_sessions").delete().eq("id", sessRow.id);
+    return {
+      ok: false,
+      status: recErr.code === "23505" ? 409 : 400,
+      message: recErr.message,
+      code: recErr.code ?? "P0001"
+    };
+  }
+  const [subRes, stuRes] = await Promise.all([
+    db.from("subjects").select("name").eq("id", pSubjectId).maybeSingle(),
+    db.from("students").select("id, profile_id").in("id", studentIds),
+    teacherId ? db.from("attendance_drafts").delete().eq("teacher_id", teacherId).eq("subject_id", pSubjectId).eq("division_id", pDivisionId).eq("session_date", pSessionDate).eq("time_slot_id", pTimeSlotId) : Promise.resolve()
+  ]);
+  const subjectName = subRes.data?.name ?? "Subject";
+  const stuProfileMap = new Map((stuRes.data ?? []).map((s) => [s.id, s.profile_id]));
+  const notifRows = insertRows.filter((r) => Boolean(stuProfileMap.get(r.student_id))).map((r) => ({
+    user_id: stuProfileMap.get(r.student_id),
+    title: r.status === "absent" ? `Marked Absent \u2014 ${subjectName}` : `Attendance Recorded \u2014 ${subjectName}`,
+    message: `Your attendance on ${pSessionDate} was marked as ${r.status.replace("_", " ").toUpperCase()}.`,
+    category: r.status === "absent" ? "shortage" : "attendance",
+    link: "/student/history"
+  }));
+  await Promise.all([
+    notifRows.length > 0 ? db.from("notifications").insert(notifRows) : Promise.resolve(),
+    db.from("activity_logs").insert({
+      actor_id: session.userId,
+      actor_role: session.role,
+      action: "ATTENDANCE_SUBMITTED",
+      entity_type: "attendance_session",
+      entity_id: sessRow.id,
+      metadata: { subject_id: pSubjectId, division_id: pDivisionId, batch_id: pBatchId, session_date: pSessionDate }
+    }),
+    invalidateAttendanceMutationCaches({ studentIds, teacherId }),
+    ...notifRows.map((n) => invalidateNotificationUnreadCache(n.user_id)),
+    notifRows.length > 0 ? enqueueBackgroundJob({
+      jobType: "attendance_submitted_batch",
+      idempotencyKey: `att_push:${sessRow.id}`,
+      channel: "push",
+      payload: {
+        userIds: notifRows.map((n) => n.user_id),
+        title: "Attendance Updated",
+        body: `Classroom attendance recorded for ${pSessionDate}. Open Attendify to review.`,
+        category: "attendance",
+        link: "/student/history",
+        preferenceKey: "attendance_updates"
+      }
+    }) : Promise.resolve()
+  ]);
+  return { ok: true, sessionId: sessRow.id };
+}
 async function handleGatewayRpc(rpcName, payload, session, res) {
   const db = getServerDb();
   if (rpcName === "submit_attendance_atomic") {
-    const pSubjectId = String(payload.p_subject_id ?? "");
-    const pDivisionId = String(payload.p_division_id ?? "");
-    const pAcademicYearId = String(payload.p_academic_year_id ?? "");
-    const pSemesterId = String(payload.p_semester_id ?? "");
-    const pSessionDate = String(payload.p_session_date ?? "");
-    const pTimeSlotId = String(payload.p_time_slot_id ?? "");
-    const pLectureType = String(payload.p_lecture_type ?? "Theory");
-    const pTopicCovered = payload.p_topic_covered ? String(payload.p_topic_covered).trim() : null;
-    const pBatchId = payload.p_batch_id ? String(payload.p_batch_id) : null;
-    const pRecords = Array.isArray(payload.p_records) ? payload.p_records : [];
-    if (!pSubjectId || !pDivisionId || !pAcademicYearId || !pSemesterId || !pSessionDate || !pTimeSlotId) {
-      return sendRpcError(res, 400, "Missing required session details.");
+    const result = await executeSubmitAttendanceAtomic({ payload, session });
+    if (!result.ok) {
+      return sendRpcError(res, result.status, result.message, result.code);
     }
-    if (pRecords.length === 0) {
-      return sendRpcError(res, 400, "Attendance records cannot be empty");
-    }
-    let teacherId = null;
-    if (session.role === "teacher") {
-      const { data: tRow } = await db.from("teachers").select("id, approval_status, is_active").eq("profile_id", session.userId).maybeSingle();
-      if (!tRow || tRow.approval_status !== "approved" || !tRow.is_active) {
-        return sendRpcError(res, 403, "Only approved active teachers can submit attendance");
-      }
-      teacherId = tRow.id;
-      const { data: assign } = await db.from("teacher_subject_assignments").select("id").eq("teacher_id", teacherId).eq("subject_id", pSubjectId).eq("division_id", pDivisionId).eq("academic_year_id", pAcademicYearId).eq("semester_id", pSemesterId).maybeSingle();
-      if (!assign) {
-        return sendRpcError(res, 403, "You are not assigned to this subject and division");
-      }
-    } else if (session.role !== "admin") {
-      return sendRpcError(res, 403, "Only approved active teachers can submit attendance");
-    } else {
-      const { data: tRow } = await db.from("teacher_subject_assignments").select("teacher_id").eq("subject_id", pSubjectId).eq("division_id", pDivisionId).limit(1).maybeSingle();
-      teacherId = tRow?.teacher_id ?? null;
-      if (!teacherId) {
-        return sendRpcError(res, 400, "No teacher assignment found for target subject and division");
-      }
-    }
-    const studentIds = pRecords.map((r) => String(r.student_id ?? "")).filter(Boolean);
-    const { data: approvedLeaves } = await db.from("leave_applications").select("student_id").in("student_id", studentIds).eq("status", "approved").lte("start_date", pSessionDate).gte("end_date", pSessionDate);
-    const approvedLeaveSet = new Set((approvedLeaves ?? []).map((l) => l.student_id));
-    for (const r of pRecords) {
-      const st = String(r.status ?? "");
-      if (!["present", "absent", "late", "approved_leave"].includes(st)) {
-        return sendRpcError(res, 400, `Invalid attendance status: ${st}`);
-      }
-    }
-    const { data: sessRow, error: sessErr } = await db.from("attendance_sessions").insert({
-      teacher_id: teacherId,
-      subject_id: pSubjectId,
-      division_id: pDivisionId,
-      batch_id: pBatchId || null,
-      academic_year_id: pAcademicYearId,
-      semester_id: pSemesterId,
-      session_date: pSessionDate,
-      time_slot_id: pTimeSlotId,
-      lecture_type: pLectureType,
-      topic_covered: pTopicCovered || null,
-      submission_status: "submitted"
-    }).select("id").single();
-    if (sessErr || !sessRow) {
-      const code = sessErr?.code === "23505" ? "23505" : "P0001";
-      return sendRpcError(res, code === "23505" ? 409 : 400, sessErr?.message ?? "Failed to create attendance session.", code);
-    }
-    const insertRows = pRecords.map((r) => {
-      const sid = String(r.student_id);
-      const hasApprovedLeave = approvedLeaveSet.has(sid);
-      const rawStatus = String(r.status);
-      const rawRemark = r.remarks ? String(r.remarks).trim() : null;
-      return {
-        session_id: sessRow.id,
-        student_id: sid,
-        status: hasApprovedLeave ? "approved_leave" : rawStatus,
-        remarks: hasApprovedLeave ? rawRemark || "Auto-marked from approved leave" : rawRemark
-      };
-    });
-    const { error: recErr } = await db.from("attendance_records").insert(insertRows);
-    if (recErr) {
-      await db.from("attendance_sessions").delete().eq("id", sessRow.id);
-      return sendRpcError(res, recErr.code === "23505" ? 409 : 400, recErr.message, recErr.code ?? "P0001");
-    }
-    const [subRes, stuRes] = await Promise.all([
-      db.from("subjects").select("name").eq("id", pSubjectId).maybeSingle(),
-      db.from("students").select("id, profile_id").in("id", studentIds),
-      teacherId ? db.from("attendance_drafts").delete().eq("teacher_id", teacherId).eq("subject_id", pSubjectId).eq("division_id", pDivisionId).eq("session_date", pSessionDate).eq("time_slot_id", pTimeSlotId) : Promise.resolve()
-    ]);
-    const subjectName = subRes.data?.name ?? "Subject";
-    const stuProfileMap = new Map((stuRes.data ?? []).map((s) => [s.id, s.profile_id]));
-    const notifRows = insertRows.filter((r) => Boolean(stuProfileMap.get(r.student_id))).map((r) => ({
-      user_id: stuProfileMap.get(r.student_id),
-      title: r.status === "absent" ? `Marked Absent \u2014 ${subjectName}` : `Attendance Recorded \u2014 ${subjectName}`,
-      message: `Your attendance on ${pSessionDate} was marked as ${r.status.replace("_", " ").toUpperCase()}.`,
-      category: r.status === "absent" ? "shortage" : "attendance",
-      link: "/student/history"
-    }));
-    await Promise.all([
-      notifRows.length > 0 ? db.from("notifications").insert(notifRows) : Promise.resolve(),
-      db.from("activity_logs").insert({
-        actor_id: session.userId,
-        actor_role: session.role,
-        action: "ATTENDANCE_SUBMITTED",
-        entity_type: "attendance_session",
-        entity_id: sessRow.id,
-        metadata: { subject_id: pSubjectId, division_id: pDivisionId, batch_id: pBatchId, session_date: pSessionDate }
-      }),
-      invalidateAttendanceMutationCaches({ studentIds, teacherId }),
-      ...notifRows.map((n) => invalidateNotificationUnreadCache(n.user_id)),
-      notifRows.length > 0 ? enqueueBackgroundJob({
-        jobType: "attendance_submitted_batch",
-        idempotencyKey: `att_push:${sessRow.id}`,
-        channel: "push",
-        payload: {
-          userIds: notifRows.map((n) => n.user_id),
-          title: "Attendance Updated",
-          body: `Classroom attendance recorded for ${pSessionDate}. Open Attendify to review.`,
-          category: "attendance",
-          link: "/student/history",
-          preferenceKey: "attendance_updates"
-        }
-      }) : Promise.resolve()
-    ]);
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");
     res.setHeader("Cache-Control", "no-store");
-    res.end(JSON.stringify(sessRow.id));
+    res.end(JSON.stringify(result.sessionId));
     return true;
   }
   if (rpcName === "update_session_attendance_within_window") {
@@ -6393,6 +6904,13 @@ async function handleGatewayRpc(rpcName, payload, session, res) {
     if (!st) return sendRpcError(res, 403, "Only verified active students can check in via QR");
     const { data: qr } = await db.from("qr_attendance_tokens").select("*, subject:subjects(code, name)").or(`token_code.eq.${cleanCode},short_pin.eq.${cleanCode}`).eq("is_active", true).is("finalized_session_id", null).gt("expires_at", (/* @__PURE__ */ new Date()).toISOString()).order("created_at", { ascending: false }).limit(1).maybeSingle();
     if (!qr) return sendRpcError(res, 400, "QR code or PIN is invalid or has expired");
+    if (qr.session_mode === "presence_guard") {
+      return sendRpcError(
+        res,
+        403,
+        "This lecture uses PresenceGuard Live verification (approved device, campus boundary, and 5-second rotating QR). Use the live scanner instead."
+      );
+    }
     if (qr.division_id !== st.division_id) {
       return sendRpcError(res, 403, "You are not enrolled in the target division for this lecture");
     }
@@ -6437,7 +6955,7 @@ async function handleGatewayRpc(rpcName, payload, session, res) {
       return sendRpcError(res, 400, `Payment amount must be between 0.01 and outstanding balance (${due})`);
     }
     const ymd = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10).replace(/-/g, "");
-    const receipt = `RCPT-${ymd}-${crypto6.randomBytes(3).toString("hex").toUpperCase()}`;
+    const receipt = `RCPT-${ymd}-${crypto7.randomBytes(3).toString("hex").toUpperCase()}`;
     const { data: payRow, error: payErr } = await db.from("fine_payments").insert({
       assessment_id: pAssessmentId,
       student_id: assess.student_id,
@@ -6857,8 +7375,16 @@ async function handleRestGateway(req, res) {
     return sendJson(res, 403, { error: "Invalid or missing CSRF header." }), true;
   }
   const db = getServerDb();
-  if (method !== "GET" && ["security_audit_logs", "email_delivery_logs", "notification_outbox"].includes(targetName)) {
-    return sendJson(res, 403, { error: "Audit logs are immutable." }), true;
+  if (method !== "GET" && ["security_audit_logs", "email_delivery_logs", "notification_outbox", "presence_guard_attempts", "attendance_device_requests"].includes(
+    targetName
+  )) {
+    return sendJson(res, 403, { error: "This security table cannot be modified directly." }), true;
+  }
+  if (targetName === "qr_attendance_tokens" && method === "GET") {
+    const safeQrCols = "id,teacher_id,subject_id,division_id,batch_id,academic_year_id,semester_id,session_date,time_slot_id,lecture_type,token_code,short_pin,expires_at,is_active,finalized_session_id,session_mode,rotation_seconds,started_at,ended_at,campus_snapshot,teacher_notes,created_at";
+    if (!selectParam || selectParam.includes("*") || selectParam.includes("qr_secret_salt")) {
+      parsedUrl.searchParams.set("select", safeQrCols);
+    }
   }
   if (session.role === "admin" && !await isAdminMfaSatisfied(session)) {
     return sendJson(res, 403, { error: "Administrator MFA (AAL2) enrollment and verification required." }), true;
@@ -6876,13 +7402,40 @@ async function handleRestGateway(req, res) {
     if (rpcHandled) return true;
   }
   if (session.role === "admin") {
+    let forwardPayload = payload;
     if (targetName === "institution_settings" && method !== "GET") {
+      if (forwardPayload && typeof forwardPayload === "object" && !Array.isArray(forwardPayload)) {
+        const sanitized = { ...forwardPayload };
+        for (const k of [
+          "enable_presence_guard",
+          "campus_name",
+          "campus_latitude",
+          "campus_longitude",
+          "campus_radius_meters",
+          "geofencing_enabled",
+          "max_location_accuracy_meters",
+          "approved_attendance_devices_limit",
+          "live_attendance_session_minutes"
+        ]) {
+          delete sanitized[k];
+        }
+        forwardPayload = sanitized;
+      }
       invalidateInstitutionSettingsCache();
     }
-    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res, {
-      targetName,
-      userId: session.userId
-    });
+    return forwardRest(
+      cfg.supabaseUrl,
+      cfg.supabaseSecretKey,
+      method,
+      `${parsedUrl.pathname}${parsedUrl.search}`,
+      forwardPayload,
+      preferHeader,
+      res,
+      {
+        targetName,
+        userId: session.userId
+      }
+    );
   }
   if (session.role === "student") {
     let studentId = session.studentId;
@@ -7367,12 +7920,991 @@ async function handleNotificationRoute(subPath, req, res) {
   return false;
 }
 
+// server/routes/presenceRoutes.ts
+import crypto8 from "node:crypto";
+function getTodayInKolkataServer2() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(/* @__PURE__ */ new Date());
+  const y = parts.find((p) => p.type === "year")?.value ?? "2026";
+  const m = parts.find((p) => p.type === "month")?.value ?? "01";
+  const d = parts.find((p) => p.type === "day")?.value ?? "01";
+  return `${y}-${m}-${d}`;
+}
+function sanitizeTokenForClient(row) {
+  const clone = { ...row };
+  delete clone.qr_secret_salt;
+  return clone;
+}
+async function authorizeStaffForToken(session, tokenId) {
+  const db = getServerDb();
+  const { data: qr } = await db.from("qr_attendance_tokens").select(
+    "*, subject:subjects(id, code, name, lecture_type), division:divisions(id, name), time_slot:time_slots(id, label)"
+  ).eq("id", tokenId).maybeSingle();
+  if (!qr) {
+    return { ok: false, status: 404, error: "Live attendance session not found." };
+  }
+  if (session.role === "admin") {
+    if (!await isAdminMfaSatisfied(session)) {
+      return { ok: false, status: 403, error: "Administrator MFA (AAL2) verification required." };
+    }
+    return { ok: true, token: qr, teacherId: String(qr.teacher_id) };
+  }
+  if (session.role !== "teacher") {
+    return { ok: false, status: 403, error: "Only assigned teachers or authorized administrators can manage live attendance." };
+  }
+  const { data: teacherRow } = await db.from("teachers").select("id, approval_status, is_active").eq("profile_id", session.userId).maybeSingle();
+  if (!teacherRow || teacherRow.approval_status !== "approved" || !teacherRow.is_active) {
+    return { ok: false, status: 403, error: "Active approved teacher profile required." };
+  }
+  if (qr.teacher_id !== teacherRow.id) {
+    return { ok: false, status: 403, error: "You are not authorized to control another teacher\u2019s live session." };
+  }
+  return { ok: true, token: qr, teacherId: teacherRow.id };
+}
+async function resolveActiveStudent(session) {
+  const db = getServerDb();
+  const { data: st } = await db.from("students").select("id, profile_id, full_name, roll_number, division_id, batch_id, semester_id, academic_year_id, verification_status, is_active").eq("profile_id", session.userId).eq("verification_status", "verified").eq("is_active", true).maybeSingle();
+  return st;
+}
+function getSafeStudentPolicy(snapshot) {
+  const snap = snapshot ?? {};
+  return {
+    enablePresenceGuard: snap.enable_presence_guard !== false,
+    campusName: String(snap.campus_name || "Main Campus"),
+    geofencingEnabled: Boolean(snap.geofencing_enabled),
+    radiusMeters: Number(snap.radius_meters ?? snap.campus_radius_meters ?? 100),
+    maxAccuracyMeters: Number(snap.max_accuracy_meters ?? snap.max_location_accuracy_meters ?? 100),
+    rotationSeconds: Number(snap.rotation_seconds ?? DEFAULT_QR_ROTATION_SECONDS)
+  };
+}
+async function handlePresenceRoute(subPath, req, res) {
+  const cfg = getServerConfig();
+  if (!cfg.statusReport.supabaseConfigured) {
+    return sendJson(res, 503, { error: "Server database configuration missing." }), true;
+  }
+  const session = await getSessionFromRequest(req);
+  if (!session || session.profileStatus !== "active") {
+    return sendJson(res, 401, { error: "Active authenticated session required." }), true;
+  }
+  if (req.method !== "GET" && !verifyCsrfHeader(req, session)) {
+    return sendJson(res, 403, { error: "Missing or invalid CSRF security header." }), true;
+  }
+  const db = getServerDb();
+  const ua = getUserAgentLabel(req);
+  const ipHash = getIpHash(req);
+  const settings = await getInstitutionSettingsWithRedis();
+  const guardEnabled = isPresenceGuardFeatureEnabled(settings);
+  if (subPath === "/teacher/sessions/active" && req.method === "GET") {
+    if (session.role !== "teacher" && session.role !== "admin") {
+      return sendJson(res, 403, { error: "Teacher or administrator privileges required." }), true;
+    }
+    let teacherId = null;
+    if (session.role === "teacher") {
+      const { data: tRow } = await db.from("teachers").select("id, approval_status, is_active").eq("profile_id", session.userId).maybeSingle();
+      if (!tRow || tRow.approval_status !== "approved" || !tRow.is_active) {
+        return sendJson(res, 403, { error: "Active approved teacher profile required." }), true;
+      }
+      teacherId = tRow.id;
+    } else if (!await isAdminMfaSatisfied(session)) {
+      return sendJson(res, 403, { error: "Administrator MFA (AAL2) required." }), true;
+    }
+    let q = db.from("qr_attendance_tokens").select("*, subject:subjects(id, code, name, lecture_type), division:divisions(id, name), time_slot:time_slots(id, label)").eq("session_mode", "presence_guard").is("finalized_session_id", null).order("created_at", { ascending: false }).limit(5);
+    if (teacherId) q = q.eq("teacher_id", teacherId);
+    const { data: rows } = await q;
+    const active = (rows ?? []).map(sanitizeTokenForClient);
+    sendJson(res, 200, {
+      ok: true,
+      presenceGuardEnabled: guardEnabled,
+      serverNowMs: Date.now(),
+      sessions: active,
+      campusPolicy: getSafeStudentPolicy(settings)
+    });
+    return true;
+  }
+  if (subPath === "/teacher/sessions/start" && req.method === "POST") {
+    if (!guardEnabled) {
+      return sendJson(res, 503, { error: "PresenceGuard Live Attendance is currently disabled by institution settings." }), true;
+    }
+    if (session.role !== "teacher" && session.role !== "admin") {
+      return sendJson(res, 403, { error: "Only assigned teachers or administrators can start live attendance." }), true;
+    }
+    if (session.role === "admin" && !await isAdminMfaSatisfied(session)) {
+      return sendJson(res, 403, { error: "Administrator MFA (AAL2) verification required." }), true;
+    }
+    const body = await readJsonBody(req);
+    const subjectId = String(body.subjectId ?? "").trim();
+    const divisionId = String(body.divisionId ?? "").trim();
+    const academicYearId = String(body.academicYearId ?? "").trim();
+    const semesterId = String(body.semesterId ?? "").trim();
+    const timeSlotId = String(body.timeSlotId ?? "").trim();
+    const batchId = body.batchId ? String(body.batchId).trim() : null;
+    const lectureType = ["Theory", "Practical", "Tutorial"].includes(String(body.lectureType ?? "")) ? String(body.lectureType) : "Theory";
+    const sessionDate = String(body.sessionDate ?? getTodayInKolkataServer2()).trim();
+    const durationMinutes = Math.min(
+      60,
+      Math.max(1, Math.round(Number(body.durationMinutes ?? settings?.live_attendance_session_minutes ?? DEFAULT_LIVE_SESSION_MINUTES)))
+    );
+    const teacherNotes = body.teacherNotes ? String(body.teacherNotes).trim().slice(0, 240) : null;
+    if (!subjectId || !divisionId || !academicYearId || !semesterId || !timeSlotId) {
+      return sendJson(res, 400, { error: "Subject, division, academic year, semester, and time slot are required." }), true;
+    }
+    let teacherId = "";
+    if (session.role === "teacher") {
+      const { data: tRow } = await db.from("teachers").select("id, approval_status, is_active").eq("profile_id", session.userId).maybeSingle();
+      if (!tRow || tRow.approval_status !== "approved" || !tRow.is_active) {
+        return sendJson(res, 403, { error: "Only approved active teachers can start live attendance." }), true;
+      }
+      const { data: assign } = await db.from("teacher_subject_assignments").select("id").eq("teacher_id", tRow.id).eq("subject_id", subjectId).eq("division_id", divisionId).maybeSingle();
+      if (!assign) {
+        return sendJson(res, 403, { error: "You are not assigned to teach this subject for the selected division." }), true;
+      }
+      teacherId = tRow.id;
+    } else {
+      const { data: assign } = await db.from("teacher_subject_assignments").select("teacher_id").eq("subject_id", subjectId).eq("division_id", divisionId).limit(1).maybeSingle();
+      if (!assign?.teacher_id) {
+        return sendJson(res, 400, { error: "Assign a teacher to this subject and division before opening live attendance." }), true;
+      }
+      teacherId = assign.teacher_id;
+    }
+    const campusSnapshot = buildCampusSnapshot(settings);
+    if (campusSnapshot.geofencing_enabled && (campusSnapshot.latitude === null || campusSnapshot.longitude === null)) {
+      return sendJson(res, 400, {
+        error: "Campus geofencing is enabled without coordinates. Configure Campus Latitude & Longitude in Admin Campus Security Settings first."
+      }), true;
+    }
+    let dupCheck = db.from("attendance_sessions").select("id").eq("subject_id", subjectId).eq("division_id", divisionId).eq("session_date", sessionDate).eq("time_slot_id", timeSlotId).limit(1);
+    if (batchId) dupCheck = dupCheck.eq("batch_id", batchId);
+    const { data: existingSubmitted } = await dupCheck.maybeSingle();
+    if (existingSubmitted) {
+      return sendJson(res, 409, { error: "Attendance for this subject, division, date, and time slot has already been finalized." }), true;
+    }
+    const nowMs = Date.now();
+    const startedAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + durationMinutes * 60 * 1e3).toISOString();
+    const qrSecretSalt = crypto8.randomBytes(24).toString("base64url");
+    const tokenCode = `pg_${crypto8.randomBytes(12).toString("hex")}`;
+    const shortPin = `PG-${crypto8.randomInt(1e5, 999999)}`;
+    await db.from("qr_attendance_tokens").update({ is_active: false, ended_at: startedAt }).eq("teacher_id", teacherId).eq("division_id", divisionId).eq("subject_id", subjectId).is("finalized_session_id", null).eq("is_active", true);
+    const { data: inserted, error: insErr } = await db.from("qr_attendance_tokens").insert({
+      teacher_id: teacherId,
+      subject_id: subjectId,
+      division_id: divisionId,
+      batch_id: batchId,
+      academic_year_id: academicYearId,
+      semester_id: semesterId,
+      session_date: sessionDate,
+      time_slot_id: timeSlotId,
+      lecture_type: lectureType,
+      token_code: tokenCode,
+      short_pin: shortPin,
+      expires_at: expiresAt,
+      started_at: startedAt,
+      is_active: true,
+      session_mode: "presence_guard",
+      rotation_seconds: DEFAULT_QR_ROTATION_SECONDS,
+      qr_secret_salt: qrSecretSalt,
+      campus_snapshot: campusSnapshot,
+      teacher_notes: teacherNotes
+    }).select("*, subject:subjects(id, code, name, lecture_type), division:divisions(id, name), time_slot:time_slots(id, label)").single();
+    if (insErr || !inserted) {
+      return sendJson(res, 500, { error: insErr?.message || "Unable to initialize live attendance session." }), true;
+    }
+    const batch = generateQrSlotBatch({
+      sessionId: inserted.id,
+      secretSalt: qrSecretSalt,
+      rotationSeconds: DEFAULT_QR_ROTATION_SECONDS,
+      count: 6,
+      nowMs
+    });
+    await Promise.all([
+      invalidateLiveSessionDivisionCache(divisionId),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: "PRESENCE_SESSION_STARTED",
+        severity: "info",
+        targetResource: inserted.id,
+        ipHash,
+        userAgent: ua,
+        metadata: {
+          subjectId,
+          divisionId,
+          durationMinutes,
+          geofencingEnabled: campusSnapshot.geofencing_enabled,
+          radiusMeters: campusSnapshot.radius_meters
+        }
+      })
+    ]);
+    sendJson(res, 200, {
+      ok: true,
+      session: sanitizeTokenForClient(inserted),
+      ...batch
+    });
+    return true;
+  }
+  const teacherSessionMatch = subPath.match(/^\/teacher\/sessions\/([0-9a-f-]{36})\/(qr|live|extend|end|resolve-exception|finalize)$/i);
+  if (teacherSessionMatch) {
+    const [, tokenId, action] = teacherSessionMatch;
+    const authz = await authorizeStaffForToken(session, tokenId);
+    if (!authz.ok) {
+      return sendJson(res, authz.status, { error: authz.error }), true;
+    }
+    const token = authz.token;
+    const divisionId = String(token.division_id);
+    if (action === "qr" && req.method === "GET") {
+      const nowMs = Date.now();
+      const expiresAtMs = new Date(String(token.expires_at)).getTime();
+      const isOpen = Boolean(token.is_active) && !token.finalized_session_id && nowMs <= expiresAtMs;
+      if (!isOpen || !token.qr_secret_salt) {
+        sendJson(res, 200, {
+          ok: true,
+          isActive: false,
+          expired: nowMs > expiresAtMs,
+          finalized: Boolean(token.finalized_session_id),
+          serverNowMs: nowMs,
+          rotationSeconds: Number(token.rotation_seconds ?? DEFAULT_QR_ROTATION_SECONDS),
+          expiresAt: token.expires_at,
+          slots: []
+        });
+        return true;
+      }
+      const batch = generateQrSlotBatch({
+        sessionId: tokenId,
+        secretSalt: String(token.qr_secret_salt),
+        rotationSeconds: Number(token.rotation_seconds ?? DEFAULT_QR_ROTATION_SECONDS),
+        count: 6,
+        nowMs
+      });
+      sendJson(res, 200, {
+        ok: true,
+        isActive: true,
+        expired: false,
+        finalized: false,
+        expiresAt: token.expires_at,
+        ...batch
+      });
+      return true;
+    }
+    if (action === "live" && req.method === "GET") {
+      const liveCacheKey = `${buildCacheKey("default", "teacher", authz.teacherId, "pg_live")}:${tokenId}`;
+      const cachedLive = await redisGetJson(liveCacheKey);
+      if (cachedLive) {
+        sendJson(res, 200, { ...cachedLive, serverNowMs: Date.now() });
+        return true;
+      }
+      const [enrRes, divStuRes, chkRes, attRes, reqRes] = await Promise.all([
+        db.from("student_enrollments").select("student:students(id, full_name, roll_number, prn_number, batch_id, is_active)").eq("division_id", divisionId).eq("subject_id", String(token.subject_id)).eq("status", "active"),
+        db.from("students").select("id, profile_id, full_name, roll_number, prn_number, batch_id").eq("division_id", divisionId).eq("verification_status", "verified").eq("is_active", true).order("roll_number", { ascending: true }),
+        db.from("qr_checkins").select("*, student:students(id, full_name, roll_number, prn_number)").eq("qr_token_id", tokenId).order("checked_in_at", { ascending: false }),
+        db.from("presence_guard_attempts").select("*, student:students(id, full_name, roll_number)").eq("qr_token_id", tokenId).order("created_at", { ascending: false }).limit(60),
+        db.from("attendance_device_requests").select("*, student:students!inner(id, full_name, roll_number, division_id)").eq("status", "pending").eq("student.division_id", divisionId).order("created_at", { ascending: false }).limit(20)
+      ]);
+      let roster = [];
+      if (enrRes.data && enrRes.data.length > 0) {
+        roster = enrRes.data.map((r) => r.student).filter(
+          (s) => Boolean(s && s.is_active !== false)
+        );
+      } else {
+        roster = divStuRes.data ?? [];
+      }
+      if (token.batch_id) {
+        roster = roster.filter((s) => s.batch_id === token.batch_id);
+      }
+      const checkins = chkRes.data ?? [];
+      const verifiedCount = checkins.filter(
+        (c) => c.verification_status === "verified" || c.verification_status === "assisted_verified"
+      ).length;
+      const pendingCount = checkins.filter((c) => c.verification_status === "pending_teacher").length;
+      const rejectedCount = checkins.filter((c) => c.verification_status === "rejected").length;
+      const payload = {
+        ok: true,
+        session: sanitizeTokenForClient(token),
+        roster,
+        totalEnrolled: roster.length,
+        verifiedCount,
+        pendingCount,
+        rejectedCount,
+        checkins,
+        attempts: attRes.data ?? [],
+        deviceRequests: reqRes.data ?? []
+      };
+      await redisSetJson(liveCacheKey, payload, CACHE_TTL.NOTIFICATION_COUNT > 5 ? 3 : 3);
+      sendJson(res, 200, { ...payload, serverNowMs: Date.now() });
+      return true;
+    }
+    if (action === "extend" && req.method === "POST") {
+      if (token.finalized_session_id) {
+        return sendJson(res, 409, { error: "Cannot extend an already finalized attendance session." }), true;
+      }
+      const body = await readJsonBody(req);
+      const addMinutes = Math.min(15, Math.max(1, Math.round(Number(body.minutes ?? 2))));
+      const baseMs = Math.max(Date.now(), new Date(String(token.expires_at)).getTime());
+      const newExpiresAt = new Date(baseMs + addMinutes * 60 * 1e3).toISOString();
+      await db.from("qr_attendance_tokens").update({ expires_at: newExpiresAt, is_active: true, ended_at: null }).eq("id", tokenId);
+      const liveCacheKey = `${buildCacheKey("default", "teacher", authz.teacherId, "pg_live")}:${tokenId}`;
+      await Promise.all([invalidateLiveSessionDivisionCache(divisionId), redisDeleteKeys([liveCacheKey])]);
+      sendJson(res, 200, { ok: true, expiresAt: newExpiresAt, serverNowMs: Date.now() });
+      return true;
+    }
+    if (action === "end" && req.method === "POST") {
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      await db.from("qr_attendance_tokens").update({ is_active: false, ended_at: nowIso }).eq("id", tokenId);
+      const liveCacheKey = `${buildCacheKey("default", "teacher", authz.teacherId, "pg_live")}:${tokenId}`;
+      await Promise.all([invalidateLiveSessionDivisionCache(divisionId), redisDeleteKeys([liveCacheKey])]);
+      sendJson(res, 200, { ok: true, endedAt: nowIso });
+      return true;
+    }
+    if (action === "resolve-exception" && req.method === "POST") {
+      if (token.finalized_session_id) {
+        return sendJson(res, 409, { error: "Session already finalized. Use Attendance Corrections if changes are needed." }), true;
+      }
+      const body = await readJsonBody(req);
+      const studentId = String(body.studentId ?? "").trim();
+      const decision = String(body.decision ?? "").trim();
+      const reason = String(body.reason ?? "").trim();
+      if (!studentId || !["assisted_verified", "rejected"].includes(decision)) {
+        return sendJson(res, 400, { error: "Valid studentId and decision (assisted_verified or rejected) are required." }), true;
+      }
+      if (reason.length < 5) {
+        return sendJson(res, 400, { error: "Mandatory verification resolution reason must be at least 5 characters." }), true;
+      }
+      const { data: st } = await db.from("students").select("id, division_id, batch_id").eq("id", studentId).maybeSingle();
+      if (!st || st.division_id !== divisionId || token.batch_id && st.batch_id !== token.batch_id) {
+        return sendJson(res, 403, { error: "Student is not enrolled in this lecture class/batch." }), true;
+      }
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      await db.from("qr_checkins").upsert(
+        {
+          qr_token_id: tokenId,
+          student_id: studentId,
+          verification_status: decision,
+          verification_method: "teacher_assisted",
+          assisted_by: session.userId,
+          assisted_reason: reason.slice(0, 240),
+          failure_reason: decision === "rejected" ? reason.slice(0, 240) : null,
+          checked_in_at: nowIso,
+          updated_at: nowIso
+        },
+        { onConflict: "qr_token_id,student_id" }
+      );
+      const liveCacheKey = `${buildCacheKey("default", "teacher", authz.teacherId, "pg_live")}:${tokenId}`;
+      await Promise.all([
+        recordPresenceAttempt({
+          qrTokenId: tokenId,
+          studentId,
+          outcome: decision,
+          deviceVerified: false,
+          resolvedBy: session.userId,
+          resolutionReason: reason.slice(0, 240)
+        }),
+        logSecurityEvent({
+          actorId: session.userId,
+          actorEmail: session.email,
+          actorRole: session.role,
+          eventType: "PRESENCE_EXCEPTION_RESOLVED",
+          severity: decision === "assisted_verified" ? "warning" : "info",
+          targetUserId: studentId,
+          targetResource: tokenId,
+          ipHash,
+          userAgent: ua,
+          metadata: { decision, reason: reason.slice(0, 240) }
+        }),
+        redisDeleteKeys([liveCacheKey])
+      ]);
+      sendJson(res, 200, { ok: true, verificationStatus: decision });
+      return true;
+    }
+    if (action === "finalize" && req.method === "POST") {
+      if (token.finalized_session_id) {
+        return sendJson(res, 409, { error: "This live session has already been finalized.", sessionId: token.finalized_session_id }), true;
+      }
+      const [enrRes, divStuRes, chkRes] = await Promise.all([
+        db.from("student_enrollments").select("student:students(id, batch_id, is_active)").eq("division_id", divisionId).eq("subject_id", String(token.subject_id)).eq("status", "active"),
+        db.from("students").select("id, batch_id").eq("division_id", divisionId).eq("verification_status", "verified").eq("is_active", true),
+        db.from("qr_checkins").select("student_id, verification_status").eq("qr_token_id", tokenId)
+      ]);
+      let rosterIds = [];
+      if (enrRes.data && enrRes.data.length > 0) {
+        rosterIds = enrRes.data.map((r) => r.student).filter(
+          (s) => Boolean(s && s.is_active !== false && (!token.batch_id || s.batch_id === token.batch_id))
+        ).map((s) => s.id);
+      } else {
+        rosterIds = (divStuRes.data ?? []).filter((s) => !token.batch_id || s.batch_id === token.batch_id).map((s) => s.id);
+      }
+      if (rosterIds.length === 0) {
+        return sendJson(res, 400, { error: "No verified active enrolled students found for this class." }), true;
+      }
+      const verifiedSet = new Set(
+        (chkRes.data ?? []).filter((c) => !c.verification_status || c.verification_status === "verified" || c.verification_status === "assisted_verified").map((c) => c.student_id)
+      );
+      const recordsPayload = rosterIds.map((sid) => ({
+        student_id: sid,
+        status: verifiedSet.has(sid) ? "present" : "absent"
+      }));
+      const atomicRes = await executeSubmitAttendanceAtomic({
+        session,
+        payload: {
+          p_subject_id: token.subject_id,
+          p_division_id: divisionId,
+          p_academic_year_id: token.academic_year_id,
+          p_semester_id: token.semester_id,
+          p_session_date: token.session_date,
+          p_time_slot_id: token.time_slot_id,
+          p_lecture_type: token.lecture_type,
+          p_topic_covered: token.teacher_notes || "Recorded via Attendify PresenceGuard Live",
+          p_batch_id: token.batch_id ?? null,
+          p_records: recordsPayload
+        }
+      });
+      if (!atomicRes.ok) {
+        return sendJson(res, atomicRes.status, { error: atomicRes.message, code: atomicRes.code }), true;
+      }
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      await db.from("qr_attendance_tokens").update({ is_active: false, ended_at: nowIso, finalized_session_id: atomicRes.sessionId }).eq("id", tokenId);
+      const liveCacheKey = `${buildCacheKey("default", "teacher", authz.teacherId, "pg_live")}:${tokenId}`;
+      await Promise.all([
+        invalidateLiveSessionDivisionCache(divisionId),
+        redisDeleteKeys([liveCacheKey]),
+        invalidateAttendanceMutationCaches({
+          studentIds: rosterIds,
+          teacherId: authz.teacherId,
+          sessionDate: String(token.session_date)
+        })
+      ]);
+      sendJson(res, 200, {
+        ok: true,
+        finalizedSessionId: atomicRes.sessionId,
+        presentCount: recordsPayload.filter((r) => r.status === "present").length,
+        absentCount: recordsPayload.filter((r) => r.status === "absent").length
+      });
+      return true;
+    }
+  }
+  if (subPath === "/teacher/device-requests/review" && req.method === "POST") {
+    if (session.role !== "teacher" && session.role !== "admin") {
+      return sendJson(res, 403, { error: "Authorized teacher or administrator privileges required." }), true;
+    }
+    if (session.role === "admin" && !await isAdminMfaSatisfied(session)) {
+      return sendJson(res, 403, { error: "Administrator MFA (AAL2) required." }), true;
+    }
+    const body = await readJsonBody(req);
+    const requestId = String(body.requestId ?? "").trim();
+    const decision = String(body.decision ?? "").trim();
+    const notes = String(body.notes ?? "").trim();
+    if (!requestId || !["approved", "rejected"].includes(decision)) {
+      return sendJson(res, 400, { error: "Valid requestId and decision (approved or rejected) are required." }), true;
+    }
+    const { data: reqRow } = await db.from("attendance_device_requests").select("*, student:students(id, division_id, profile_id)").eq("id", requestId).eq("status", "pending").maybeSingle();
+    if (!reqRow) {
+      return sendJson(res, 404, { error: "Pending device approval request not found." }), true;
+    }
+    if (session.role === "teacher") {
+      const { data: tRow } = await db.from("teachers").select("id").eq("profile_id", session.userId).maybeSingle();
+      const stuDiv = reqRow.student?.division_id;
+      const { data: assign } = tRow && stuDiv ? await db.from("teacher_subject_assignments").select("id").eq("teacher_id", tRow.id).eq("division_id", stuDiv).limit(1).maybeSingle() : { data: null };
+      if (!assign) {
+        return sendJson(res, 403, { error: "You may only review device requests for students in your assigned divisions." }), true;
+      }
+    }
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const limit = Math.min(5, Math.max(1, Number(settings?.approved_attendance_devices_limit ?? DEFAULT_APPROVED_DEVICES_LIMIT)));
+    if (decision === "approved" && reqRow.requested_device_id) {
+      const { data: activeApproved } = await db.from("trusted_devices").select("id, token_hash").eq("user_id", reqRow.user_id).eq("is_trusted", true).eq("is_attendance_approved", true).is("revoked_at", null).is("attendance_device_revoked_at", null).neq("id", reqRow.requested_device_id).order("attendance_approved_at", { ascending: true });
+      const existing = activeApproved ?? [];
+      const excessCount = existing.length + 1 - limit;
+      if (excessCount > 0) {
+        const toRevoke = existing.slice(0, excessCount);
+        const revokeIds = toRevoke.map((d) => d.id);
+        await db.from("trusted_devices").update({
+          is_attendance_approved: false,
+          attendance_device_revoked_at: nowIso,
+          attendance_device_revoked_reason: "Replaced after authorized device request approval"
+        }).in("id", revokeIds);
+        const delKeys = toRevoke.filter((d) => d.token_hash).map((d) => trustedDeviceCacheKey(reqRow.user_id, d.token_hash));
+        if (delKeys.length > 0) await redisDeleteKeys(delKeys);
+      }
+      const { data: targetDev } = await db.from("trusted_devices").update({
+        is_attendance_approved: true,
+        attendance_approved_at: nowIso,
+        attendance_approved_by: session.userId,
+        attendance_device_revoked_at: null,
+        attendance_device_revoked_reason: null
+      }).eq("id", reqRow.requested_device_id).eq("user_id", reqRow.user_id).select("token_hash").maybeSingle();
+      if (targetDev?.token_hash) {
+        await redisDeleteKeys([trustedDeviceCacheKey(reqRow.user_id, targetDev.token_hash)]);
+      }
+    }
+    await Promise.all([
+      db.from("attendance_device_requests").update({
+        status: decision,
+        reviewed_by: session.userId,
+        reviewed_at: nowIso,
+        reviewer_notes: notes.slice(0, 240) || null
+      }).eq("id", requestId),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: "ATTENDANCE_DEVICE_REQUEST_REVIEWED",
+        severity: "info",
+        targetUserId: reqRow.user_id,
+        targetResource: requestId,
+        ipHash,
+        userAgent: ua,
+        metadata: { decision, deviceId: reqRow.requested_device_id }
+      })
+    ]);
+    sendJson(res, 200, { ok: true, status: decision });
+    return true;
+  }
+  if (session.role !== "student") {
+    return sendJson(res, 403, { error: "Verified active student privileges required." }), true;
+  }
+  const student = await resolveActiveStudent(session);
+  if (!student) {
+    return sendJson(res, 403, { error: "Active verified student profile required." }), true;
+  }
+  if (subPath === "/student/active" && req.method === "GET") {
+    const { data: divisionTokens } = await getCachedActiveLiveSessionsByDivision(
+      student.division_id,
+      async () => {
+        const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+        const { data } = await db.from("qr_attendance_tokens").select(
+          "id, teacher_id, subject_id, division_id, batch_id, session_date, time_slot_id, lecture_type, expires_at, started_at, ended_at, is_active, session_mode, rotation_seconds, campus_snapshot, teacher:teachers(id, profile:profiles(full_name)), subject:subjects(id, code, name), time_slot:time_slots(id, label)"
+        ).eq("division_id", student.division_id).eq("session_mode", "presence_guard").eq("is_active", true).is("finalized_session_id", null).gt("expires_at", nowIso).order("created_at", { ascending: false }).limit(5);
+        return data ?? [];
+      }
+    );
+    const eligibleTokens = divisionTokens.filter(
+      (t) => !t.batch_id || t.batch_id === student.batch_id
+    );
+    const activeSession = eligibleTokens[0] ? sanitizeTokenForClient(eligibleTokens[0]) : null;
+    const [deviceCheck, myCheckinRes] = await Promise.all([
+      verifyStudentTrustedDevice({ req, userId: session.userId, ua }),
+      activeSession ? db.from("qr_checkins").select("id, verification_status, verification_method, distance_meters, failure_reason, checked_in_at, assisted_reason").eq("qr_token_id", String(activeSession.id)).eq("student_id", student.id).maybeSingle() : Promise.resolve({ data: null })
+    ]);
+    let deviceState = "untrusted_login_required";
+    if (deviceCheck.trusted) {
+      if (deviceCheck.isAttendanceApproved) {
+        deviceState = "approved";
+      } else {
+        const limit = Math.min(5, Math.max(1, Number(settings?.approved_attendance_devices_limit ?? DEFAULT_APPROVED_DEVICES_LIMIT)));
+        const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+        const { count } = await db.from("trusted_devices").select("id", { count: "exact", head: true }).eq("user_id", session.userId).eq("is_trusted", true).eq("is_attendance_approved", true).is("revoked_at", null).is("attendance_device_revoked_at", null).gt("expires_at", nowIso);
+        deviceState = (count ?? 0) < limit ? "unregistered_eligible" : "limit_reached_needs_approval";
+      }
+    }
+    sendJson(res, 200, {
+      ok: true,
+      presenceGuardEnabled: guardEnabled,
+      serverNowMs: Date.now(),
+      activeSession: activeSession ? {
+        ...activeSession,
+        campusPolicy: getSafeStudentPolicy(
+          activeSession.campus_snapshot ?? settings
+        )
+      } : null,
+      myCheckin: myCheckinRes.data ?? null,
+      deviceStatus: {
+        state: deviceState,
+        deviceId: deviceCheck.trusted ? deviceCheck.deviceId : null
+      },
+      campusPolicy: getSafeStudentPolicy(
+        activeSession?.campus_snapshot ?? settings
+      )
+    });
+    return true;
+  }
+  if (subPath === "/student/devices" && req.method === "GET") {
+    const [devices, reqsRes, devCheck] = await Promise.all([
+      listTrustedDevicesForUser(req, session.userId),
+      db.from("attendance_device_requests").select("id, requested_device_label, reason, status, reviewer_notes, created_at, reviewed_at").eq("user_id", session.userId).order("created_at", { ascending: false }).limit(10),
+      verifyApprovedAttendanceDevice({ req, userId: session.userId, ua })
+    ]);
+    sendJson(res, 200, {
+      ok: true,
+      devices,
+      requests: reqsRes.data ?? [],
+      approvedDevicesLimit: Number(settings?.approved_attendance_devices_limit ?? DEFAULT_APPROVED_DEVICES_LIMIT),
+      currentDeviceApproved: devCheck.approved,
+      currentDeviceErrorCode: devCheck.approved ? null : devCheck.code
+    });
+    return true;
+  }
+  if (subPath === "/student/devices/register-initial" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    const limit = Math.min(5, Math.max(1, Number(settings?.approved_attendance_devices_limit ?? DEFAULT_APPROVED_DEVICES_LIMIT)));
+    const reg = await inspectAndRegisterAttendanceDevice({
+      req,
+      userId: session.userId,
+      ua,
+      deviceFingerprint: typeof body.deviceFingerprint === "string" ? body.deviceFingerprint : void 0,
+      maxApprovedDevices: limit
+    });
+    if (!reg.ok) {
+      return sendJson(
+        res,
+        reg.code === "BOUND_TO_OTHER_STUDENT" || reg.code === "APPROVAL_REQUIRED" ? 409 : 403,
+        { error: reg.error, code: reg.code }
+      ), true;
+    }
+    await logSecurityEvent({
+      actorId: session.userId,
+      actorEmail: session.email,
+      actorRole: session.role,
+      eventType: "ATTENDANCE_DEVICE_REGISTERED",
+      severity: "info",
+      targetUserId: session.userId,
+      targetResource: reg.deviceId ?? null,
+      ipHash,
+      userAgent: ua
+    });
+    sendJson(res, 200, { ok: true, code: reg.code, deviceId: reg.deviceId });
+    return true;
+  }
+  if (subPath === "/student/devices/request-replacement" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    const reason = String(body.reason ?? "").trim();
+    if (reason.length < 6) {
+      return sendJson(res, 400, { error: "Please explain why you need an approved attendance device replacement (min 6 chars)." }), true;
+    }
+    const trusted = await verifyStudentTrustedDevice({ req, userId: session.userId, ua });
+    if (!trusted.trusted) {
+      return sendJson(res, 403, { error: "Verify this browser via Email OTP login before requesting device approval." }), true;
+    }
+    const { data: pendingExist } = await db.from("attendance_device_requests").select("id").eq("user_id", session.userId).eq("requested_device_id", trusted.deviceId).eq("status", "pending").maybeSingle();
+    if (pendingExist) {
+      return sendJson(res, 409, { error: "A pending approval request for this browser is already awaiting review." }), true;
+    }
+    const { data: insReq, error: reqErr } = await db.from("attendance_device_requests").insert({
+      student_id: student.id,
+      user_id: session.userId,
+      requested_device_id: trusted.deviceId,
+      requested_device_label: ua.slice(0, 120),
+      requested_ua_summary: ua.slice(0, 180),
+      reason: reason.slice(0, 300),
+      status: "pending"
+    }).select("id, status, created_at").single();
+    if (reqErr || !insReq) {
+      return sendJson(res, 500, { error: "Unable to submit device replacement request." }), true;
+    }
+    sendJson(res, 200, { ok: true, request: insReq });
+    return true;
+  }
+  if (subPath === "/student/prepare" && req.method === "POST") {
+    if (!guardEnabled) {
+      return sendJson(res, 503, { error: "PresenceGuard Live Attendance is currently disabled." }), true;
+    }
+    const body = await readJsonBody(req);
+    const sessionId = String(body.sessionId ?? "").trim();
+    if (!sessionId) {
+      return sendJson(res, 400, { error: "Live session ID is required." }), true;
+    }
+    const devCheck = await verifyApprovedAttendanceDevice({ req, userId: session.userId, ua });
+    if (!devCheck.approved) {
+      return sendJson(res, 403, { error: devCheck.error, code: devCheck.code }), true;
+    }
+    const nowMs = Date.now();
+    const { data: qr } = await db.from("qr_attendance_tokens").select("id, division_id, batch_id, is_active, expires_at, finalized_session_id, session_mode, campus_snapshot").eq("id", sessionId).maybeSingle();
+    if (!qr || qr.session_mode !== "presence_guard") {
+      return sendJson(res, 404, { error: "Live lecture session not found." }), true;
+    }
+    if (qr.division_id !== student.division_id || qr.batch_id && qr.batch_id !== student.batch_id) {
+      return sendJson(res, 403, { error: "You are not enrolled in this class/batch session." }), true;
+    }
+    if (!qr.is_active || qr.finalized_session_id || nowMs > new Date(String(qr.expires_at)).getTime()) {
+      return sendJson(res, 410, { error: "This live attendance session has already closed or expired." }), true;
+    }
+    const attemptChallenge = issueAttemptChallenge({
+      userId: session.userId,
+      studentId: student.id,
+      sessionId,
+      deviceId: devCheck.deviceId,
+      nowMs
+    });
+    sendJson(res, 200, {
+      ok: true,
+      serverNowMs: nowMs,
+      expiresAt: qr.expires_at,
+      attemptChallenge,
+      campusPolicy: getSafeStudentPolicy(qr.campus_snapshot),
+      deviceId: devCheck.deviceId
+    });
+    return true;
+  }
+  if (subPath === "/student/checkin" && req.method === "POST") {
+    if (!guardEnabled) {
+      return sendJson(res, 503, { error: "PresenceGuard Live Attendance is disabled." }), true;
+    }
+    const rl = await consumeRateLimit(`pg_chk:${session.userId}`, 30, 60, 30);
+    if (!rl.allowed) {
+      return sendJson(res, 429, { error: "Too many check-in attempts. Wait a few seconds before scanning again." }), true;
+    }
+    const body = await readJsonBody(req);
+    const sessionId = String(body.sessionId ?? "").trim();
+    const rawQrToken = String(body.qrToken ?? "").trim();
+    const attemptChallenge = String(body.attemptChallenge ?? "").trim();
+    const accuracyRaw = body.accuracyMeters;
+    const accuracyMeters = typeof accuracyRaw === "number" ? accuracyRaw : Number(accuracyRaw);
+    if (!sessionId || !rawQrToken) {
+      return sendJson(res, 400, { error: "Live session ID and scanned QR challenge are required." }), true;
+    }
+    const devCheck = await verifyApprovedAttendanceDevice({ req, userId: session.userId, ua });
+    if (!devCheck.approved) {
+      return sendJson(res, 403, { error: devCheck.error, code: devCheck.code }), true;
+    }
+    const attCheck = verifyAttemptChallenge({
+      token: attemptChallenge,
+      userId: session.userId,
+      studentId: student.id,
+      sessionId,
+      deviceId: devCheck.deviceId
+    });
+    if (!attCheck.ok) {
+      return sendJson(res, 403, { error: attCheck.error, code: "ATTEMPT_CHALLENGE_INVALID" }), true;
+    }
+    const nowMs = Date.now();
+    const { data: qr } = await db.from("qr_attendance_tokens").select("*, subject:subjects(code, name)").eq("id", sessionId).maybeSingle();
+    if (!qr || qr.session_mode !== "presence_guard") {
+      return sendJson(res, 404, { error: "Live attendance session not found." }), true;
+    }
+    if (qr.division_id !== student.division_id || qr.batch_id && qr.batch_id !== student.batch_id) {
+      return sendJson(res, 403, { error: "You are not enrolled in this class division or practical batch." }), true;
+    }
+    if (!qr.is_active || qr.finalized_session_id || nowMs > new Date(String(qr.expires_at)).getTime()) {
+      return sendJson(res, 410, { error: "Live attendance session has ended or expired.", code: "SESSION_EXPIRED" }), true;
+    }
+    const { data: existingCheckin } = await db.from("qr_checkins").select("id, verification_status").eq("qr_token_id", sessionId).eq("student_id", student.id).maybeSingle();
+    if (existingCheckin && (existingCheckin.verification_status === "verified" || existingCheckin.verification_status === "assisted_verified")) {
+      return sendJson(res, 409, {
+        error: "Attendance has already been verified for this lecture session.",
+        code: "DUPLICATE_CHECKIN"
+      }), true;
+    }
+    const snapshot = qr.campus_snapshot ?? {};
+    let distanceMeters = null;
+    let withinGeofence = null;
+    if (snapshot.geofencing_enabled) {
+      if (typeof snapshot.latitude !== "number" || typeof snapshot.longitude !== "number") {
+        return sendJson(res, 503, { error: "Campus geofencing coordinates missing for this session.", code: "CAMPUS_NOT_CONFIGURED" }), true;
+      }
+      const coordVal = validateCoordinates(body.latitude, body.longitude);
+      if (!coordVal.ok) {
+        await recordPresenceAttempt({
+          qrTokenId: sessionId,
+          studentId: student.id,
+          trustedDeviceId: devCheck.deviceId,
+          outcome: "rejected",
+          failureCode: "LOCATION_MISSING",
+          failureReason: coordVal.error,
+          deviceVerified: true
+        });
+        return sendJson(res, 400, { error: coordVal.error, code: "LOCATION_MISSING" }), true;
+      }
+      const maxAcc = Number(snapshot.max_accuracy_meters ?? 100);
+      if (!Number.isFinite(accuracyMeters) || accuracyMeters <= 0 || accuracyMeters > maxAcc) {
+        const msg = `Location accuracy (${Number.isFinite(accuracyMeters) ? `${Math.round(accuracyMeters)}m` : "unknown"}) exceeds campus threshold (${maxAcc}m). Move near a window or request Teacher-Assisted Verification.`;
+        await recordPresenceAttempt({
+          qrTokenId: sessionId,
+          studentId: student.id,
+          trustedDeviceId: devCheck.deviceId,
+          outcome: "rejected",
+          failureCode: "LOW_ACCURACY",
+          failureReason: msg,
+          reportedAccuracyMeters: Number.isFinite(accuracyMeters) ? Math.round(accuracyMeters) : null,
+          withinGeofence: false,
+          deviceVerified: true
+        });
+        return sendJson(res, 403, { error: msg, code: "LOW_ACCURACY", maxAccuracyMeters: maxAcc }), true;
+      }
+      distanceMeters = computeHaversineMeters(coordVal.lat, coordVal.lng, snapshot.latitude, snapshot.longitude);
+      const maxRadius = Number(snapshot.radius_meters ?? 100);
+      withinGeofence = distanceMeters <= maxRadius;
+      if (!withinGeofence) {
+        const msg = `Outside campus attendance boundary (${distanceMeters}m from ${snapshot.campus_name || "campus"}, allowed radius ${maxRadius}m).`;
+        await recordPresenceAttempt({
+          qrTokenId: sessionId,
+          studentId: student.id,
+          trustedDeviceId: devCheck.deviceId,
+          outcome: "rejected",
+          failureCode: "OUTSIDE_CAMPUS",
+          failureReason: msg,
+          distanceMeters,
+          reportedAccuracyMeters: Math.round(accuracyMeters),
+          withinGeofence: false,
+          deviceVerified: true
+        });
+        await db.from("qr_checkins").upsert(
+          {
+            qr_token_id: sessionId,
+            student_id: student.id,
+            verification_status: "rejected",
+            verification_method: "automatic",
+            failure_reason: msg,
+            distance_meters: distanceMeters,
+            accuracy_meters: Math.round(accuracyMeters),
+            device_id: devCheck.deviceId,
+            checked_in_at: new Date(nowMs).toISOString(),
+            updated_at: new Date(nowMs).toISOString()
+          },
+          { onConflict: "qr_token_id,student_id" }
+        );
+        return sendJson(res, 403, { error: msg, code: "OUTSIDE_CAMPUS", distanceMeters, radiusMeters: maxRadius }), true;
+      }
+    }
+    const qrVerify = verifyQrSlotToken({
+      rawToken: rawQrToken,
+      expectedSessionId: sessionId,
+      secretSalt: String(qr.qr_secret_salt ?? ""),
+      rotationSeconds: Number(qr.rotation_seconds ?? DEFAULT_QR_ROTATION_SECONDS),
+      nowMs
+    });
+    if (!qrVerify.ok) {
+      await recordPresenceAttempt({
+        qrTokenId: sessionId,
+        studentId: student.id,
+        trustedDeviceId: devCheck.deviceId,
+        outcome: "rejected",
+        failureCode: qrVerify.code,
+        failureReason: qrVerify.error,
+        distanceMeters,
+        reportedAccuracyMeters: Number.isFinite(accuracyMeters) ? Math.round(accuracyMeters) : null,
+        withinGeofence,
+        deviceVerified: true,
+        qrWindowSlot: qrVerify.slot
+      });
+      return sendJson(res, qrVerify.code === "QR_EXPIRED" ? 410 : 403, {
+        error: qrVerify.error,
+        code: qrVerify.code
+      }), true;
+    }
+    const checkedAtIso = new Date(nowMs).toISOString();
+    const recordValues = {
+      verification_status: "verified",
+      verification_method: "automatic",
+      failure_reason: null,
+      distance_meters: distanceMeters,
+      accuracy_meters: Number.isFinite(accuracyMeters) ? Math.round(accuracyMeters) : null,
+      device_id: devCheck.deviceId,
+      checked_in_at: checkedAtIso,
+      updated_at: checkedAtIso
+    };
+    if (!existingCheckin) {
+      const { error: insErr } = await db.from("qr_checkins").insert({
+        qr_token_id: sessionId,
+        student_id: student.id,
+        ...recordValues
+      });
+      if (insErr) {
+        return sendJson(res, insErr.code === "23505" ? 409 : 500, {
+          error: insErr.code === "23505" ? "Attendance has already been verified for this lecture session." : "Unable to record attendance check-in.",
+          ...insErr.code === "23505" ? { code: "DUPLICATE_CHECKIN" } : {}
+        }), true;
+      }
+    } else {
+      const { data: transitioned, error: updErr } = await db.from("qr_checkins").update(recordValues).eq("id", existingCheckin.id).in("verification_status", ["rejected", "pending_teacher"]).select("id").maybeSingle();
+      if (updErr) {
+        return sendJson(res, 500, { error: "Unable to record attendance check-in." }), true;
+      }
+      if (!transitioned) {
+        return sendJson(res, 409, {
+          error: "Attendance has already been verified for this lecture session.",
+          code: "DUPLICATE_CHECKIN"
+        }), true;
+      }
+    }
+    const liveCacheKey = `${buildCacheKey("default", "teacher", String(qr.teacher_id), "pg_live")}:${sessionId}`;
+    await Promise.all([
+      recordPresenceAttempt({
+        qrTokenId: sessionId,
+        studentId: student.id,
+        trustedDeviceId: devCheck.deviceId,
+        outcome: "verified",
+        distanceMeters,
+        reportedAccuracyMeters: Number.isFinite(accuracyMeters) ? Math.round(accuracyMeters) : null,
+        withinGeofence,
+        deviceVerified: true,
+        qrWindowSlot: qrVerify.slot
+      }),
+      redisDeleteKeys([
+        buildCacheKey("default", "student", student.id, "overview"),
+        liveCacheKey
+      ])
+    ]);
+    const sub = qr.subject;
+    sendJson(res, 200, {
+      ok: true,
+      verificationStatus: "verified",
+      checkedInAt: checkedAtIso,
+      subjectCode: sub?.code ?? null,
+      subjectName: sub?.name ?? null,
+      sessionDate: qr.session_date,
+      distanceMeters
+    });
+    return true;
+  }
+  if (subPath === "/student/assist-request" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    const sessionId = String(body.sessionId ?? "").trim();
+    const issueType = String(body.issueType ?? "location_unavailable").trim();
+    const reason = String(body.reason ?? "").trim();
+    if (!sessionId || reason.length < 5) {
+      return sendJson(res, 400, { error: "Live session ID and a clear explanation (min 5 characters) are required." }), true;
+    }
+    const { data: qr } = await db.from("qr_attendance_tokens").select("id, teacher_id, division_id, batch_id, is_active, expires_at, finalized_session_id").eq("id", sessionId).maybeSingle();
+    if (!qr || qr.division_id !== student.division_id || qr.batch_id && qr.batch_id !== student.batch_id) {
+      return sendJson(res, 404, { error: "Active class session not found for your enrollment." }), true;
+    }
+    if (qr.finalized_session_id) {
+      return sendJson(res, 409, { error: "Session already finalized. Submit an Attendance Correction request instead." }), true;
+    }
+    const { data: existing } = await db.from("qr_checkins").select("verification_status").eq("qr_token_id", sessionId).eq("student_id", student.id).maybeSingle();
+    if (existing && (existing.verification_status === "verified" || existing.verification_status === "assisted_verified")) {
+      return sendJson(res, 409, { error: "Your attendance for this session is already verified." }), true;
+    }
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const fullReason = `[${issueType}] ${reason}`.slice(0, 240);
+    await db.from("qr_checkins").upsert(
+      {
+        qr_token_id: sessionId,
+        student_id: student.id,
+        verification_status: "pending_teacher",
+        verification_method: "teacher_assisted",
+        failure_reason: fullReason,
+        checked_in_at: nowIso,
+        updated_at: nowIso
+      },
+      { onConflict: "qr_token_id,student_id" }
+    );
+    const liveCacheKey = `${buildCacheKey("default", "teacher", String(qr.teacher_id), "pg_live")}:${sessionId}`;
+    await Promise.all([
+      recordPresenceAttempt({
+        qrTokenId: sessionId,
+        studentId: student.id,
+        outcome: "pending_teacher",
+        failureCode: issueType.toUpperCase(),
+        failureReason: fullReason,
+        deviceVerified: false
+      }),
+      redisDeleteKeys([liveCacheKey])
+    ]);
+    sendJson(res, 200, { ok: true, verificationStatus: "pending_teacher" });
+    return true;
+  }
+  return false;
+}
+
 // server/router.ts
 async function dispatchApiRequest(rawUrl, req, res) {
   const urlObj = new URL(rawUrl || "/", "http://localhost");
   const pathOnly = urlObj.pathname.replace(/^\/api/, "") || "/";
   const startedAt = performance.now();
-  const correlationId = typeof req.headers["x-request-id"] === "string" && req.headers["x-request-id"].trim() ? req.headers["x-request-id"].trim().slice(0, 64) : crypto7.randomUUID();
+  const correlationId = typeof req.headers["x-request-id"] === "string" && req.headers["x-request-id"].trim() ? req.headers["x-request-id"].trim().slice(0, 64) : crypto9.randomUUID();
   const originalEnd = res.end.bind(res);
   res.end = ((...args) => {
     const durationMs = Number((performance.now() - startedAt).toFixed(1));
@@ -7438,6 +8970,10 @@ async function dispatchApiRequest(rawUrl, req, res) {
   try {
     if (pathOnly === "/jobs/qstash") {
       const handled = await handleQstashCallback(req, res);
+      if (handled) return;
+    }
+    if (pathOnly.startsWith("/presence/")) {
+      const handled = await handlePresenceRoute(pathOnly.slice("/presence".length), req, res);
       if (handled) return;
     }
     if (pathOnly.startsWith("/notifications/")) {

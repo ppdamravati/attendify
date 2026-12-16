@@ -22,6 +22,8 @@ interface TrustedDeviceItem {
   lastSeenAt: string;
   expiresAt: string | null;
   isCurrent: boolean;
+  isAttendanceApproved?: boolean;
+  attendanceApprovedAt?: string | null;
 }
 
 export function ProfileView() {
@@ -801,6 +803,11 @@ export function AccountSettingsView() {
                       {dev.isCurrent && (
                         <span className="px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/40 text-[#059669] text-[10px] font-semibold">
                           Current Device
+                        </span>
+                      )}
+                      {dev.isAttendanceApproved && (
+                        <span className="px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/40 text-[#4F46E5] dark:text-[#818CF8] text-[10px] font-semibold">
+                          Attendance Approved
                         </span>
                       )}
                     </div>

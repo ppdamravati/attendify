@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Save, XCircle } from 'lucide-react';
+import { CheckCircle2, Crosshair, MapPin, Save, ShieldCheck, Smartphone, XCircle } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
+import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { StatusBadge } from '../../components/ui/StatusBadge';
@@ -25,12 +26,80 @@ const WORKING_DAY_LABELS = [
   { num: 6, label: 'Sat' },
 ];
 
+interface CampusSecurityConfig {
+  enable_presence_guard: boolean;
+  campus_name: string;
+  campus_latitude: string;
+  campus_longitude: string;
+  campus_radius_meters: number;
+  geofencing_enabled: boolean;
+  max_location_accuracy_meters: number;
+  approved_attendance_devices_limit: number;
+  live_attendance_session_minutes: number;
+}
+
+interface AttendanceDeviceRequestRow {
+  id: string;
+  requested_device_label: string | null;
+  reason: string;
+  status: string;
+  created_at: string;
+  student?: { full_name?: string; roll_number?: string; prn_number?: string } | null;
+}
+
 export function AdminSettingsPage() {
   const { refreshAuthData } = useAuth();
   const { showToast } = useToast();
   const [settings, setSettings] = useState<InstitutionSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+
+  const [campusSec, setCampusSec] = useState<CampusSecurityConfig>({
+    enable_presence_guard: true,
+    campus_name: 'Main Campus',
+    campus_latitude: '',
+    campus_longitude: '',
+    campus_radius_meters: 100,
+    geofencing_enabled: false,
+    max_location_accuracy_meters: 100,
+    approved_attendance_devices_limit: 1,
+    live_attendance_session_minutes: 2,
+  });
+  const [deviceRequests, setDeviceRequests] = useState<AttendanceDeviceRequestRow[]>([]);
+  const [savingCampus, setSavingCampus] = useState(false);
+  const [detectingLoc, setDetectingLoc] = useState(false);
+
+  const loadCampusSecurity = useCallback(async () => {
+    const res = await apiRequest<{
+      campusSecurity: {
+        enable_presence_guard: boolean;
+        campus_name: string;
+        campus_latitude: number | null;
+        campus_longitude: number | null;
+        campus_radius_meters: number;
+        geofencing_enabled: boolean;
+        max_location_accuracy_meters: number;
+        approved_attendance_devices_limit: number;
+        live_attendance_session_minutes: number;
+      };
+      deviceRequests: AttendanceDeviceRequestRow[];
+    }>('/api/admin/campus-security', { method: 'GET' });
+    if (res.ok && res.data) {
+      const cs = res.data.campusSecurity;
+      setCampusSec({
+        enable_presence_guard: cs.enable_presence_guard,
+        campus_name: cs.campus_name,
+        campus_latitude: cs.campus_latitude !== null ? String(cs.campus_latitude) : '',
+        campus_longitude: cs.campus_longitude !== null ? String(cs.campus_longitude) : '',
+        campus_radius_meters: cs.campus_radius_meters,
+        geofencing_enabled: cs.geofencing_enabled,
+        max_location_accuracy_meters: cs.max_location_accuracy_meters,
+        approved_attendance_devices_limit: cs.approved_attendance_devices_limit,
+        live_attendance_session_minutes: cs.live_attendance_session_minutes,
+      });
+      setDeviceRequests(res.data.deviceRequests ?? []);
+    }
+  }, []);
 
   useEffect(() => {
     supabase
@@ -42,7 +111,74 @@ export function AdminSettingsPage() {
         if (data) setSettings(data as InstitutionSettings);
         setLoading(false);
       });
-  }, []);
+    void loadCampusSecurity();
+  }, [loadCampusSecurity]);
+
+  const handleUseCurrentLocation = () => {
+    if (!navigator.geolocation) {
+      showToast('Geolocation unsupported', { message: 'Use a browser supporting location services.', variant: 'error' });
+      return;
+    }
+    setDetectingLoc(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setDetectingLoc(false);
+        setCampusSec((c) => ({
+          ...c,
+          campus_latitude: pos.coords.latitude.toFixed(6),
+          campus_longitude: pos.coords.longitude.toFixed(6),
+        }));
+        showToast('Campus coordinates captured', {
+          message: `Accuracy ±${Math.round(pos.coords.accuracy)}m`,
+          variant: 'success',
+        });
+      },
+      (err) => {
+        setDetectingLoc(false);
+        showToast('Location detection failed', { message: err.message, variant: 'error' });
+      },
+      { enableHighAccuracy: true, timeout: 12_000, maximumAge: 0 }
+    );
+  };
+
+  const handleSaveCampusSecurity = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingCampus(true);
+    const res = await apiRequest('/api/admin/campus-security', {
+      method: 'POST',
+      body: {
+        enable_presence_guard: campusSec.enable_presence_guard,
+        campus_name: campusSec.campus_name.trim(),
+        campus_latitude: campusSec.campus_latitude.trim() === '' ? null : Number(campusSec.campus_latitude),
+        campus_longitude: campusSec.campus_longitude.trim() === '' ? null : Number(campusSec.campus_longitude),
+        campus_radius_meters: Number(campusSec.campus_radius_meters),
+        geofencing_enabled: campusSec.geofencing_enabled,
+        max_location_accuracy_meters: Number(campusSec.max_location_accuracy_meters),
+        approved_attendance_devices_limit: Number(campusSec.approved_attendance_devices_limit),
+        live_attendance_session_minutes: Number(campusSec.live_attendance_session_minutes),
+      },
+    });
+    setSavingCampus(false);
+    if (!res.ok) {
+      showToast('Failed to update Campus Security', { message: res.error ?? undefined, variant: 'error' });
+      return;
+    }
+    await Promise.all([refreshAuthData(), loadCampusSecurity()]);
+    showToast('Campus & Attendance Security saved and audited', { variant: 'success' });
+  };
+
+  const handleReviewDeviceRequest = async (requestId: string, decision: 'approved' | 'rejected') => {
+    const res = await apiRequest('/api/presence/teacher/device-requests/review', {
+      method: 'POST',
+      body: { requestId, decision, notes: `${decision} by Administrator` },
+    });
+    if (!res.ok) {
+      showToast('Action failed', { message: res.error ?? undefined, variant: 'error' });
+      return;
+    }
+    showToast(`Device request ${decision}`, { variant: decision === 'approved' ? 'success' : 'info' });
+    void loadCampusSecurity();
+  };
 
   const toggleDay = (dayNum: number) => {
     if (!settings) return;
@@ -424,6 +560,193 @@ export function AdminSettingsPage() {
           {saving ? 'Saving...' : 'Save Settings'}
         </button>
       </form>
+
+      {/* Campus & Attendance Security (MFA-Protected PresenceGuard Geofence Configuration) */}
+      <form id="campus-security" onSubmit={handleSaveCampusSecurity} className="card-surface p-6 space-y-5 border-l-4 border-l-[#4F46E5]">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-lg font-bold flex items-center gap-2">
+              <MapPin className="w-5 h-5 text-[#4F46E5]" />
+              Campus &amp; Attendance Security
+            </h2>
+            <p className="text-xs text-[#64748B]">
+              Configure Attendify PresenceGuard campus geofencing, 5-second rotating QR duration, and per-student approved attendance devices. All edits require verified Admin MFA (AAL2) and are recorded in the immutable audit log.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={detectingLoc}
+            onClick={handleUseCurrentLocation}
+            className="btn-secondary text-xs shrink-0"
+          >
+            <Crosshair className="w-4 h-4 text-[#4F46E5]" />
+            {detectingLoc ? 'Detecting GPS...' : 'Use Current Location'}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div>
+            <label className="block text-xs font-semibold mb-1.5">Campus Name</label>
+            <input
+              type="text"
+              required
+              minLength={2}
+              value={campusSec.campus_name}
+              onChange={(e) => setCampusSec((c) => ({ ...c, campus_name: e.target.value }))}
+              className="input-field"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1.5">Campus Latitude (-90 to 90)</label>
+            <input
+              type="number"
+              step="any"
+              min={-90}
+              max={90}
+              value={campusSec.campus_latitude}
+              onChange={(e) => setCampusSec((c) => ({ ...c, campus_latitude: e.target.value }))}
+              placeholder="e.g. 20.937421"
+              className="input-field font-mono"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1.5">Campus Longitude (-180 to 180)</label>
+            <input
+              type="number"
+              step="any"
+              min={-180}
+              max={180}
+              value={campusSec.campus_longitude}
+              onChange={(e) => setCampusSec((c) => ({ ...c, campus_longitude: e.target.value }))}
+              placeholder="e.g. 77.779551"
+              className="input-field font-mono"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+          <div>
+            <label className="block text-xs font-semibold mb-1.5">Attendance Radius (m)</label>
+            <input
+              type="number"
+              min={20}
+              max={5000}
+              value={campusSec.campus_radius_meters}
+              onChange={(e) => setCampusSec((c) => ({ ...c, campus_radius_meters: Number(e.target.value) }))}
+              className="input-field tabular-metrics"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1.5">Max GPS Accuracy (m)</label>
+            <input
+              type="number"
+              min={10}
+              max={1000}
+              value={campusSec.max_location_accuracy_meters}
+              onChange={(e) => setCampusSec((c) => ({ ...c, max_location_accuracy_meters: Number(e.target.value) }))}
+              className="input-field tabular-metrics"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1.5">Approved Devices / Student</label>
+            <input
+              type="number"
+              min={1}
+              max={5}
+              value={campusSec.approved_attendance_devices_limit}
+              onChange={(e) => setCampusSec((c) => ({ ...c, approved_attendance_devices_limit: Number(e.target.value) }))}
+              className="input-field tabular-metrics"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1.5">Live Session Duration (mins)</label>
+            <input
+              type="number"
+              min={1}
+              max={60}
+              value={campusSec.live_attendance_session_minutes}
+              onChange={(e) => setCampusSec((c) => ({ ...c, live_attendance_session_minutes: Number(e.target.value) }))}
+              className="input-field tabular-metrics"
+            />
+          </div>
+        </div>
+
+        <div className="space-y-3 pt-2 border-t border-[#E2E8F0] dark:border-[#3F3F46]">
+          <label className="flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <p className="text-sm font-medium">Enable Attendify PresenceGuard Live</p>
+              <p className="text-xs text-[#64748B]">Activates 5-second rotating QR verification, approved attendance device binding, and live dashboards.</p>
+            </div>
+            <input
+              type="checkbox"
+              checked={campusSec.enable_presence_guard}
+              onChange={(e) => setCampusSec((c) => ({ ...c, enable_presence_guard: e.target.checked }))}
+              className="w-4 h-4 accent-[#4F46E5]"
+            />
+          </label>
+          <label className="flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <p className="text-sm font-medium">Enforce Campus Geofencing Boundary</p>
+              <p className="text-xs text-[#64748B]">Requires students to verify GPS within {campusSec.campus_radius_meters}m of {campusSec.campus_name || 'campus'} before scanning.</p>
+            </div>
+            <input
+              type="checkbox"
+              checked={campusSec.geofencing_enabled}
+              onChange={(e) => setCampusSec((c) => ({ ...c, geofencing_enabled: e.target.checked }))}
+              className="w-4 h-4 accent-[#4F46E5]"
+            />
+          </label>
+        </div>
+
+        <button type="submit" disabled={savingCampus} className="btn-primary">
+          <ShieldCheck className="w-4 h-4" />
+          {savingCampus ? 'Saving & Auditing...' : 'Save Campus & Attendance Security'}
+        </button>
+      </form>
+
+      {/* Pending Student Attendance Device Replacement Requests */}
+      <div className="card-surface p-6 space-y-4">
+        <h2 className="font-display text-base font-bold flex items-center gap-2">
+          <Smartphone className="w-4 h-4 text-[#4F46E5]" />
+          Student Attendance Device Requests ({deviceRequests.filter((r) => r.status === 'pending').length} Pending)
+        </h2>
+        {deviceRequests.length === 0 ? (
+          <p className="text-xs text-[#64748B]">No attendance device replacement requests recorded yet.</p>
+        ) : (
+          <div className="divide-y divide-[#E2E8F0] dark:divide-[#3F3F46] text-xs">
+            {deviceRequests.map((req) => (
+              <div key={req.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <p className="font-semibold text-sm">
+                    {req.student?.full_name} <span className="font-mono text-xs text-[#64748B]">({req.student?.roll_number})</span>
+                  </p>
+                  <p className="text-[#64748B]">{req.requested_device_label} · Reason: {req.reason}</p>
+                </div>
+                {req.status === 'pending' ? (
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleReviewDeviceRequest(req.id, 'approved')}
+                      className="btn-primary text-xs px-3 py-1.5"
+                    >
+                      Approve Transfer
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleReviewDeviceRequest(req.id, 'rejected')}
+                      className="btn-secondary text-xs px-3 py-1.5 text-[#DC2626]"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                ) : (
+                  <StatusBadge status={req.status} />
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

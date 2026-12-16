@@ -306,9 +306,23 @@ export async function handleRestGateway(
 
   const db = getServerDb();
 
-  // Strictly block client writes to immutable audit / email / registration logs
-  if (method !== 'GET' && ['security_audit_logs', 'email_delivery_logs', 'notification_outbox'].includes(targetName)) {
-    return sendJson(res, 403, { error: 'Audit logs are immutable.' }), true;
+  // Strictly block client writes to immutable audit / email / registration / PresenceGuard server-only logs
+  if (
+    method !== 'GET' &&
+    ['security_audit_logs', 'email_delivery_logs', 'notification_outbox', 'presence_guard_attempts', 'attendance_device_requests'].includes(
+      targetName
+    )
+  ) {
+    return sendJson(res, 403, { error: 'This security table cannot be modified directly.' }), true;
+  }
+
+  // Never allow qr_secret_salt projection on qr_attendance_tokens via REST gateway
+  if (targetName === 'qr_attendance_tokens' && method === 'GET') {
+    const safeQrCols =
+      'id,teacher_id,subject_id,division_id,batch_id,academic_year_id,semester_id,session_date,time_slot_id,lecture_type,token_code,short_pin,expires_at,is_active,finalized_session_id,session_mode,rotation_seconds,started_at,ended_at,campus_snapshot,teacher_notes,created_at';
+    if (!selectParam || selectParam.includes('*') || selectParam.includes('qr_secret_salt')) {
+      parsedUrl.searchParams.set('select', safeQrCols);
+    }
   }
 
   if (session.role === 'admin' && !(await isAdminMfaSatisfied(session))) {
@@ -332,14 +346,42 @@ export async function handleRestGateway(
 
   // Admin: already AAL2 verified above when TOTP enrolled
   if (session.role === 'admin') {
+    let forwardPayload = payload;
     if (targetName === 'institution_settings' && method !== 'GET') {
+      // Campus & Attendance Security fields MUST be updated via /api/admin/campus-security so old/new audit diffs are captured
+      if (forwardPayload && typeof forwardPayload === 'object' && !Array.isArray(forwardPayload)) {
+        const sanitized = { ...(forwardPayload as Record<string, unknown>) };
+        for (const k of [
+          'enable_presence_guard',
+          'campus_name',
+          'campus_latitude',
+          'campus_longitude',
+          'campus_radius_meters',
+          'geofencing_enabled',
+          'max_location_accuracy_meters',
+          'approved_attendance_devices_limit',
+          'live_attendance_session_minutes',
+        ]) {
+          delete sanitized[k];
+        }
+        forwardPayload = sanitized;
+      }
       invalidateInstitutionSettingsCache();
     }
 
-    return forwardRest(cfg.supabaseUrl, cfg.supabaseSecretKey, method, pathAndQuery, payload, preferHeader, res, {
-      targetName,
-      userId: session.userId,
-    });
+    return forwardRest(
+      cfg.supabaseUrl,
+      cfg.supabaseSecretKey,
+      method,
+      `${parsedUrl.pathname}${parsedUrl.search}`,
+      forwardPayload,
+      preferHeader,
+      res,
+      {
+        targetName,
+        userId: session.userId,
+      }
+    );
   }
 
   // Student least-privilege isolation

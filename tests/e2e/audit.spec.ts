@@ -176,6 +176,72 @@ async function mockAuthenticatedRole(page: Page, role: 'student' | 'teacher' | '
     });
   });
 
+  await page.route('**/api/presence/student/active', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ok: true,
+        presenceGuardEnabled: true,
+        serverNowMs: Date.now(),
+        activeSession: {
+          id: 'pg-sess-e2e-1',
+          subject_id: 'sub1',
+          division_id: 'div1',
+          batch_id: null,
+          session_date: '2026-12-16',
+          lecture_type: 'Theory',
+          started_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 120_000).toISOString(),
+          rotation_seconds: 5,
+          subject: { id: 'sub1', code: 'BCA501', name: 'Cloud Computing' },
+          teacher: { id: 'teach-e2e-1', profile: { full_name: 'Prof. Patil' } },
+          time_slot: { id: 'slot-1', label: '09:00 - 10:00' },
+        },
+        myCheckin: null,
+        deviceStatus: { state: 'approved', deviceId: 'dev-e2e-1' },
+        campusPolicy: {
+          enablePresenceGuard: true,
+          campusName: 'HVPM Main Campus',
+          geofencingEnabled: true,
+          radiusMeters: 100,
+          maxAccuracyMeters: 100,
+          rotationSeconds: 5,
+        },
+      }),
+    });
+  });
+
+  await page.route('**/api/presence/teacher/sessions/active', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ ok: true, presenceGuardEnabled: true, serverNowMs: Date.now(), sessions: [] }),
+    });
+  });
+
+  await page.route('**/api/admin/campus-security', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ok: true,
+        campusSecurity: {
+          enable_presence_guard: true,
+          campus_name: 'HVPM Main Campus',
+          campus_latitude: 20.9374,
+          campus_longitude: 77.7796,
+          campus_radius_meters: 100,
+          geofencing_enabled: true,
+          max_location_accuracy_meters: 100,
+          approved_attendance_devices_limit: 1,
+          live_attendance_session_minutes: 2,
+        },
+        deviceRequests: [],
+      }),
+    });
+  });
+
   await page.route('**/api/dashboard/admin/overview', async (route) => {
     await route.fulfill({
       status: 200,
@@ -284,6 +350,24 @@ async function mockAuthenticatedRole(page: Page, role: 'student' | 'teacher' | '
       });
       return;
     }
+    if (pq.includes('/rest/v1/institution_settings')) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id: 'inst-e2e-1',
+          institution_name: 'Attendify College',
+          institution_code: 'AIT-01',
+          min_attendance_percentage: 75,
+          warning_threshold_percentage: 80,
+          late_policy: 'count_as_present',
+          require_correction_approval: true,
+          allow_student_self_registration: true,
+          timezone: 'Asia/Kolkata',
+        }),
+      });
+      return;
+    }
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([]) });
   });
 }
@@ -368,7 +452,7 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
 
     await page.goto('/teacher/qr-attendance');
     await expect(page.getByRole('heading', { name: /QR Lecture Check-In/i })).toBeVisible();
-    await expect(page.getByRole('button', { name: /Generate Temporary QR Code/i })).toBeVisible();
+    await expect(page.getByRole('button', { name: /Start Live Attendance/i })).toBeVisible();
 
     await page.goto('/teacher/dashboard');
     await expect(page.getByText(/Assigned Subjects/i).first()).toBeVisible();
@@ -854,6 +938,27 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
       page.getByRole('button', { name: /Sign out & forget this device/i }).first().click(),
     ]);
     expect(logoutPayloads[0]?.forgetDevice).toBe(true);
+
+    expect(diag.pageErrors).toEqual([]);
+    expect(diag.serverErrors).toEqual([]);
+  });
+
+  test('PresenceGuard Live student dashboard card, countdown, device badge, and Admin Campus Security UI render cleanly', async ({ page }) => {
+    const diag = attachDiagnostics(page);
+    await mockAuthenticatedRole(page, 'student');
+
+    await page.goto('/student/dashboard');
+    await expect(page.getByText(/Attendify PresenceGuard Live/i)).toBeVisible();
+    await expect(page.getByText(/Approved Attendance Device Verified/i)).toBeVisible();
+    await expect(page.getByText(/Campus Geofence: HVPM Main Campus \(100m radius/i)).toBeVisible();
+    await expect(page.getByRole('button', { name: /Scan QR & Check In/i })).toBeVisible();
+
+    await page.unrouteAll();
+    await mockAuthenticatedRole(page, 'admin');
+    await page.goto('/admin/settings');
+    await expect(page.getByRole('heading', { name: /Campus & Attendance Security/i })).toBeVisible();
+    await expect(page.getByRole('button', { name: /Use Current Location/i })).toBeVisible();
+    await expect(page.getByRole('button', { name: /Save Campus & Attendance Security/i })).toBeVisible();
 
     expect(diag.pageErrors).toEqual([]);
     expect(diag.serverErrors).toEqual([]);

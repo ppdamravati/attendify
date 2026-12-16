@@ -10,6 +10,7 @@ import {
   FileEdit,
   GitPullRequest,
   History,
+  QrCode,
 } from 'lucide-react';
 import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
@@ -113,10 +114,16 @@ export function TeacherOverviewPage() {
             {getGreetingInKolkata()}, {profile?.full_name}
           </h1>
         </div>
-        <Link to="/teacher/take-attendance" className="btn-primary">
-          <ClipboardCheck className="w-4 h-4" />
-          Take Attendance
-        </Link>
+        <div className="flex flex-wrap gap-2">
+          <Link to="/teacher/qr-attendance" className="btn-secondary">
+            <QrCode className="w-4 h-4" />
+            Start Live Attendance
+          </Link>
+          <Link to="/teacher/take-attendance" className="btn-primary">
+            <ClipboardCheck className="w-4 h-4" />
+            Take Attendance
+          </Link>
+        </div>
       </div>
 
       {error && !data && (

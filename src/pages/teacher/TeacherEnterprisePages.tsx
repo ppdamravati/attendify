@@ -4,10 +4,14 @@ import {
   BarChart3,
   CheckCircle2,
   Clock,
-  Copy,
+  Maximize2,
+  Minimize2,
+  PlusCircle,
   QrCode,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
+  Smartphone,
   Users,
   XCircle,
 } from 'lucide-react';
@@ -22,6 +26,7 @@ import {
 } from 'recharts';
 import QRCode from 'qrcode';
 import { supabase } from '../../lib/supabase';
+import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { EmptyState } from '../../components/ui/EmptyState';
@@ -42,7 +47,6 @@ import type {
   LeaveApplication,
   QrAttendanceToken,
   QrCheckin,
-  Student,
   TeacherSubjectAssignment,
   TimeSlot,
 } from '../../types/database';
@@ -536,8 +540,35 @@ export function TeacherLeavesPage() {
 }
 
 /* ============================================================================
- * 3. TEACHER OPTIONAL QR ATTENDANCE MODULE
+ * 3. TEACHER PRESENCEGUARD LIVE & QR ATTENDANCE MODULE
  * ============================================================================ */
+
+interface QrSlotItem {
+  token: string;
+  slot: number;
+  validFromMs: number;
+  validUntilMs: number;
+}
+
+interface LiveAttemptItem {
+  id: string;
+  student_id: string;
+  verification_outcome: string;
+  failure_code: string | null;
+  failure_reason: string | null;
+  distance_meters: number | null;
+  reported_accuracy_meters: number | null;
+  created_at: string;
+  student?: { full_name?: string; roll_number?: string } | null;
+}
+
+interface LiveDeviceReqItem {
+  id: string;
+  requested_device_label: string | null;
+  reason: string;
+  status: string;
+  student?: { full_name?: string; roll_number?: string } | null;
+}
 
 export function TeacherQrAttendancePage() {
   const { teacher, settings } = useAuth();
@@ -552,40 +583,55 @@ export function TeacherQrAttendancePage() {
   const [batchId, setBatchId] = useState('');
   const [timeSlotId, setTimeSlotId] = useState('');
   const [lectureType, setLectureType] = useState<'Theory' | 'Practical' | 'Tutorial'>('Theory');
-  const [expiryMinutes, setExpiryMinutes] = useState(5);
+  const [expiryMinutes, setExpiryMinutes] = useState<number>(() => settings?.live_attendance_session_minutes ?? 2);
+  const [teacherNotes, setTeacherNotes] = useState('');
 
   const [activeToken, setActiveToken] = useState<QrAttendanceToken | null>(null);
+  const [qrSlots, setQrSlots] = useState<QrSlotItem[]>([]);
+  const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [qrDataUrl, setQrDataUrl] = useState('');
+  const [currentSlotMeta, setCurrentSlotMeta] = useState<{ slot: number; qrSecondsLeft: number; mainSecondsLeft: number }>({
+    slot: 0,
+    qrSecondsLeft: 5,
+    mainSecondsLeft: 0,
+  });
+
   const [checkins, setCheckins] = useState<QrCheckin[]>([]);
-  const [secondsLeft, setSecondsLeft] = useState(0);
+  const [roster, setRoster] = useState<Array<{ id: string; full_name: string; roll_number: string; prn_number: string }>>([]);
+  const [attempts, setAttempts] = useState<LiveAttemptItem[]>([]);
+  const [deviceRequests, setDeviceRequests] = useState<LiveDeviceReqItem[]>([]);
+  const [rosterTab, setRosterTab] = useState<'all' | 'verified' | 'pending' | 'rejected'>('all');
+
+  const [projectorMode, setProjectorMode] = useState(false);
   const [creating, setCreating] = useState(false);
   const [finalizing, setFinalizing] = useState(false);
+  const [extending, setExtending] = useState(false);
+
+  const [resolveTarget, setResolveTarget] = useState<{ studentId: string; studentName: string; rollNumber: string } | null>(null);
+  const [resolveDecision, setResolveDecision] = useState<'assisted_verified' | 'rejected'>('assisted_verified');
+  const [resolveReason, setResolveReason] = useState('');
+  const [resolving, setResolving] = useState(false);
 
   const loadInit = useCallback(async () => {
     if (!teacher) return;
     setLoading(true);
-    const [aRes, bRes, tsRes, tokRes] = await Promise.all([
+    const [aRes, bRes, tsRes, activePg] = await Promise.all([
       supabase
         .from('teacher_subject_assignments')
         .select('*, subject:subjects(*), division:divisions(*), semester:semesters(*), academic_year:academic_years(*)')
         .eq('teacher_id', teacher.id),
       supabase.from('batches').select('*').order('name'),
       supabase.from('time_slots').select('*').eq('is_active', true).order('sort_order'),
-      supabase
-        .from('qr_attendance_tokens')
-        .select('*, subject:subjects(code, name), division:divisions(name)')
-        .eq('teacher_id', teacher.id)
-        .eq('is_active', true)
-        .is('finalized_session_id', null)
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle(),
+      apiRequest<{ sessions: QrAttendanceToken[]; serverNowMs: number }>('/api/presence/teacher/sessions/active', { method: 'GET' }),
     ]);
 
     if (aRes.data) setAssignments(aRes.data as TeacherSubjectAssignment[]);
     if (bRes.data) setBatches(bRes.data as Batch[]);
     if (tsRes.data) setTimeSlots(tsRes.data as TimeSlot[]);
-    if (tokRes.data) setActiveToken(tokRes.data as QrAttendanceToken);
+    if (activePg.ok && activePg.data?.sessions?.[0]) {
+      setServerOffsetMs(activePg.data.serverNowMs - Date.now());
+      setActiveToken(activePg.data.sessions[0]);
+    }
     setLoading(false);
   }, [teacher]);
 
@@ -593,40 +639,102 @@ export function TeacherQrAttendancePage() {
     void loadInit();
   }, [loadInit]);
 
-  // Render QR image + poll check-ins reliably over API gateway (Realtime anon lacks cookie auth)
-  const loadCheckins = useCallback(async (tokenId: string) => {
-    const { data } = await supabase
-      .from('qr_checkins')
-      .select('*, student:students(id, full_name, roll_number, prn_number)')
-      .eq('qr_token_id', tokenId)
-      .order('checked_in_at', { ascending: false });
-    if (data) setCheckins(data as QrCheckin[]);
+  const loadLiveRoster = useCallback(async (tokenId: string) => {
+    const res = await apiRequest<{
+      session: QrAttendanceToken;
+      roster: Array<{ id: string; full_name: string; roll_number: string; prn_number: string }>;
+      checkins: QrCheckin[];
+      attempts: LiveAttemptItem[];
+      deviceRequests: LiveDeviceReqItem[];
+      serverNowMs: number;
+    }>(`/api/presence/teacher/sessions/${tokenId}/live`, { method: 'GET' });
+    if (res.ok && res.data) {
+      setServerOffsetMs(res.data.serverNowMs - Date.now());
+      setActiveToken(res.data.session);
+      setRoster(res.data.roster ?? []);
+      setCheckins(res.data.checkins ?? []);
+      setAttempts(res.data.attempts ?? []);
+      setDeviceRequests(res.data.deviceRequests ?? []);
+    }
   }, []);
 
+  const fetchQrBatch = useCallback(async (tokenId: string) => {
+    const res = await apiRequest<{
+      isActive: boolean;
+      expired: boolean;
+      serverNowMs: number;
+      slots: QrSlotItem[];
+    }>(`/api/presence/teacher/sessions/${tokenId}/qr`, { method: 'GET' });
+    if (res.ok && res.data) {
+      setServerOffsetMs(res.data.serverNowMs - Date.now());
+      if (!res.data.isActive) {
+        setQrSlots([]);
+        setQrDataUrl('');
+      } else {
+        setQrSlots(res.data.slots ?? []);
+      }
+    }
+  }, []);
+
+  const activeTokenId = activeToken?.id ?? null;
+
   useEffect(() => {
-    if (!activeToken) {
+    if (!activeTokenId) {
+      setQrSlots([]);
       setQrDataUrl('');
       setCheckins([]);
-      setSecondsLeft(0);
+      setRoster([]);
+      setAttempts([]);
       return;
     }
 
-    const checkinUrl = `${window.location.origin}/student/qr-checkin?token=${encodeURIComponent(activeToken.token_code)}`;
-    void QRCode.toDataURL(checkinUrl, { width: 260, margin: 2 }).then(setQrDataUrl);
-    setSecondsLeft(Math.max(0, Math.floor((new Date(activeToken.expires_at).getTime() - Date.now()) / 1000)));
-    void loadCheckins(activeToken.id);
+    void Promise.all([loadLiveRoster(activeTokenId), fetchQrBatch(activeTokenId)]);
+    const livePoll = window.setInterval(() => void loadLiveRoster(activeTokenId), 4000);
+    return () => window.clearInterval(livePoll);
+  }, [activeTokenId, fetchQrBatch, loadLiveRoster]);
 
-    const pollTimer = window.setInterval(() => void loadCheckins(activeToken.id), 3000);
-    const timer = window.setInterval(() => {
-      const diff = Math.max(0, Math.floor((new Date(activeToken.expires_at).getTime() - Date.now()) / 1000));
-      setSecondsLeft(diff);
-    }, 1000);
+  // Synchronized 5-second local QR rotation & batch refill without per-tick DB writes
+  useEffect(() => {
+    if (!activeToken) return;
+    let lastRenderedSlot = -1;
+    let refetchRequestedForSlot = -1;
 
-    return () => {
-      window.clearInterval(pollTimer);
-      window.clearInterval(timer);
+    const tick = () => {
+      const syncedNow = Date.now() + serverOffsetMs;
+      const mainLeft = Math.max(0, Math.ceil((new Date(activeToken.expires_at).getTime() - syncedNow) / 1000));
+      const rotSec = activeToken.rotation_seconds ?? 5;
+      const activeSlot = qrSlots.find((s) => syncedNow >= s.validFromMs && syncedNow < s.validUntilMs);
+
+      if (activeSlot) {
+        const qrLeft = Math.max(1, Math.ceil((activeSlot.validUntilMs - syncedNow) / 1000));
+        setCurrentSlotMeta({ slot: activeSlot.slot, qrSecondsLeft: qrLeft, mainSecondsLeft: mainLeft });
+
+        if (activeSlot.slot !== lastRenderedSlot) {
+          lastRenderedSlot = activeSlot.slot;
+          const qrUrl = `${window.location.origin}/student/qr-checkin?pg=${encodeURIComponent(activeSlot.token)}`;
+          void QRCode.toDataURL(qrUrl, { width: projectorMode ? 360 : 260, margin: 2 }).then(setQrDataUrl);
+        }
+
+        const futureRemaining = qrSlots.filter((s) => s.validUntilMs > syncedNow).length;
+        if (futureRemaining <= 2 && mainLeft > 0 && refetchRequestedForSlot !== activeSlot.slot) {
+          refetchRequestedForSlot = activeSlot.slot;
+          void fetchQrBatch(activeToken.id);
+        }
+      } else {
+        setCurrentSlotMeta({ slot: 0, qrSecondsLeft: rotSec, mainSecondsLeft: mainLeft });
+        if (mainLeft > 0 && activeToken.is_active && refetchRequestedForSlot === -1) {
+          refetchRequestedForSlot = 0;
+          void fetchQrBatch(activeToken.id);
+        } else if (mainLeft <= 0) {
+          setQrDataUrl('');
+        }
+      }
     };
-  }, [activeToken, loadCheckins]);
+
+    tick();
+    const timer = window.setInterval(tick, 250);
+    return () => window.clearInterval(timer);
+  }, [activeToken, fetchQrBatch, projectorMode, qrSlots, serverOffsetMs]);
 
   if (settings && settings.enable_qr_attendance === false) {
     return (
@@ -642,124 +750,133 @@ export function TeacherQrAttendancePage() {
     ? batches.filter((b) => b.division_id === selectedAssignment.division_id)
     : [];
 
-  const handleGenerateQr = async (e: React.FormEvent) => {
+  const handleStartLiveSession = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!teacher || !selectedAssignment || !timeSlotId) {
       showToast('Select class/subject and time slot', { variant: 'warning' });
       return;
     }
     setCreating(true);
-    const tokenCode = `${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-    const shortPin = String(Math.floor(100000 + Math.random() * 900000));
-    const expiresAt = new Date(Date.now() + expiryMinutes * 60 * 1000).toISOString();
-
-    const { data, error } = await supabase
-      .from('qr_attendance_tokens')
-      .insert({
-        teacher_id: teacher.id,
-        subject_id: selectedAssignment.subject_id,
-        division_id: selectedAssignment.division_id,
-        batch_id: batchId || null,
-        academic_year_id: selectedAssignment.academic_year_id,
-        semester_id: selectedAssignment.semester_id,
-        session_date: getTodayInKolkata(),
-        time_slot_id: timeSlotId,
-        lecture_type: lectureType,
-        token_code: tokenCode,
-        short_pin: shortPin,
-        expires_at: expiresAt,
-        is_active: true,
-      })
-      .select('*, subject:subjects(code, name), division:divisions(name)')
-      .single();
-
+    const res = await apiRequest<{
+      session: QrAttendanceToken;
+      serverNowMs: number;
+      slots: QrSlotItem[];
+    }>('/api/presence/teacher/sessions/start', {
+      method: 'POST',
+      body: {
+        subjectId: selectedAssignment.subject_id,
+        divisionId: selectedAssignment.division_id,
+        academicYearId: selectedAssignment.academic_year_id,
+        semesterId: selectedAssignment.semester_id,
+        timeSlotId,
+        batchId: batchId || null,
+        lectureType,
+        sessionDate: getTodayInKolkata(),
+        durationMinutes: expiryMinutes,
+        teacherNotes: teacherNotes.trim() || null,
+      },
+    });
     setCreating(false);
-    if (error || !data) {
-      showToast('Failed to generate QR session', { message: error?.message, variant: 'error' });
+
+    if (!res.ok || !res.data?.session) {
+      showToast('Failed to start PresenceGuard session', { message: res.error ?? undefined, variant: 'error' });
       return;
     }
-    setActiveToken(data as QrAttendanceToken);
-    showToast('QR session started', { message: `Share PIN ${shortPin} or project the QR code.`, variant: 'success' });
+    setServerOffsetMs(res.data.serverNowMs - Date.now());
+    setQrSlots(res.data.slots ?? []);
+    setActiveToken(res.data.session);
+    showToast('PresenceGuard Live session opened', {
+      message: 'Project the 5-second rotating QR code for enrolled students.',
+      variant: 'success',
+    });
   };
 
-  const handleCloseToken = async () => {
+  const handleExtendSession = async (minutes: number) => {
     if (!activeToken) return;
-    await supabase.from('qr_attendance_tokens').update({ is_active: false }).eq('id', activeToken.id);
-    setActiveToken(null);
-    showToast('QR session cancelled', { variant: 'info' });
+    setExtending(true);
+    const res = await apiRequest<{ expiresAt: string; serverNowMs: number }>(
+      `/api/presence/teacher/sessions/${activeToken.id}/extend`,
+      { method: 'POST', body: { minutes } }
+    );
+    setExtending(false);
+    if (!res.ok || !res.data) {
+      showToast('Failed to extend session', { message: res.error ?? undefined, variant: 'error' });
+      return;
+    }
+    setServerOffsetMs(res.data.serverNowMs - Date.now());
+    setActiveToken((t) => (t ? { ...t, expires_at: res.data!.expiresAt, is_active: true } : t));
+    void fetchQrBatch(activeToken.id);
+    showToast(`Session extended by ${minutes} minute(s)`, { variant: 'success' });
+  };
+
+  const handleEndSession = async () => {
+    if (!activeToken) return;
+    const res = await apiRequest(`/api/presence/teacher/sessions/${activeToken.id}/end`, { method: 'POST', body: {} });
+    if (!res.ok) {
+      showToast('Unable to end session', { message: res.error ?? undefined, variant: 'error' });
+      return;
+    }
+    setProjectorMode(false);
+    setQrSlots([]);
+    setQrDataUrl('');
+    setActiveToken((t) => (t ? { ...t, is_active: false } : t));
+    showToast('QR scanning paused — review roster & finalize below', { variant: 'info' });
+  };
+
+  const handleResolveException = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeToken || !resolveTarget) return;
+    setResolving(true);
+    const res = await apiRequest(`/api/presence/teacher/sessions/${activeToken.id}/resolve-exception`, {
+      method: 'POST',
+      body: {
+        studentId: resolveTarget.studentId,
+        decision: resolveDecision,
+        reason: resolveReason.trim(),
+      },
+    });
+    setResolving(false);
+    if (!res.ok) {
+      showToast('Resolution failed', { message: res.error ?? undefined, variant: 'error' });
+      return;
+    }
+    setResolveTarget(null);
+    setResolveReason('');
+    showToast('Student check-in status updated & audited', { variant: 'success' });
+    void loadLiveRoster(activeToken.id);
+  };
+
+  const handleReviewDeviceRequest = async (requestId: string, decision: 'approved' | 'rejected') => {
+    const res = await apiRequest('/api/presence/teacher/device-requests/review', {
+      method: 'POST',
+      body: { requestId, decision, notes: `${decision} during live class` },
+    });
+    if (!res.ok) {
+      showToast('Device request action failed', { message: res.error ?? undefined, variant: 'error' });
+      return;
+    }
+    showToast(`Attendance device request ${decision}`, { variant: 'success' });
+    if (activeToken) void loadLiveRoster(activeToken.id);
   };
 
   const handleFinalizeSession = async () => {
-    if (!activeToken || !teacher) return;
+    if (!activeToken) return;
     setFinalizing(true);
-
-    // Fetch eligible division/batch students
-    const { data: enrolled } = await supabase
-      .from('student_enrollments')
-      .select('student:students(*)')
-      .eq('division_id', activeToken.division_id)
-      .eq('subject_id', activeToken.subject_id)
-      .eq('status', 'active');
-
-    let roster: Student[] = [];
-    if (enrolled && enrolled.length > 0) {
-      roster = enrolled
-        .map((r) => (r as unknown as { student: Student | null }).student)
-        .filter((s): s is Student => Boolean(s && s.is_active));
-    } else {
-      const { data: divSt } = await supabase
-        .from('students')
-        .select('*')
-        .eq('division_id', activeToken.division_id)
-        .eq('verification_status', 'verified')
-        .eq('is_active', true);
-      roster = (divSt as Student[] | null) ?? [];
-    }
-
-    if (activeToken.batch_id) {
-      roster = roster.filter((s) => s.batch_id === activeToken.batch_id);
-    }
-
-    const checkedIds = new Set(checkins.map((c) => c.student_id));
-    const recordsPayload = roster.map((s) => ({
-      student_id: s.id,
-      status: checkedIds.has(s.id) ? 'present' : 'absent',
-    }));
-
-    if (recordsPayload.length === 0) {
-      setFinalizing(false);
-      showToast('No enrolled students found for this class', { variant: 'error' });
-      return;
-    }
-
-    const { data: sessId, error } = await supabase.rpc('submit_attendance_atomic', {
-      p_subject_id: activeToken.subject_id,
-      p_division_id: activeToken.division_id,
-      p_academic_year_id: activeToken.academic_year_id,
-      p_semester_id: activeToken.semester_id,
-      p_session_date: activeToken.session_date,
-      p_time_slot_id: activeToken.time_slot_id,
-      p_lecture_type: activeToken.lecture_type,
-      p_topic_covered: 'Recorded via QR Check-In',
-      p_records: recordsPayload,
-      p_batch_id: activeToken.batch_id ?? null,
-    });
-
-    if (error) {
-      setFinalizing(false);
-      showToast('Finalization failed', { message: error.message, variant: 'error' });
-      return;
-    }
-
-    await supabase
-      .from('qr_attendance_tokens')
-      .update({ is_active: false, finalized_session_id: sessId as string })
-      .eq('id', activeToken.id);
-
+    const res = await apiRequest<{ presentCount: number; absentCount: number }>(
+      `/api/presence/teacher/sessions/${activeToken.id}/finalize`,
+      { method: 'POST', body: {} }
+    );
     setFinalizing(false);
+
+    if (!res.ok || !res.data) {
+      showToast('Finalization failed', { message: res.error ?? undefined, variant: 'error' });
+      return;
+    }
+    setProjectorMode(false);
     setActiveToken(null);
-    showToast('QR attendance finalized atomically', {
-      message: `${checkedIds.size} Present, ${roster.length - checkedIds.size} Absent.`,
+    setQrSlots([]);
+    showToast('Live attendance finalized atomically', {
+      message: `${res.data.presentCount} Present, ${res.data.absentCount} Absent.`,
       variant: 'success',
     });
   };
@@ -768,17 +885,53 @@ export function TeacherQrAttendancePage() {
     return <TableSkeleton rows={4} />;
   }
 
+  const verifiedCheckins = checkins.filter(
+    (c) => !c.verification_status || c.verification_status === 'verified' || c.verification_status === 'assisted_verified'
+  );
+  const pendingCheckins = checkins.filter((c) => c.verification_status === 'pending_teacher');
+  const rejectedCheckins = checkins.filter((c) => c.verification_status === 'rejected');
+
+  const checkinByStudent = new Map(checkins.map((c) => [c.student_id, c]));
+  const filteredRoster = roster.filter((stu) => {
+    const ch = checkinByStudent.get(stu.id);
+    if (rosterTab === 'verified') return ch && (!ch.verification_status || ch.verification_status === 'verified' || ch.verification_status === 'assisted_verified');
+    if (rosterTab === 'pending') return ch?.verification_status === 'pending_teacher';
+    if (rosterTab === 'rejected') return ch?.verification_status === 'rejected';
+    return true;
+  });
+
+  const snapshotInfo = (activeToken?.campus_snapshot ?? {}) as {
+    campus_name?: string;
+    geofencing_enabled?: boolean;
+    radius_meters?: number;
+  };
+
   return (
     <div className="space-y-6 pb-20 lg:pb-6">
-      <div>
-        <h1 className="font-display text-2xl font-bold">QR Lecture Check-In</h1>
-        <p className="text-sm text-[#64748B]">
-          Project a temporary expiring QR code + 6-digit PIN. Enrolled students check in from their portal, then you review &amp; finalize.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl font-bold flex items-center gap-2">
+            <ShieldCheck className="w-6 h-6 text-[#4F46E5]" />
+            QR Lecture Check-In &middot; PresenceGuard Live
+          </h1>
+          <p className="text-sm text-[#64748B]">
+            5-second cryptographic rotating classroom QR, campus geofencing enforcement, approved-device checks, and exception resolution.
+          </p>
+        </div>
+        {activeToken && (
+          <button
+            type="button"
+            onClick={() => setProjectorMode((p) => !p)}
+            className="btn-secondary text-xs"
+          >
+            {projectorMode ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+            {projectorMode ? 'Exit Full-Screen Projector' : 'Full-Screen Projector Mode'}
+          </button>
+        )}
       </div>
 
       {!activeToken ? (
-        <form onSubmit={handleGenerateQr} className="card-surface p-6 space-y-4 max-w-2xl">
+        <form onSubmit={handleStartLiveSession} className="card-surface p-6 space-y-4 max-w-2xl">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-semibold mb-1">Assigned Subject &amp; Division</label>
@@ -822,9 +975,10 @@ export function TeacherQrAttendancePage() {
               </div>
             )}
             <div>
-              <label className="block text-xs font-semibold mb-1">QR Expiry Window</label>
+              <label className="block text-xs font-semibold mb-1">Session Duration Window</label>
               <select value={expiryMinutes} onChange={(e) => setExpiryMinutes(Number(e.target.value))} className="input-field">
-                <option value={2}>2 Minutes</option>
+                <option value={2}>2 Minutes (Default)</option>
+                <option value={3}>3 Minutes</option>
                 <option value={5}>5 Minutes</option>
                 <option value={10}>10 Minutes</option>
                 <option value={15}>15 Minutes</option>
@@ -832,105 +986,317 @@ export function TeacherQrAttendancePage() {
             </div>
           </div>
 
+          <div>
+            <label className="block text-xs font-semibold mb-1">Lecture Topic / Notes (Optional)</label>
+            <input
+              type="text"
+              value={teacherNotes}
+              onChange={(e) => setTeacherNotes(e.target.value)}
+              placeholder="e.g., Unit 3 Normalisation & Transaction ACID"
+              className="input-field"
+            />
+          </div>
+
           <button type="submit" disabled={creating} className="btn-primary">
             <QrCode className="w-4 h-4" />
-            {creating ? 'Generating...' : 'Generate Temporary QR Code'}
+            {creating ? 'Starting Live Session...' : 'Start Live Attendance'}
           </button>
         </form>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <div className="card-surface p-6 flex flex-col items-center text-center space-y-4">
-            <div>
-              <StatusBadge status={secondsLeft > 0 ? 'Active' : 'Expired'} />
-              <h2 className="font-display text-lg font-bold mt-2">
-                {activeToken.subject?.code} &middot; {activeToken.division?.name}
-              </h2>
-              <p className="text-xs text-[#64748B]">Date: {formatDateDisplay(activeToken.session_date)}</p>
-            </div>
-
-            {qrDataUrl && (
-              <div className="p-3 bg-white rounded-2xl border border-[#E2E8F0] shadow-sm">
-                <img src={qrDataUrl} alt="Attendance Check-In QR Code" className="w-56 h-56" />
+        <div className={projectorMode ? 'fixed inset-0 z-50 bg-white dark:bg-[#09090B] p-6 sm:p-10 overflow-y-auto flex flex-col justify-between gap-6' : 'space-y-6'}>
+          {projectorMode && (
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E2E8F0] dark:border-[#3F3F46] pb-4">
+              <div>
+                <p className="text-xs uppercase font-bold tracking-wider text-[#4F46E5]">PresenceGuard Classroom Projector</p>
+                <h2 className="text-2xl font-bold">
+                  {activeToken.subject?.code} — {activeToken.subject?.name} &middot; {activeToken.division?.name}
+                </h2>
               </div>
-            )}
+              <button type="button" onClick={() => setProjectorMode(false)} className="btn-secondary text-xs">
+                <Minimize2 className="w-4 h-4" /> Exit Projector Mode
+              </button>
+            </div>
+          )}
 
-            <div className="space-y-1">
-              <p className="text-xs text-[#64748B] uppercase tracking-wider font-semibold">Manual Check-In PIN</p>
-              <div className="flex items-center justify-center gap-2">
-                <p className="font-mono text-3xl font-bold tracking-widest text-[#4F46E5]">{activeToken.short_pin}</p>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+            {/* Left: Live Rotating QR + 5s Tick + Main Session Controls */}
+            <div className="card-surface p-6 flex flex-col items-center text-center space-y-4">
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <StatusBadge status={currentSlotMeta.mainSecondsLeft > 0 && activeToken.is_active ? 'Active' : 'Expired'} />
+                {snapshotInfo.geofencing_enabled && (
+                  <span className="px-2.5 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/50 text-[#4F46E5] dark:text-[#818CF8] text-[11px] font-semibold">
+                    Geofence: {snapshotInfo.campus_name || 'Campus'} ({snapshotInfo.radius_meters ?? 100}m)
+                  </span>
+                )}
+              </div>
+
+              <div>
+                <h2 className="font-display text-lg font-bold">
+                  {activeToken.subject?.code} &middot; {activeToken.division?.name}
+                </h2>
+                <p className="text-xs text-[#64748B]">
+                  {formatDateDisplay(activeToken.session_date)} &middot; {activeToken.time_slot?.label ?? activeToken.lecture_type}
+                </p>
+              </div>
+
+              {qrDataUrl ? (
+                <div className="p-4 bg-white rounded-2xl border-2 border-[#4F46E5]/20 shadow-md">
+                  <img
+                    src={qrDataUrl}
+                    alt="PresenceGuard 5-Second Rotating QR Code"
+                    className={projectorMode ? 'w-80 h-80' : 'w-60 h-60'}
+                  />
+                </div>
+              ) : (
+                <div className="w-60 h-60 rounded-2xl bg-slate-100 dark:bg-zinc-900 flex flex-col items-center justify-center text-xs text-[#64748B] p-4">
+                  <Clock className="w-8 h-8 mb-2 text-[#DC2626]" />
+                  QR Window Closed — Extend session or review &amp; finalize attendance.
+                </div>
+              )}
+
+              {/* Dual Live Countdowns: 5-second QR rotation + Main Session Timer */}
+              <div className="grid grid-cols-2 gap-3 w-full max-w-sm tabular-metrics">
+                <div className="p-3 rounded-xl elevated-surface">
+                  <p className="text-[11px] text-[#64748B] font-semibold uppercase">QR Rotates In</p>
+                  <p className="text-2xl font-bold text-[#4F46E5]">{currentSlotMeta.qrSecondsLeft}s</p>
+                  <div className="mt-1.5 h-1.5 rounded-full bg-slate-200 dark:bg-zinc-800 overflow-hidden">
+                    <div
+                      className="h-full bg-[#4F46E5] transition-all duration-200"
+                      style={{ width: `${(currentSlotMeta.qrSecondsLeft / (activeToken.rotation_seconds ?? 5)) * 100}%` }}
+                    />
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl elevated-surface">
+                  <p className="text-[11px] text-[#64748B] font-semibold uppercase">Session Remaining</p>
+                  <p className={`text-2xl font-bold ${currentSlotMeta.mainSecondsLeft <= 15 ? 'text-[#DC2626]' : 'text-[#059669]'}`}>
+                    {Math.floor(currentSlotMeta.mainSecondsLeft / 60)}:{String(currentSlotMeta.mainSecondsLeft % 60).padStart(2, '0')}
+                  </p>
+                  <p className="text-[10px] text-[#64748B] mt-1">
+                    Verified: {verifiedCheckins.length} / {roster.length}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2 w-full pt-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(activeToken.short_pin);
-                    showToast('PIN copied to clipboard', { variant: 'info' });
-                  }}
-                  aria-label="Copy PIN"
-                  className="p-2 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] hover:bg-slate-50 dark:hover:bg-zinc-800"
+                  disabled={extending}
+                  onClick={() => void handleExtendSession(2)}
+                  className="btn-secondary text-xs flex-1"
                 >
-                  <Copy className="w-4 h-4 text-[#4F46E5]" />
+                  <PlusCircle className="w-4 h-4" />
+                  Extend +2m
+                </button>
+                <button type="button" onClick={() => void handleEndSession()} className="btn-secondary text-xs text-[#DC2626] flex-1">
+                  <XCircle className="w-4 h-4" />
+                  End Session
+                </button>
+                <button
+                  type="button"
+                  disabled={finalizing}
+                  onClick={() => void handleFinalizeSession()}
+                  className="btn-primary text-xs w-full sm:w-auto flex-1"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  {finalizing ? 'Finalizing...' : `Finalize (${verifiedCheckins.length} Present)`}
                 </button>
               </div>
             </div>
 
-            <div className="text-xs font-semibold tabular-metrics">
-              {secondsLeft > 0 ? (
-                <span className="text-[#059669]">
-                  Expires in {Math.floor(secondsLeft / 60)}m {secondsLeft % 60}s
-                </span>
-              ) : (
-                <span className="text-[#DC2626]">QR Window Expired — Review &amp; Finalize below</span>
+            {/* Right: Real-Time Roster, Pending Exceptions, Rejected Reasons & Device Approvals */}
+            <div className="space-y-4">
+              <div className="card-surface p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-semibold">
+                    <Users className="w-4 h-4 text-[#4F46E5]" />
+                    <span>Live Roster &amp; Verification Outcomes</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadLiveRoster(activeToken.id)}
+                    className="btn-secondary text-xs py-1 px-2.5"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Refresh
+                  </button>
+                </div>
+
+                {/* Live KPI Filter Strip */}
+                <div className="grid grid-cols-4 gap-2 text-center text-xs tabular-metrics">
+                  {[
+                    { key: 'all', label: 'Enrolled', count: roster.length, cls: 'text-[#0F172A] dark:text-[#FAFAFA]' },
+                    { key: 'verified', label: 'Verified', count: verifiedCheckins.length, cls: 'text-[#059669]' },
+                    { key: 'pending', label: 'Pending', count: pendingCheckins.length, cls: 'text-[#D97706]' },
+                    { key: 'rejected', label: 'Rejected', count: rejectedCheckins.length, cls: 'text-[#DC2626]' },
+                  ].map((tab) => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setRosterTab(tab.key as typeof rosterTab)}
+                      className={`p-2 rounded-xl border text-left transition ${
+                        rosterTab === tab.key
+                          ? 'border-[#4F46E5] bg-indigo-50/50 dark:bg-indigo-950/30'
+                          : 'border-[#E2E8F0] dark:border-[#3F3F46]'
+                      }`}
+                    >
+                      <p className="text-[10px] text-[#64748B] font-semibold uppercase">{tab.label}</p>
+                      <p className={`text-lg font-bold ${tab.cls}`}>{tab.count}</p>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="divide-y divide-[#E2E8F0] dark:divide-[#3F3F46] max-h-96 overflow-y-auto text-xs">
+                  {filteredRoster.length === 0 ? (
+                    <p className="py-6 text-center text-[#64748B]">No students match this filter yet.</p>
+                  ) : (
+                    filteredRoster.map((stu) => {
+                      const ch = checkinByStudent.get(stu.id);
+                      const status = ch?.verification_status ?? 'awaiting';
+                      return (
+                        <div key={stu.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="font-semibold text-sm truncate">{stu.full_name}</p>
+                            <p className="text-[11px] text-[#64748B] font-mono">
+                              {stu.roll_number}
+                              {typeof ch?.distance_meters === 'number' && ` · ${ch.distance_meters}m`}
+                              {ch?.verification_method === 'teacher_assisted' && ' · Teacher-Assisted'}
+                            </p>
+                            {ch?.failure_reason && (
+                              <p className="text-[11px] text-[#DC2626] dark:text-red-300 mt-0.5">
+                                {ch.failure_reason}
+                              </p>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <StatusBadge status={status === 'assisted_verified' ? 'present' : status === 'pending_teacher' ? 'pending' : status} />
+                            {status !== 'verified' && status !== 'assisted_verified' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setResolveTarget({ studentId: stu.id, studentName: stu.full_name, rollNumber: stu.roll_number });
+                                  setResolveDecision('assisted_verified');
+                                  setResolveReason('');
+                                }}
+                                className="btn-secondary text-[11px] px-2 py-1"
+                              >
+                                Resolve
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              {/* Recent Verification Failure Diagnostics */}
+              {attempts.filter((a) => a.verification_outcome === 'rejected').length > 0 && (
+                <div className="card-surface p-4 space-y-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-[#DC2626] flex items-center gap-1.5">
+                    <ShieldAlert className="w-4 h-4" /> Recent Verification Rejections
+                  </h3>
+                  <div className="divide-y divide-[#E2E8F0] dark:divide-[#3F3F46] max-h-40 overflow-y-auto text-xs">
+                    {attempts
+                      .filter((a) => a.verification_outcome === 'rejected')
+                      .slice(0, 8)
+                      .map((a) => (
+                        <div key={a.id} className="py-1.5 flex items-start justify-between gap-2">
+                          <div>
+                            <span className="font-semibold">{a.student?.full_name}</span>{' '}
+                            <span className="font-mono text-[11px] text-[#64748B]">({a.student?.roll_number})</span>
+                            <p className="text-[11px] text-[#64748B]">{a.failure_reason || a.failure_code}</p>
+                          </div>
+                          <span className="font-mono text-[10px] text-[#DC2626] shrink-0">{a.failure_code}</span>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Division Student Attendance Device Replacement Requests */}
+              {deviceRequests.length > 0 && (
+                <div className="card-surface p-4 space-y-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-[#4F46E5] flex items-center gap-1.5">
+                    <Smartphone className="w-4 h-4" /> Pending Student Device Approvals ({deviceRequests.length})
+                  </h3>
+                  <div className="divide-y divide-[#E2E8F0] dark:divide-[#3F3F46] text-xs">
+                    {deviceRequests.map((req) => (
+                      <div key={req.id} className="py-2 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <p className="font-semibold">{req.student?.full_name} ({req.student?.roll_number})</p>
+                          <p className="text-[11px] text-[#64748B]">{req.requested_device_label} · {req.reason}</p>
+                        </div>
+                        <div className="flex gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleReviewDeviceRequest(req.id, 'approved')}
+                            className="btn-primary text-[11px] px-2.5 py-1"
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleReviewDeviceRequest(req.id, 'rejected')}
+                            className="btn-secondary text-[11px] px-2.5 py-1 text-[#DC2626]"
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               )}
             </div>
-
-            <div className="flex flex-wrap gap-2 w-full pt-2">
-              <button type="button" onClick={() => void handleCloseToken()} className="btn-secondary flex-1">
-                Cancel Session
-              </button>
-              <button
-                type="button"
-                disabled={finalizing}
-                onClick={() => void handleFinalizeSession()}
-                className="btn-primary flex-1"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                {finalizing ? 'Finalizing...' : `Finalize (${checkins.length} Present)`}
-              </button>
-            </div>
           </div>
 
-          <div className="card-surface p-5 space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="font-semibold text-sm flex items-center gap-2">
-                <RefreshCw className="w-4 h-4 text-[#4F46E5]" /> Live Student Check-Ins ({checkins.length})
-              </h3>
-              <button
-                type="button"
-                onClick={() => activeToken && void loadCheckins(activeToken.id)}
-                className="btn-secondary text-xs py-1.5 px-2.5"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                Refresh
-              </button>
-            </div>
-            {checkins.length === 0 ? (
-              <EmptyState
-                title="Waiting for check-ins"
-                description="As enrolled students enter the PIN or scan the QR link, they appear here automatically."
-              />
-            ) : (
-              <div className="divide-y divide-[#E2E8F0] dark:divide-[#3F3F46] max-h-96 overflow-y-auto">
-                {checkins.map((c) => (
-                  <div key={c.id} className="py-2.5 flex items-center justify-between text-sm">
-                    <div>
-                      <p className="font-medium">{c.student?.full_name}</p>
-                      <p className="text-xs text-[#64748B] font-mono">{c.student?.roll_number}</p>
-                    </div>
-                    <StatusBadge status="present" />
-                  </div>
-                ))}
+          <Modal
+            isOpen={Boolean(resolveTarget)}
+            onClose={() => !resolving && setResolveTarget(null)}
+            title={`Resolve Exception — ${resolveTarget?.studentName ?? ''}`}
+            subtitle={`Roll: ${resolveTarget?.rollNumber ?? ''} · Recorded permanently with audit trail.`}
+            footer={
+              <>
+                <button type="button" disabled={resolving} onClick={() => setResolveTarget(null)} className="btn-secondary">
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  form="resolve-exception-form"
+                  disabled={resolving || resolveReason.trim().length < 5}
+                  className="btn-primary"
+                >
+                  {resolving ? 'Saving...' : 'Confirm Resolution'}
+                </button>
+              </>
+            }
+          >
+            <form id="resolve-exception-form" onSubmit={handleResolveException} className="space-y-3 text-xs">
+              <div>
+                <label className="block font-semibold mb-1">Verification Decision</label>
+                <select
+                  value={resolveDecision}
+                  onChange={(e) => setResolveDecision(e.target.value as 'assisted_verified' | 'rejected')}
+                  className="input-field"
+                >
+                  <option value="assisted_verified">Approve Present (Teacher-Assisted Verification)</option>
+                  <option value="rejected">Keep Rejected / Absent</option>
+                </select>
               </div>
-            )}
-          </div>
+              <div>
+                <label className="block font-semibold mb-1">Mandatory Verification Reason (min 5 chars)</label>
+                <textarea
+                  required
+                  minLength={5}
+                  rows={3}
+                  value={resolveReason}
+                  onChange={(e) => setResolveReason(e.target.value)}
+                  placeholder="e.g., Physically verified in front row — campus GPS timed out indoors"
+                  className="input-field"
+                />
+              </div>
+            </form>
+          </Modal>
         </div>
       )}
     </div>

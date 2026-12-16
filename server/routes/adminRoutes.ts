@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { getServerConfig, getServerDb } from '../lib/env';
+import { getServerConfig, getServerDb, invalidateInstitutionSettingsCache } from '../lib/env';
 import { maskEmail } from '../lib/crypto';
 import {
   consumeRateLimit,
@@ -9,6 +9,8 @@ import {
   readJsonBody,
   sendJson,
 } from '../lib/http';
+import { getInstitutionSettingsWithRedis, invalidateInstitutionSettingsRedisCache } from '../lib/redis';
+import { validateCoordinates } from '../services/presenceGuard';
 import { EMAIL_TEMPLATE_CATALOG, renderAttendifyEmail, type EmailTemplateKey } from '../services/emailTemplates';
 import { getBrevoQuotaStats, sendTransactionalEmail } from '../services/brevo';
 import { enqueueBackgroundJob, runDailyMaintenanceTask } from '../services/qstash';
@@ -536,6 +538,157 @@ export async function handleAdminRoute(
     });
 
     sendJson(res, 200, result);
+    return true;
+  }
+
+  // 9. GET /api/admin/campus-security -> MFA-enforced read of Campus & Attendance Security + pending device requests
+  if (subPath === '/campus-security' && req.method === 'GET') {
+    const admin = await requireVerifiedAdmin(req, res, { requireMfa: true });
+    if (!admin) return true;
+
+    const [settings, devReqRes] = await Promise.all([
+      getInstitutionSettingsWithRedis(),
+      db
+        .from('attendance_device_requests')
+        .select('*, student:students(id, full_name, roll_number, prn_number)')
+        .order('created_at', { ascending: false })
+        .limit(40),
+    ]);
+
+    sendJson(res, 200, {
+      ok: true,
+      campusSecurity: {
+        enable_presence_guard: settings?.enable_presence_guard !== false,
+        campus_name: String(settings?.campus_name ?? 'Main Campus'),
+        campus_latitude: typeof settings?.campus_latitude === 'number' ? settings.campus_latitude : null,
+        campus_longitude: typeof settings?.campus_longitude === 'number' ? settings.campus_longitude : null,
+        campus_radius_meters: Number(settings?.campus_radius_meters ?? 100),
+        geofencing_enabled: Boolean(settings?.geofencing_enabled),
+        max_location_accuracy_meters: Number(settings?.max_location_accuracy_meters ?? 100),
+        approved_attendance_devices_limit: Number(settings?.approved_attendance_devices_limit ?? 1),
+        live_attendance_session_minutes: Number(settings?.live_attendance_session_minutes ?? 2),
+      },
+      deviceRequests: devReqRes.data ?? [],
+      disablePresenceGuardEnv: cfg.disablePresenceGuard,
+    });
+    return true;
+  }
+
+  // 10. POST /api/admin/campus-security -> Strict Admin MFA/AAL2 validated update + durable old/new audit log
+  if (subPath === '/campus-security' && req.method === 'POST') {
+    const admin = await requireVerifiedAdmin(req, res, { requireCsrf: true, requireMfa: true });
+    if (!admin) return true;
+
+    const body = await readJsonBody(req);
+    const campusName = String(body.campus_name ?? 'Main Campus').trim().slice(0, 120);
+    const geofencingEnabled = Boolean(body.geofencing_enabled);
+    const enablePresenceGuard = body.enable_presence_guard !== false;
+    const radiusMeters = Math.round(Number(body.campus_radius_meters ?? 100));
+    const maxAccuracyMeters = Math.round(Number(body.max_location_accuracy_meters ?? 100));
+    const approvedDevicesLimit = Math.round(Number(body.approved_attendance_devices_limit ?? 1));
+    const sessionMinutes = Math.round(Number(body.live_attendance_session_minutes ?? 2));
+
+    if (!campusName || campusName.length < 2) {
+      return sendJson(res, 400, { error: 'Campus name must be at least 2 characters.' }), true;
+    }
+    if (!Number.isFinite(radiusMeters) || radiusMeters < 20 || radiusMeters > 5000) {
+      return sendJson(res, 400, { error: 'Attendance radius must be between 20 and 5000 metres.' }), true;
+    }
+    if (!Number.isFinite(maxAccuracyMeters) || maxAccuracyMeters < 10 || maxAccuracyMeters > 1000) {
+      return sendJson(res, 400, { error: 'Maximum acceptable location accuracy must be between 10 and 1000 metres.' }), true;
+    }
+    if (!Number.isFinite(approvedDevicesLimit) || approvedDevicesLimit < 1 || approvedDevicesLimit > 5) {
+      return sendJson(res, 400, { error: 'Approved attendance devices per student must be between 1 and 5.' }), true;
+    }
+    if (!Number.isFinite(sessionMinutes) || sessionMinutes < 1 || sessionMinutes > 60) {
+      return sendJson(res, 400, { error: 'Attendance session duration must be between 1 and 60 minutes.' }), true;
+    }
+
+    let campusLat: number | null = null;
+    let campusLng: number | null = null;
+    const hasCoords =
+      body.campus_latitude !== null &&
+      body.campus_latitude !== undefined &&
+      body.campus_latitude !== '' &&
+      body.campus_longitude !== null &&
+      body.campus_longitude !== undefined &&
+      body.campus_longitude !== '';
+
+    if (hasCoords) {
+      const coordCheck = validateCoordinates(body.campus_latitude, body.campus_longitude);
+      if (!coordCheck.ok) {
+        return sendJson(res, 400, { error: coordCheck.error }), true;
+      }
+      campusLat = coordCheck.lat;
+      campusLng = coordCheck.lng;
+    } else if (geofencingEnabled) {
+      return sendJson(res, 400, { error: 'Valid campus latitude and longitude are required when geofencing is enabled.' }), true;
+    }
+
+    const { data: currentSettings } = await db.from('institution_settings').select('*').limit(1).maybeSingle();
+    if (!currentSettings?.id) {
+      return sendJson(res, 404, { error: 'Institution settings row not found.' }), true;
+    }
+
+    const beforeConfig = {
+      enable_presence_guard: currentSettings.enable_presence_guard ?? true,
+      campus_name: currentSettings.campus_name ?? 'Main Campus',
+      campus_latitude: currentSettings.campus_latitude ?? null,
+      campus_longitude: currentSettings.campus_longitude ?? null,
+      campus_radius_meters: currentSettings.campus_radius_meters ?? 100,
+      geofencing_enabled: currentSettings.geofencing_enabled ?? false,
+      max_location_accuracy_meters: currentSettings.max_location_accuracy_meters ?? 100,
+      approved_attendance_devices_limit: currentSettings.approved_attendance_devices_limit ?? 1,
+      live_attendance_session_minutes: currentSettings.live_attendance_session_minutes ?? 2,
+    };
+
+    const afterConfig = {
+      enable_presence_guard: enablePresenceGuard,
+      campus_name: campusName,
+      campus_latitude: campusLat,
+      campus_longitude: campusLng,
+      campus_radius_meters: radiusMeters,
+      geofencing_enabled: geofencingEnabled,
+      max_location_accuracy_meters: maxAccuracyMeters,
+      approved_attendance_devices_limit: approvedDevicesLimit,
+      live_attendance_session_minutes: sessionMinutes,
+    };
+
+    const { error: updErr } = await db
+      .from('institution_settings')
+      .update(afterConfig)
+      .eq('id', currentSettings.id);
+
+    if (updErr) {
+      return sendJson(res, 500, { error: updErr.message || 'Failed to update campus security settings.' }), true;
+    }
+
+    invalidateInstitutionSettingsCache();
+    await Promise.all([
+      invalidateInstitutionSettingsRedisCache(),
+      logSecurityEvent({
+        actorId: admin.userId,
+        actorEmail: admin.email,
+        actorRole: 'admin',
+        eventType: 'CAMPUS_SECURITY_UPDATED',
+        severity: 'warning',
+        targetResource: String(currentSettings.id),
+        aalLevel: admin.aalLevel,
+        ipHash,
+        userAgent: ua,
+        metadata: { before: beforeConfig, after: afterConfig, changedAt: new Date().toISOString() },
+      }),
+      db.from('activity_logs').insert({
+        actor_id: admin.userId,
+        actor_role: 'admin',
+        action: 'CAMPUS_SECURITY_UPDATED',
+        entity_type: 'institution_settings',
+        entity_id: currentSettings.id,
+        metadata: { before: beforeConfig, after: afterConfig },
+      }),
+    ]);
+
+    sendJson(res, 200, { ok: true, campusSecurity: afterConfig });
     return true;
   }
 

@@ -25,6 +25,7 @@
     "firebase": "^13.5.1",
     "jspdf": "^4.2.1",
     "jspdf-autotable": "^5.0.9",
+    "jsqr": "^1.4.0",
     "lucide-react": "^0.475.0",
     "otpauth": "^9.6.0",
     "qrcode": "^1.5.4",

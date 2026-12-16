@@ -11,6 +11,202 @@ function sendRpcError(res: ServerResponse, status: number, message: string, code
   return true;
 }
 
+export async function executeSubmitAttendanceAtomic(params: {
+  payload: Record<string, unknown>;
+  session: ActiveSessionContext;
+}): Promise<{ ok: true; sessionId: string } | { ok: false; status: number; message: string; code: string }> {
+  const { payload, session } = params;
+  const db = getServerDb();
+
+  const pSubjectId = String(payload.p_subject_id ?? '');
+  const pDivisionId = String(payload.p_division_id ?? '');
+  const pAcademicYearId = String(payload.p_academic_year_id ?? '');
+  const pSemesterId = String(payload.p_semester_id ?? '');
+  const pSessionDate = String(payload.p_session_date ?? '');
+  const pTimeSlotId = String(payload.p_time_slot_id ?? '');
+  const pLectureType = String(payload.p_lecture_type ?? 'Theory');
+  const pTopicCovered = payload.p_topic_covered ? String(payload.p_topic_covered).trim() : null;
+  const pBatchId = payload.p_batch_id ? String(payload.p_batch_id) : null;
+  const pRecords = Array.isArray(payload.p_records) ? (payload.p_records as Array<Record<string, unknown>>) : [];
+
+  if (!pSubjectId || !pDivisionId || !pAcademicYearId || !pSemesterId || !pSessionDate || !pTimeSlotId) {
+    return { ok: false, status: 400, message: 'Missing required session details.', code: 'P0001' };
+  }
+  if (pRecords.length === 0) {
+    return { ok: false, status: 400, message: 'Attendance records cannot be empty', code: 'P0001' };
+  }
+
+  let teacherId: string | null = null;
+  if (session.role === 'teacher') {
+    const { data: tRow } = await db
+      .from('teachers')
+      .select('id, approval_status, is_active')
+      .eq('profile_id', session.userId)
+      .maybeSingle();
+
+    if (!tRow || tRow.approval_status !== 'approved' || !tRow.is_active) {
+      return { ok: false, status: 403, message: 'Only approved active teachers can submit attendance', code: 'P0001' };
+    }
+    teacherId = tRow.id;
+
+    const { data: assign } = await db
+      .from('teacher_subject_assignments')
+      .select('id')
+      .eq('teacher_id', teacherId)
+      .eq('subject_id', pSubjectId)
+      .eq('division_id', pDivisionId)
+      .eq('academic_year_id', pAcademicYearId)
+      .eq('semester_id', pSemesterId)
+      .maybeSingle();
+
+    if (!assign) {
+      return { ok: false, status: 403, message: 'You are not assigned to this subject and division', code: 'P0001' };
+    }
+  } else if (session.role !== 'admin') {
+    return { ok: false, status: 403, message: 'Only approved active teachers can submit attendance', code: 'P0001' };
+  } else {
+    const { data: tRow } = await db
+      .from('teacher_subject_assignments')
+      .select('teacher_id')
+      .eq('subject_id', pSubjectId)
+      .eq('division_id', pDivisionId)
+      .limit(1)
+      .maybeSingle();
+    teacherId = tRow?.teacher_id ?? null;
+    if (!teacherId) {
+      return { ok: false, status: 400, message: 'No teacher assignment found for target subject and division', code: 'P0001' };
+    }
+  }
+
+  const studentIds = pRecords.map((r) => String(r.student_id ?? '')).filter(Boolean);
+  const { data: approvedLeaves } = await db
+    .from('leave_applications')
+    .select('student_id')
+    .in('student_id', studentIds)
+    .eq('status', 'approved')
+    .lte('start_date', pSessionDate)
+    .gte('end_date', pSessionDate);
+
+  const approvedLeaveSet = new Set((approvedLeaves ?? []).map((l) => l.student_id));
+
+  for (const r of pRecords) {
+    const st = String(r.status ?? '');
+    if (!['present', 'absent', 'late', 'approved_leave'].includes(st)) {
+      return { ok: false, status: 400, message: `Invalid attendance status: ${st}`, code: 'P0001' };
+    }
+  }
+
+  const { data: sessRow, error: sessErr } = await db
+    .from('attendance_sessions')
+    .insert({
+      teacher_id: teacherId,
+      subject_id: pSubjectId,
+      division_id: pDivisionId,
+      batch_id: pBatchId || null,
+      academic_year_id: pAcademicYearId,
+      semester_id: pSemesterId,
+      session_date: pSessionDate,
+      time_slot_id: pTimeSlotId,
+      lecture_type: pLectureType,
+      topic_covered: pTopicCovered || null,
+      submission_status: 'submitted',
+    })
+    .select('id')
+    .single();
+
+  if (sessErr || !sessRow) {
+    const code = sessErr?.code === '23505' ? '23505' : 'P0001';
+    return {
+      ok: false,
+      status: code === '23505' ? 409 : 400,
+      message: sessErr?.message ?? 'Failed to create attendance session.',
+      code,
+    };
+  }
+
+  const insertRows = pRecords.map((r) => {
+    const sid = String(r.student_id);
+    const hasApprovedLeave = approvedLeaveSet.has(sid);
+    const rawStatus = String(r.status);
+    const rawRemark = r.remarks ? String(r.remarks).trim() : null;
+    return {
+      session_id: sessRow.id,
+      student_id: sid,
+      status: hasApprovedLeave ? 'approved_leave' : rawStatus,
+      remarks: hasApprovedLeave ? (rawRemark || 'Auto-marked from approved leave') : rawRemark,
+    };
+  });
+
+  const { error: recErr } = await db.from('attendance_records').insert(insertRows);
+  if (recErr) {
+    await db.from('attendance_sessions').delete().eq('id', sessRow.id);
+    return {
+      ok: false,
+      status: recErr.code === '23505' ? 409 : 400,
+      message: recErr.message,
+      code: recErr.code ?? 'P0001',
+    };
+  }
+
+  const [subRes, stuRes] = await Promise.all([
+    db.from('subjects').select('name').eq('id', pSubjectId).maybeSingle(),
+    db.from('students').select('id, profile_id').in('id', studentIds),
+    teacherId
+      ? db
+          .from('attendance_drafts')
+          .delete()
+          .eq('teacher_id', teacherId)
+          .eq('subject_id', pSubjectId)
+          .eq('division_id', pDivisionId)
+          .eq('session_date', pSessionDate)
+          .eq('time_slot_id', pTimeSlotId)
+      : Promise.resolve(),
+  ]);
+
+  const subjectName = subRes.data?.name ?? 'Subject';
+  const stuProfileMap = new Map((stuRes.data ?? []).map((s) => [s.id, s.profile_id]));
+  const notifRows = insertRows
+    .filter((r) => Boolean(stuProfileMap.get(r.student_id)))
+    .map((r) => ({
+      user_id: stuProfileMap.get(r.student_id)!,
+      title: r.status === 'absent' ? `Marked Absent — ${subjectName}` : `Attendance Recorded — ${subjectName}`,
+      message: `Your attendance on ${pSessionDate} was marked as ${r.status.replace('_', ' ').toUpperCase()}.`,
+      category: r.status === 'absent' ? 'shortage' : 'attendance',
+      link: '/student/history',
+    }));
+
+  await Promise.all([
+    notifRows.length > 0 ? db.from('notifications').insert(notifRows) : Promise.resolve(),
+    db.from('activity_logs').insert({
+      actor_id: session.userId,
+      actor_role: session.role,
+      action: 'ATTENDANCE_SUBMITTED',
+      entity_type: 'attendance_session',
+      entity_id: sessRow.id,
+      metadata: { subject_id: pSubjectId, division_id: pDivisionId, batch_id: pBatchId, session_date: pSessionDate },
+    }),
+    invalidateAttendanceMutationCaches({ studentIds, teacherId }),
+    ...notifRows.map((n) => invalidateNotificationUnreadCache(n.user_id)),
+    notifRows.length > 0
+      ? enqueueBackgroundJob({
+          jobType: 'attendance_submitted_batch',
+          idempotencyKey: `att_push:${sessRow.id}`,
+          channel: 'push',
+          payload: {
+            userIds: notifRows.map((n) => n.user_id),
+            title: 'Attendance Updated',
+            body: `Classroom attendance recorded for ${pSessionDate}. Open Attendify to review.`,
+            category: 'attendance',
+            link: '/student/history',
+            preferenceKey: 'attendance_updates',
+          },
+        })
+      : Promise.resolve(),
+  ]);
+
+  return { ok: true, sessionId: sessRow.id };
+}
+
 export async function handleGatewayRpc(
   rpcName: string,
   payload: Record<string, unknown>,
@@ -21,187 +217,14 @@ export async function handleGatewayRpc(
 
   // 1. submit_attendance_atomic
   if (rpcName === 'submit_attendance_atomic') {
-    const pSubjectId = String(payload.p_subject_id ?? '');
-    const pDivisionId = String(payload.p_division_id ?? '');
-    const pAcademicYearId = String(payload.p_academic_year_id ?? '');
-    const pSemesterId = String(payload.p_semester_id ?? '');
-    const pSessionDate = String(payload.p_session_date ?? '');
-    const pTimeSlotId = String(payload.p_time_slot_id ?? '');
-    const pLectureType = String(payload.p_lecture_type ?? 'Theory');
-    const pTopicCovered = payload.p_topic_covered ? String(payload.p_topic_covered).trim() : null;
-    const pBatchId = payload.p_batch_id ? String(payload.p_batch_id) : null;
-    const pRecords = Array.isArray(payload.p_records) ? (payload.p_records as Array<Record<string, unknown>>) : [];
-
-    if (!pSubjectId || !pDivisionId || !pAcademicYearId || !pSemesterId || !pSessionDate || !pTimeSlotId) {
-      return sendRpcError(res, 400, 'Missing required session details.');
+    const result = await executeSubmitAttendanceAtomic({ payload, session });
+    if (!result.ok) {
+      return sendRpcError(res, result.status, result.message, result.code);
     }
-    if (pRecords.length === 0) {
-      return sendRpcError(res, 400, 'Attendance records cannot be empty');
-    }
-
-    let teacherId: string | null = null;
-    if (session.role === 'teacher') {
-      const { data: tRow } = await db
-        .from('teachers')
-        .select('id, approval_status, is_active')
-        .eq('profile_id', session.userId)
-        .maybeSingle();
-
-      if (!tRow || tRow.approval_status !== 'approved' || !tRow.is_active) {
-        return sendRpcError(res, 403, 'Only approved active teachers can submit attendance');
-      }
-      teacherId = tRow.id;
-
-      const { data: assign } = await db
-        .from('teacher_subject_assignments')
-        .select('id')
-        .eq('teacher_id', teacherId)
-        .eq('subject_id', pSubjectId)
-        .eq('division_id', pDivisionId)
-        .eq('academic_year_id', pAcademicYearId)
-        .eq('semester_id', pSemesterId)
-        .maybeSingle();
-
-      if (!assign) {
-        return sendRpcError(res, 403, 'You are not assigned to this subject and division');
-      }
-    } else if (session.role !== 'admin') {
-      return sendRpcError(res, 403, 'Only approved active teachers can submit attendance');
-    } else {
-      const { data: tRow } = await db
-        .from('teacher_subject_assignments')
-        .select('teacher_id')
-        .eq('subject_id', pSubjectId)
-        .eq('division_id', pDivisionId)
-        .limit(1)
-        .maybeSingle();
-      teacherId = tRow?.teacher_id ?? null;
-      if (!teacherId) {
-        return sendRpcError(res, 400, 'No teacher assignment found for target subject and division');
-      }
-    }
-
-    const studentIds = pRecords.map((r) => String(r.student_id ?? '')).filter(Boolean);
-    const { data: approvedLeaves } = await db
-      .from('leave_applications')
-      .select('student_id')
-      .in('student_id', studentIds)
-      .eq('status', 'approved')
-      .lte('start_date', pSessionDate)
-      .gte('end_date', pSessionDate);
-
-    const approvedLeaveSet = new Set((approvedLeaves ?? []).map((l) => l.student_id));
-
-    for (const r of pRecords) {
-      const st = String(r.status ?? '');
-      if (!['present', 'absent', 'late', 'approved_leave'].includes(st)) {
-        return sendRpcError(res, 400, `Invalid attendance status: ${st}`);
-      }
-    }
-
-    const { data: sessRow, error: sessErr } = await db
-      .from('attendance_sessions')
-      .insert({
-        teacher_id: teacherId,
-        subject_id: pSubjectId,
-        division_id: pDivisionId,
-        batch_id: pBatchId || null,
-        academic_year_id: pAcademicYearId,
-        semester_id: pSemesterId,
-        session_date: pSessionDate,
-        time_slot_id: pTimeSlotId,
-        lecture_type: pLectureType,
-        topic_covered: pTopicCovered || null,
-        submission_status: 'submitted',
-      })
-      .select('id')
-      .single();
-
-    if (sessErr || !sessRow) {
-      const code = sessErr?.code === '23505' ? '23505' : 'P0001';
-      return sendRpcError(res, code === '23505' ? 409 : 400, sessErr?.message ?? 'Failed to create attendance session.', code);
-    }
-
-    const insertRows = pRecords.map((r) => {
-      const sid = String(r.student_id);
-      const hasApprovedLeave = approvedLeaveSet.has(sid);
-      const rawStatus = String(r.status);
-      const rawRemark = r.remarks ? String(r.remarks).trim() : null;
-      return {
-        session_id: sessRow.id,
-        student_id: sid,
-        status: hasApprovedLeave ? 'approved_leave' : rawStatus,
-        remarks: hasApprovedLeave ? (rawRemark || 'Auto-marked from approved leave') : rawRemark,
-      };
-    });
-
-    const { error: recErr } = await db.from('attendance_records').insert(insertRows);
-    if (recErr) {
-      // Atomic rollback of session header if record insertion fails
-      await db.from('attendance_sessions').delete().eq('id', sessRow.id);
-      return sendRpcError(res, recErr.code === '23505' ? 409 : 400, recErr.message, recErr.code ?? 'P0001');
-    }
-
-    const [subRes, stuRes] = await Promise.all([
-      db.from('subjects').select('name').eq('id', pSubjectId).maybeSingle(),
-      db.from('students').select('id, profile_id').in('id', studentIds),
-      teacherId
-        ? db
-            .from('attendance_drafts')
-            .delete()
-            .eq('teacher_id', teacherId)
-            .eq('subject_id', pSubjectId)
-            .eq('division_id', pDivisionId)
-            .eq('session_date', pSessionDate)
-            .eq('time_slot_id', pTimeSlotId)
-        : Promise.resolve(),
-    ]);
-
-    const subjectName = subRes.data?.name ?? 'Subject';
-    const stuProfileMap = new Map((stuRes.data ?? []).map((s) => [s.id, s.profile_id]));
-    const notifRows = insertRows
-      .filter((r) => Boolean(stuProfileMap.get(r.student_id)))
-      .map((r) => ({
-        user_id: stuProfileMap.get(r.student_id)!,
-        title: r.status === 'absent' ? `Marked Absent — ${subjectName}` : `Attendance Recorded — ${subjectName}`,
-        message: `Your attendance on ${pSessionDate} was marked as ${r.status.replace('_', ' ').toUpperCase()}.`,
-        category: r.status === 'absent' ? 'shortage' : 'attendance',
-        link: '/student/history',
-      }));
-
-    await Promise.all([
-      notifRows.length > 0 ? db.from('notifications').insert(notifRows) : Promise.resolve(),
-      db.from('activity_logs').insert({
-        actor_id: session.userId,
-        actor_role: session.role,
-        action: 'ATTENDANCE_SUBMITTED',
-        entity_type: 'attendance_session',
-        entity_id: sessRow.id,
-        metadata: { subject_id: pSubjectId, division_id: pDivisionId, batch_id: pBatchId, session_date: pSessionDate },
-      }),
-      invalidateAttendanceMutationCaches({ studentIds, teacherId }),
-      ...notifRows.map((n) => invalidateNotificationUnreadCache(n.user_id)),
-      notifRows.length > 0
-        ? enqueueBackgroundJob({
-            jobType: 'attendance_submitted_batch',
-            idempotencyKey: `att_push:${sessRow.id}`,
-            channel: 'push',
-            payload: {
-              userIds: notifRows.map((n) => n.user_id),
-              title: 'Attendance Updated',
-              body: `Classroom attendance recorded for ${pSessionDate}. Open Attendify to review.`,
-              category: 'attendance',
-              link: '/student/history',
-              preferenceKey: 'attendance_updates',
-            },
-          })
-        : Promise.resolve(),
-    ]);
-
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Cache-Control', 'no-store');
-    res.end(JSON.stringify(sessRow.id));
+    res.end(JSON.stringify(result.sessionId));
     return true;
   }
 
@@ -691,6 +714,13 @@ export async function handleGatewayRpc(
       .maybeSingle();
 
     if (!qr) return sendRpcError(res, 400, 'QR code or PIN is invalid or has expired');
+    if (qr.session_mode === 'presence_guard') {
+      return sendRpcError(
+        res,
+        403,
+        'This lecture uses PresenceGuard Live verification (approved device, campus boundary, and 5-second rotating QR). Use the live scanner instead.'
+      );
+    }
     if (qr.division_id !== st.division_id) {
       return sendRpcError(res, 403, 'You are not enrolled in the target division for this lecture');
     }

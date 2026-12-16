@@ -11,6 +11,7 @@ import { handleDashboardRoute } from './routes/dashboardRoutes';
 import { handleDataRoute } from './routes/dataRoutes';
 import { handleRestGateway } from './routes/dbGateway';
 import { handleNotificationRoute } from './routes/notificationRoutes';
+import { handlePresenceRoute } from './routes/presenceRoutes';
 import { handleQstashCallback } from './services/qstash';
 import { getSessionFromRequest, isAdminMfaSatisfied } from './services/sessions';
 
@@ -97,6 +98,11 @@ export async function dispatchApiRequest(
   try {
     if (pathOnly === '/jobs/qstash') {
       const handled = await handleQstashCallback(req, res);
+      if (handled) return;
+    }
+
+    if (pathOnly.startsWith('/presence/')) {
+      const handled = await handlePresenceRoute(pathOnly.slice('/presence'.length), req, res);
       if (handled) return;
     }
 

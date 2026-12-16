@@ -18,6 +18,7 @@ import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
 import { TableSkeleton } from '../../components/ui/Skeleton';
 import { StatusBadge } from '../../components/ui/StatusBadge';
+import { PresenceGuardLiveCard } from '../../components/student/PresenceGuardLiveCard';
 import { assessAttendanceRisk } from '../../utils/intelligence';
 import {
   calculateAttendancePercentage,
@@ -242,6 +243,9 @@ export function StudentOverviewPage() {
           <button type="button" onClick={() => void refetch()} className="btn-secondary text-xs px-3 py-1.5">Retry</button>
         </div>
       )}
+
+      {/* Attendify PresenceGuard Live Attendance Card (auto-renders when lecture opens) */}
+      <PresenceGuardLiveCard />
 
       {/* Institutional Announcements */}
       {announcements.length > 0 && (

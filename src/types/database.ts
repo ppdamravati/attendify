@@ -462,11 +462,18 @@ export interface QrAttendanceToken {
   token_code: string;
   short_pin: string;
   expires_at: string;
+  started_at?: string | null;
+  ended_at?: string | null;
   is_active: boolean;
   finalized_session_id: string | null;
+  session_mode?: 'legacy' | 'presence_guard';
+  rotation_seconds?: number;
+  campus_snapshot?: Record<string, unknown>;
+  teacher_notes?: string | null;
   created_at: string;
   subject?: Subject;
   division?: Division;
+  time_slot?: TimeSlot;
 }
 
 export interface QrCheckin {
@@ -474,6 +481,12 @@ export interface QrCheckin {
   qr_token_id: string;
   student_id: string;
   checked_in_at: string;
+  verification_status?: 'verified' | 'pending_teacher' | 'assisted_verified' | 'rejected';
+  verification_method?: 'automatic' | 'teacher_assisted';
+  failure_reason?: string | null;
+  distance_meters?: number | null;
+  accuracy_meters?: number | null;
+  assisted_reason?: string | null;
   student?: Student;
 }
 
@@ -564,6 +577,16 @@ export interface InstitutionSettings {
   daily_email_budget?: number;
   auth_session_idle_minutes?: number;
   auth_session_max_hours?: number;
+  student_trusted_device_days?: number;
+  enable_presence_guard?: boolean;
+  campus_name?: string;
+  campus_latitude?: number | null;
+  campus_longitude?: number | null;
+  campus_radius_meters?: number;
+  geofencing_enabled?: boolean;
+  max_location_accuracy_meters?: number;
+  approved_attendance_devices_limit?: number;
+  live_attendance_session_minutes?: number;
   timezone: string;
   updated_at: string;
 }

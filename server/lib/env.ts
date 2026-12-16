@@ -75,6 +75,10 @@ function computeServerConfig() {
   const sessionSecret = process.env.SESSION_SECRET?.trim()
     ? Buffer.from(process.env.SESSION_SECRET.trim(), 'utf8')
     : hkdfFallback('session-hmac-v1');
+  const qrSigningSecret = process.env.QR_SIGNING_SECRET?.trim()
+    ? Buffer.from(process.env.QR_SIGNING_SECRET.trim(), 'utf8')
+    : hkdfFallback('presence-guard-qr-v1');
+  const disablePresenceGuard = process.env.DISABLE_PRESENCE_GUARD === 'true';
   const mfaEncryptionKey = process.env.MFA_ENCRYPTION_KEY?.trim()
     ? crypto.createHash('sha256').update(process.env.MFA_ENCRYPTION_KEY.trim()).digest()
     : hkdfFallback('mfa-aes256-v1');
@@ -101,6 +105,8 @@ function computeServerConfig() {
     betterstackHeartbeatUrl,
     otpHmacSecret,
     sessionSecret,
+    qrSigningSecret,
+    disablePresenceGuard,
     mfaEncryptionKey,
     statusReport: {
       hasSupabaseUrl: Boolean(supabaseUrl),
@@ -116,7 +122,9 @@ function computeServerConfig() {
       betterstackConfigured: Boolean(betterstackHeartbeatUrl),
       explicitOtpSecret: Boolean(process.env.OTP_HMAC_SECRET?.trim()),
       explicitSessionSecret: Boolean(process.env.SESSION_SECRET?.trim()),
+      explicitQrSecret: Boolean(process.env.QR_SIGNING_SECRET?.trim()),
       explicitMfaKey: Boolean(process.env.MFA_ENCRYPTION_KEY?.trim()),
+      presenceGuardEnabled: !disablePresenceGuard,
     },
   };
 }

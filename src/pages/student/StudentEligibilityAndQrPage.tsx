@@ -6,6 +6,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { CardSkeleton } from '../../components/ui/Skeleton';
 import { EmptyState } from '../../components/ui/EmptyState';
+import { PresenceGuardLiveCard, extractPresenceTokenClient } from '../../components/student/PresenceGuardLiveCard';
 import { evaluateExamEligibility } from '../../utils/intelligence';
 import type { AttendanceRecord, StudentSubjectStat } from '../../types/database';
 
@@ -231,9 +232,15 @@ export function StudentQrCheckinPage() {
           QR Lecture Check-In
         </h1>
         <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">
-          Scan your teacher&apos;s temporary QR code with your phone camera or enter the active 6-digit PIN.
+          Verify your registered device, campus presence, and live 5-second rotating classroom QR or 6-digit PIN.
         </p>
       </div>
+
+      <PresenceGuardLiveCard
+        showWhenIdle
+        initialQrFromUrl={params.get('pg') ? extractPresenceTokenClient(params.get('pg')!) : undefined}
+        onVerifiedSuccess={(info) => setCheckedInInfo(info)}
+      />
 
       <div className="card-surface p-6 space-y-4">
         {errorMsg && (

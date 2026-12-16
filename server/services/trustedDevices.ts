@@ -19,6 +19,7 @@ interface CachedTrustedDeviceEntry {
   userId: string;
   browserFamily: string;
   expiresAtMs: number;
+  isAttendanceApproved: boolean;
 }
 
 export function getBrowserFamily(ua: string): string {
@@ -59,7 +60,7 @@ export async function verifyStudentTrustedDevice(params: {
   ua: string;
   recentFailCount?: number;
 }): Promise<
-  | { trusted: true; deviceId: string; tokenHash: string; expiresAtIso: string }
+  | { trusted: true; deviceId: string; tokenHash: string; expiresAtIso: string; isAttendanceApproved: boolean }
   | { trusted: false; reason: 'no_cookie' | 'suspicious_activity' | 'not_found' | 'expired' | 'revoked' | 'browser_mismatch' }
 > {
   const cookies = parseCookies(params.req);
@@ -91,13 +92,16 @@ export async function verifyStudentTrustedDevice(params: {
       deviceId: cached.id,
       tokenHash,
       expiresAtIso: new Date(cached.expiresAtMs).toISOString(),
+      isAttendanceApproved: Boolean(cached.isAttendanceApproved),
     };
   }
 
   const db = getServerDb();
   const { data: row } = await db
     .from('trusted_devices')
-    .select('id, user_id, device_label, user_agent_summary, expires_at, revoked_at, is_trusted')
+    .select(
+      'id, user_id, device_label, user_agent_summary, expires_at, revoked_at, is_trusted, is_attendance_approved, attendance_device_revoked_at'
+    )
     .eq('token_hash', tokenHash)
     .eq('user_id', params.userId)
     .maybeSingle();
@@ -120,6 +124,7 @@ export async function verifyStudentTrustedDevice(params: {
     return { trusted: false, reason: 'browser_mismatch' };
   }
 
+  const isAttendanceApproved = Boolean(row.is_attendance_approved && !row.attendance_device_revoked_at);
   const remainingSec = Math.max(1, Math.min(300, Math.floor((expiresAtMs - nowMs) / 1000)));
   await redisSetJson(
     cacheKey,
@@ -128,6 +133,7 @@ export async function verifyStudentTrustedDevice(params: {
       userId: params.userId,
       browserFamily: storedFamily,
       expiresAtMs,
+      isAttendanceApproved,
     } satisfies CachedTrustedDeviceEntry,
     remainingSec
   );
@@ -137,6 +143,7 @@ export async function verifyStudentTrustedDevice(params: {
     deviceId: row.id,
     tokenHash,
     expiresAtIso: new Date(expiresAtMs).toISOString(),
+    isAttendanceApproved,
   };
 }
 
@@ -184,8 +191,14 @@ export async function issueOrRotateStudentTrustedDevice(params: {
       })
       .eq('id', params.existingDeviceId)
       .eq('user_id', params.userId)
-      .select('id')
+      .select('id, is_attendance_approved, attendance_device_revoked_at')
       .maybeSingle();
+
+    const rotatedAttApproved = Boolean(
+      (updated as { is_attendance_approved?: boolean; attendance_device_revoked_at?: string | null } | null)
+        ?.is_attendance_approved &&
+        !(updated as { attendance_device_revoked_at?: string | null } | null)?.attendance_device_revoked_at
+    );
 
     await redisSetJson(
       trustedDeviceCacheKey(params.userId, newTokenHash),
@@ -194,6 +207,7 @@ export async function issueOrRotateStudentTrustedDevice(params: {
         userId: params.userId,
         browserFamily: family,
         expiresAtMs: new Date(expiresAtIso).getTime(),
+        isAttendanceApproved: rotatedAttApproved,
       } satisfies CachedTrustedDeviceEntry,
       Math.min(300, remainingSec)
     );
@@ -222,7 +236,10 @@ export async function issueOrRotateStudentTrustedDevice(params: {
     .select('id')
     .maybeSingle();
 
+  const cacheEntry: CachedTrustedDeviceEntry | null = null;
+  void cacheEntry;
   if (inserted?.id) {
+    const isAttApp = Boolean((inserted as { is_attendance_approved?: boolean }).is_attendance_approved);
     await redisSetJson(
       trustedDeviceCacheKey(params.userId, newTokenHash),
       {
@@ -230,6 +247,7 @@ export async function issueOrRotateStudentTrustedDevice(params: {
         userId: params.userId,
         browserFamily: family,
         expiresAtMs: new Date(expiresAtIso).getTime(),
+        isAttendanceApproved: isAttApp,
       } satisfies CachedTrustedDeviceEntry,
       Math.min(300, remainingSec)
     );
@@ -257,6 +275,9 @@ export async function forgetCurrentTrustedDevice(
       is_trusted: false,
       revoked_at: new Date().toISOString(),
       revoked_reason: reason,
+      is_attendance_approved: false,
+      attendance_device_revoked_at: new Date().toISOString(),
+      attendance_device_revoked_reason: reason,
     })
     .eq('token_hash', tokenHash)
     .is('revoked_at', null);
@@ -301,6 +322,9 @@ export async function revokeTrustedDevicesForUser(
       is_trusted: false,
       revoked_at: new Date().toISOString(),
       revoked_reason: reason,
+      is_attendance_approved: false,
+      attendance_device_revoked_at: new Date().toISOString(),
+      attendance_device_revoked_reason: reason,
     })
     .eq('user_id', userId)
     .eq('is_trusted', true)
@@ -349,6 +373,9 @@ export async function revokeTrustedDeviceById(
         is_trusted: false,
         revoked_at: new Date().toISOString(),
         revoked_reason: reason,
+        is_attendance_approved: false,
+        attendance_device_revoked_at: new Date().toISOString(),
+        attendance_device_revoked_reason: reason,
       })
       .eq('id', deviceId)
       .eq('user_id', userId),
@@ -372,6 +399,8 @@ export async function listTrustedDevicesForUser(
   lastSeenAt: string;
   expiresAt: string | null;
   isCurrent: boolean;
+  isAttendanceApproved: boolean;
+  attendanceApprovedAt: string | null;
 }>> {
   const cookies = parseCookies(req);
   const rawToken = cookies[TRUSTED_DEVICE_COOKIE_NAME];
@@ -381,7 +410,9 @@ export async function listTrustedDevicesForUser(
   const nowIso = new Date().toISOString();
   const { data } = await db
     .from('trusted_devices')
-    .select('id, device_label, user_agent_summary, first_seen_at, last_seen_at, expires_at, token_hash')
+    .select(
+      'id, device_label, user_agent_summary, first_seen_at, last_seen_at, expires_at, token_hash, is_attendance_approved, attendance_approved_at, attendance_device_revoked_at'
+    )
     .eq('user_id', userId)
     .eq('is_trusted', true)
     .is('revoked_at', null)
@@ -397,6 +428,9 @@ export async function listTrustedDevicesForUser(
     last_seen_at: string;
     expires_at: string | null;
     token_hash: string | null;
+    is_attendance_approved?: boolean | null;
+    attendance_approved_at?: string | null;
+    attendance_device_revoked_at?: string | null;
   }>).map((row) => ({
     id: row.id,
     deviceLabel: row.device_label || parseUserAgentSummary(row.user_agent_summary || ''),
@@ -405,5 +439,175 @@ export async function listTrustedDevicesForUser(
     lastSeenAt: row.last_seen_at,
     expiresAt: row.expires_at,
     isCurrent: Boolean(currentHash && row.token_hash && currentHash === row.token_hash),
+    isAttendanceApproved: Boolean(row.is_attendance_approved && !row.attendance_device_revoked_at),
+    attendanceApprovedAt: row.attendance_approved_at ?? null,
   }));
+}
+
+export async function verifyApprovedAttendanceDevice(params: {
+  req: IncomingMessage;
+  userId: string;
+  ua: string;
+}): Promise<
+  | { approved: true; deviceId: string; tokenHash: string }
+  | {
+      approved: false;
+      code:
+        | 'NO_DEVICE_COOKIE'
+        | 'DEVICE_NOT_TRUSTED'
+        | 'ATTENDANCE_NOT_APPROVED'
+        | 'BOUND_TO_OTHER_STUDENT'
+        | 'BROWSER_MISMATCH';
+      deviceId?: string;
+      error: string;
+    }
+> {
+  const cookies = parseCookies(params.req);
+  const rawToken = cookies[TRUSTED_DEVICE_COOKIE_NAME];
+  if (!rawToken || rawToken.trim().length < 20) {
+    return {
+      approved: false,
+      code: 'NO_DEVICE_COOKIE',
+      error: 'No trusted device credential found in this browser. Sign in with Email OTP first.',
+    };
+  }
+
+  const verified = await verifyStudentTrustedDevice({ req: params.req, userId: params.userId, ua: params.ua });
+  if (!verified.trusted) {
+    if (verified.reason === 'not_found') {
+      // Check explicitly whether this cookie belongs to a DIFFERENT user (anti account-switching guard)
+      const tokenHash = hashToken(rawToken);
+      const db = getServerDb();
+      const { data: foreign } = await db
+        .from('trusted_devices')
+        .select('id, user_id')
+        .eq('token_hash', tokenHash)
+        .maybeSingle();
+      if (foreign && foreign.user_id !== params.userId) {
+        return {
+          approved: false,
+          code: 'BOUND_TO_OTHER_STUDENT',
+          error: 'This device credential is bound to another student account. Sign out cleanly and authenticate your own device.',
+        };
+      }
+    }
+    if (verified.reason === 'browser_mismatch') {
+      return {
+        approved: false,
+        code: 'BROWSER_MISMATCH',
+        error: 'Browser signature changed. Re-verify this device before marking attendance.',
+      };
+    }
+    return {
+      approved: false,
+      code: 'DEVICE_NOT_TRUSTED',
+      error: 'This browser is not currently a verified trusted device.',
+    };
+  }
+
+  if (!verified.isAttendanceApproved) {
+    return {
+      approved: false,
+      code: 'ATTENDANCE_NOT_APPROVED',
+      deviceId: verified.deviceId,
+      error: 'This browser is trusted for login, but not yet approved as your registered attendance device.',
+    };
+  }
+
+  return { approved: true, deviceId: verified.deviceId, tokenHash: verified.tokenHash };
+}
+
+export async function inspectAndRegisterAttendanceDevice(params: {
+  req: IncomingMessage;
+  userId: string;
+  ua: string;
+  deviceFingerprint?: string;
+  maxApprovedDevices: number;
+}): Promise<{
+  ok: boolean;
+  code:
+    | 'APPROVED'
+    | 'ALREADY_APPROVED'
+    | 'APPROVAL_REQUIRED'
+    | 'BOUND_TO_OTHER_STUDENT'
+    | 'DEVICE_NOT_TRUSTED';
+  deviceId?: string;
+  error?: string;
+}> {
+  const verified = await verifyStudentTrustedDevice({ req: params.req, userId: params.userId, ua: params.ua });
+  if (!verified.trusted) {
+    return {
+      ok: false,
+      code: 'DEVICE_NOT_TRUSTED',
+      error: 'Verify this browser with Email OTP sign-in before registering it as an attendance device.',
+    };
+  }
+
+  if (verified.isAttendanceApproved) {
+    return { ok: true, code: 'ALREADY_APPROVED', deviceId: verified.deviceId };
+  }
+
+  const db = getServerDb();
+  // Prevent unauthorized account-switching: reject if the same physical browser fingerprint is already approved for another student
+  if (params.deviceFingerprint && params.deviceFingerprint.trim().length >= 8) {
+    const devHash = sha256Hex(`dev:${params.deviceFingerprint.trim()}`);
+    const { data: conflict } = await db
+      .from('trusted_devices')
+      .select('id, user_id')
+      .eq('device_hash', devHash)
+      .neq('user_id', params.userId)
+      .eq('is_trusted', true)
+      .eq('is_attendance_approved', true)
+      .is('revoked_at', null)
+      .is('attendance_device_revoked_at', null)
+      .maybeSingle();
+
+    if (conflict) {
+      return {
+        ok: false,
+        code: 'BOUND_TO_OTHER_STUDENT',
+        error:
+          'This device is already registered as an attendance device for another student. Request teacher or administrator approval to transfer it.',
+      };
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const { count: currentApprovedCount } = await db
+    .from('trusted_devices')
+    .select('id', { count: 'exact', head: true })
+    .eq('user_id', params.userId)
+    .eq('is_trusted', true)
+    .eq('is_attendance_approved', true)
+    .is('revoked_at', null)
+    .is('attendance_device_revoked_at', null)
+    .gt('expires_at', nowIso);
+
+  if ((currentApprovedCount ?? 0) >= Math.max(1, params.maxApprovedDevices)) {
+    return {
+      ok: false,
+      code: 'APPROVAL_REQUIRED',
+      deviceId: verified.deviceId,
+      error: `Your account already has ${currentApprovedCount} approved attendance device(s) (limit: ${params.maxApprovedDevices}). Submit a device replacement request for teacher or admin approval.`,
+    };
+  }
+
+  const { error: updErr } = await db
+    .from('trusted_devices')
+    .update({
+      is_attendance_approved: true,
+      attendance_approved_at: nowIso,
+      attendance_approved_by: params.userId,
+      attendance_device_revoked_at: null,
+      attendance_device_revoked_reason: null,
+    })
+    .eq('id', verified.deviceId)
+    .eq('user_id', params.userId);
+
+  if (updErr) {
+    return { ok: false, code: 'DEVICE_NOT_TRUSTED', error: 'Unable to approve current device.' };
+  }
+
+  await redisDeleteKeys([trustedDeviceCacheKey(params.userId, verified.tokenHash)]);
+  return { ok: true, code: 'APPROVED', deviceId: verified.deviceId };
 }
