@@ -139,7 +139,11 @@ if (!skipBuild) {
   } else {
     delete env.VITE_API_BASE_URL;
   }
-  execFileSync('npx.cmd', ['vite', 'build'], { stdio: 'inherit', env });
+  execFileSync(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['vite', 'build'], {
+    stdio: 'inherit',
+    env,
+    shell: process.platform === 'win32',
+  });
 }
 
 const distDir = path.resolve('dist');
