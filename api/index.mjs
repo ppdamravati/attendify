@@ -5467,12 +5467,19 @@ async function sendFcmPushToUsers(params) {
   }
   const db = getServerDb();
   let allowedUserIds = uniqueUserIds;
+  const userPrefsById = /* @__PURE__ */ new Map();
   if (params.preferenceKey) {
-    const { data: profPrefs } = await db.from("profiles").select("id, notification_preferences").in("id", uniqueUserIds);
+    const { data: profPrefs, error: profError } = await db.from("profiles").select("id, notification_preferences").in("id", uniqueUserIds);
+    if (profError) {
+      return { attempted: 0, delivered: 0, deactivatedTokens: 0, skippedReason: "db_error" };
+    }
+    for (const p of profPrefs ?? []) {
+      userPrefsById.set(String(p.id), p.notification_preferences ?? {});
+    }
     allowedUserIds = (profPrefs ?? []).filter((p) => {
       const prefs = p.notification_preferences ?? {};
-      if (prefs.push === false || prefs.browser_push === false) return false;
-      if (params.preferenceKey === "shortage_alerts" && prefs.email_shortage === false && prefs.browser_push === false) {
+      if (prefs.push === false) return false;
+      if (params.preferenceKey === "shortage_alerts" && prefs.email_shortage === false && prefs.browser_push === false && prefs.native_push === false) {
         return false;
       }
       return prefs[params.preferenceKey] !== false;
@@ -5481,8 +5488,15 @@ async function sendFcmPushToUsers(params) {
   if (allowedUserIds.length === 0) {
     return { attempted: 0, delivered: 0, deactivatedTokens: 0, skippedReason: "opted_out" };
   }
-  const { data: tokens } = await db.from("push_device_tokens").select("id, token, user_id").in("user_id", allowedUserIds).eq("is_active", true).limit(500);
-  const tokenRows = tokens ?? [];
+  const { data: tokens } = await db.from("push_device_tokens").select("id, token, user_id, platform").in("user_id", allowedUserIds).eq("is_active", true).limit(500);
+  const tokenRows = (tokens ?? []).filter((row) => {
+    const prefs = userPrefsById.get(row.user_id);
+    if (!prefs) return true;
+    if (row.platform === "android_native") {
+      return prefs.native_push !== false;
+    }
+    return prefs.browser_push !== false;
+  });
   if (tokenRows.length === 0) {
     return { attempted: 0, delivered: 0, deactivatedTokens: 0, skippedReason: "no_active_tokens" };
   }
@@ -5500,6 +5514,7 @@ async function sendFcmPushToUsers(params) {
   const safeBody = params.body.slice(0, 200);
   const safeLink = params.link && params.link.startsWith("/") ? params.link : "/";
   const endpoint = `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(cfg.firebaseProjectId)}/messages:send`;
+  const androidChannelId = params.preferenceKey === "shortage_alerts" ? "attendify_alerts" : params.preferenceKey === "announcements" ? "attendify_announcements" : "attendify_attendance";
   let delivered = 0;
   const expiredTokenIds = [];
   for (let i = 0; i < tokenRows.length; i += 20) {
@@ -5519,6 +5534,12 @@ async function sendFcmPushToUsers(params) {
                 notification: {
                   title: safeTitle,
                   body: safeBody
+                },
+                android: {
+                  priority: "high",
+                  notification: {
+                    channel_id: androidChannelId
+                  }
                 },
                 webpush: {
                   fcm_options: {

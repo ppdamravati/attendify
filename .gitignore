@@ -58,7 +58,8 @@ supabase/migrations/*
 .vercel
 .env*
 
-# Android release keystores & signing properties (NEVER commit)
+# Android release keystores, signing properties & Firebase config (NEVER commit)
 android/keystore.properties
+android/app/google-services.json
 *.jks
 *.keystore
