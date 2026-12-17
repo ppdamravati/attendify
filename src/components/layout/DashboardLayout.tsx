@@ -532,7 +532,7 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
             </div>
           </header>
 
-          <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-24 lg:pb-8 max-w-7xl w-full mx-auto min-w-0">
+          <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-[calc(6rem+env(safe-area-inset-bottom))] lg:pb-8 max-w-7xl w-full mx-auto min-w-0">
             {children}
           </main>
 

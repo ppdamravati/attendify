@@ -6,10 +6,18 @@ import { scheduleClientSentryInit } from './lib/sentry';
 import App from './App.tsx';
 import './index.css';
 
-if (isNativeApp() && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-  void navigator.serviceWorker
-    .getRegistrations()
-    .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+if (isNativeApp()) {
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    void navigator.serviceWorker
+      .getRegistrations()
+      .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+      .catch(() => undefined);
+  }
+} else if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+  void import('virtual:pwa-register')
+    .then(({ registerSW }) => {
+      registerSW({ immediate: true });
+    })
     .catch(() => undefined);
 }
 

@@ -227,7 +227,7 @@ export function LoginPage() {
           </p>
         </div>
 
-        <div className="flex flex-col justify-center items-center p-5 sm:p-10">
+        <div className="flex flex-col justify-center items-center p-5 pt-[max(1.25rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:p-10">
           <div className="w-full max-w-md space-y-6">
             <div className="flex lg:hidden items-center justify-between">
               <Link
@@ -430,22 +430,24 @@ export function LoginPage() {
                 </form>
               )}
 
-              <div className="pt-4 border-t border-[#E2E8F0] dark:border-[#3F3F46] space-y-3 text-center">
-                <p className="text-xs text-[#64748B] dark:text-[#A1A1AA]">
-                  New student?{' '}
-                  <Link
-                    to="/register"
-                    className="font-semibold text-[#4F46E5] dark:text-[#818CF8] hover:underline"
-                  >
-                    Create Student Account
-                  </Link>
-                </p>
-                <div className="flex items-center justify-center gap-4 text-[11px] text-[#64748B] dark:text-[#A1A1AA]">
-                  <Link to="/privacy" className="hover:underline">
+              <div className="pt-4 border-t border-[#E2E8F0] dark:border-[#3F3F46] space-y-2 text-center">
+                {!(nativeApp && isNativeAndroid()) && (
+                  <p className="text-xs text-[#64748B] dark:text-[#A1A1AA]">
+                    New student?{' '}
+                    <Link
+                      to="/register"
+                      className="font-semibold text-[#4F46E5] dark:text-[#818CF8] hover:underline"
+                    >
+                      Create Student Account
+                    </Link>
+                  </p>
+                )}
+                <div className="flex items-center justify-center gap-3 text-[11px] text-[#64748B] dark:text-[#A1A1AA]">
+                  <Link to="/privacy" className="inline-flex items-center py-2 px-2 hover:underline">
                     Privacy Policy
                   </Link>
                   <span>&middot;</span>
-                  <Link to="/terms" className="hover:underline">
+                  <Link to="/terms" className="inline-flex items-center py-2 px-2 hover:underline">
                     Terms of Use
                   </Link>
                 </div>
