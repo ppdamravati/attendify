@@ -673,15 +673,30 @@ export function AccountSettingsView() {
 
       {/* Android App Version & Signed Updates (Native APK Only) */}
       {nativeAndroid && (
-        <div className="card-surface p-6 space-y-3">
+        <div className="hero-card-surface p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-sm font-semibold flex items-center gap-2">
-                <Smartphone className="w-4 h-4 text-[#4F46E5]" />
-                Attendify Android App Updates
-              </h2>
-              <p className="text-xs text-[#64748B] dark:text-[#A1A1AA] mt-0.5">
-                APK: v{appVersionInfo?.versionName ?? '1.0.0'} (Build {appVersionInfo?.versionCode ?? 1}) &middot; Web Bundle: {otaStatus?.isUsingOtaBundle ? `${otaStatus.activeBundleVersion} (#${otaStatus.activeBundleCode})` : 'Bundled v1.0.0'} &middot; Channel: {getOtaChannel()}
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-bold flex items-center gap-2">
+                  <Smartphone className="w-4 h-4 text-[#4F46E5]" />
+                  Attendify Android App Updates
+                </h2>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                    (otaStatus && otaStatus.pendingBundleCode > 0) ||
+                    (appVersionInfo && latestReleaseInfo && isAndroidUpdateAvailable(appVersionInfo, latestReleaseInfo))
+                      ? 'bg-amber-50 dark:bg-amber-950/50 text-[#D97706] border-amber-200 dark:border-amber-800'
+                      : 'bg-emerald-50 dark:bg-emerald-950/50 text-[#059669] border-emerald-200 dark:border-emerald-800'
+                  }`}
+                >
+                  {(otaStatus && otaStatus.pendingBundleCode > 0) ||
+                  (appVersionInfo && latestReleaseInfo && isAndroidUpdateAvailable(appVersionInfo, latestReleaseInfo))
+                    ? 'Update Available'
+                    : 'Up to Date'}
+                </span>
+              </div>
+              <p className="text-xs text-[#64748B] dark:text-[#A1A1AA] mt-1">
+                ECDSA-signed over-the-air UI updates reflect automatically with zero APK reinstall.
               </p>
             </div>
             <button
@@ -693,6 +708,22 @@ export function AccountSettingsView() {
               <RefreshCw className={`w-3.5 h-3.5 ${checkingAppUpdate ? 'animate-spin' : ''}`} />
               {checkingAppUpdate ? 'Checking...' : 'Check for Updates'}
             </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+            <div className="p-3 rounded-xl bg-white/80 dark:bg-[#18181B]/80 border border-[#E2E8F0] dark:border-[#3F3F46]">
+              <p className="text-[10px] font-semibold uppercase tracking-wider text-[#64748B] dark:text-[#A1A1AA]">Native APK</p>
+              <p className="font-bold mt-0.5 tabular-metrics">v{appVersionInfo?.versionName ?? '1.0.0'} (Build {appVersionInfo?.versionCode ?? 1})</p>
+            </div>
+            <div className="p-3 rounded-xl bg-white/80 dark:bg-[#18181B]/80 border border-[#E2E8F0] dark:border-[#3F3F46]">
+              <p className="text-[10px] font-semibold uppercase tracking-wider text-[#64748B] dark:text-[#A1A1AA]">Active UI Bundle</p>
+              <p className="font-bold mt-0.5 tabular-metrics">
+                {otaStatus?.isUsingOtaBundle ? `v${otaStatus.activeBundleVersion} (#${otaStatus.activeBundleCode})` : 'Bundled v1.0.0'}
+              </p>
+            </div>
+            <div className="p-3 rounded-xl bg-white/80 dark:bg-[#18181B]/80 border border-[#E2E8F0] dark:border-[#3F3F46]">
+              <p className="text-[10px] font-semibold uppercase tracking-wider text-[#64748B] dark:text-[#A1A1AA]">Release Channel</p>
+              <p className="font-bold mt-0.5 capitalize">{getOtaChannel()}</p>
+            </div>
           </div>
           {otaStatus && otaStatus.pendingBundleCode > 0 && (
             <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 flex flex-wrap items-center justify-between gap-3 text-xs">

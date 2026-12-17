@@ -242,7 +242,8 @@ export function LoginPage() {
               <BrandLogo showTagline />
             </div>
 
-            <div className="card-surface p-6 sm:p-8 shadow-card space-y-6">
+            <div className="card-surface p-6 sm:p-8 shadow-card space-y-6 relative overflow-hidden">
+              <div className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-[#4F46E5] via-[#6366F1] to-[#10B981]" />
               <div>
                 <h1 className="font-display text-2xl font-bold text-[#0F172A] dark:text-[#FAFAFA]">
                   Welcome back

@@ -153,6 +153,10 @@ function NativeRuntimeBridge() {
             } catch {
               // Ignore storage restriction
             }
+            showToast(`App Update Available · v${latest.versionName}`, {
+              message: `New signed Attendify APK (${latest.sizeLabel}) ready to install.`,
+              variant: 'info',
+            });
             setUpdatePrompt({ installed, latest });
           },
         });
@@ -180,6 +184,10 @@ function NativeRuntimeBridge() {
           if (st) {
             void reportOtaConfirmed(st, res.activeBundleVersion, res.activeBundleCode);
           }
+          showToast(`Attendify Updated to v${res.activeBundleVersion}`, {
+            message: 'New UI & improvements are active (no reinstall required).',
+            variant: 'success',
+          });
         }
       });
     }, 1500);
@@ -223,7 +231,7 @@ function NativeRuntimeBridge() {
       window.removeEventListener('online', handleOnline);
       cleanupAppListener?.();
     };
-  }, [runOtaSync]);
+  }, [runOtaSync, showToast]);
 
   // Automatically reflect staged OTA UI updates as soon as user leaves an active attendance route
   useEffect(() => {
@@ -283,14 +291,14 @@ function NativeRuntimeBridge() {
         <div
           role="status"
           aria-live="polite"
-          className="no-print fixed top-[calc(env(safe-area-inset-top)+4.5rem)] right-4 left-4 sm:left-auto sm:w-96 z-50 rounded-2xl border border-indigo-200/90 dark:border-indigo-800/80 bg-white/95 dark:bg-[#18181B]/95 backdrop-blur-md shadow-xl p-3.5 flex items-center justify-between gap-3 animate-fadeIn"
+          className="no-print fixed top-[calc(env(safe-area-inset-top)+4.5rem)] right-4 left-4 sm:left-auto sm:w-96 z-50 rounded-2xl border border-indigo-300/90 dark:border-indigo-700/80 bg-white/95 dark:bg-[#18181B]/95 backdrop-blur-lg shadow-[0_12px_36px_-8px_rgba(79,70,229,0.28)] p-3.5 flex items-center justify-between gap-3 animate-fadeIn"
         >
           <div className="min-w-0">
             <p className="text-xs font-bold text-[#4F46E5] dark:text-[#818CF8]">
-              {pendingOtaBanner.applying ? 'Applying Live UI Update' : 'Live UI Update Ready'}
+              {pendingOtaBanner.applying ? 'App Update Available · Applying Now' : 'App Update Available'}
             </p>
             <p className="text-xs text-[#0F172A] dark:text-[#FAFAFA] truncate">
-              v{pendingOtaBanner.bundleVersion} verified — no reinstall required.
+              Attendify v{pendingOtaBanner.bundleVersion} verified — no reinstall needed.
             </p>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">

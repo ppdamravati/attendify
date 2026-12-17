@@ -10,8 +10,10 @@ import {
   Calendar,
   CheckCircle2,
   Clock,
+  CreditCard,
   Flame,
   Megaphone,
+  QrCode,
   ShieldCheck,
   TrendingUp,
   XCircle,
@@ -231,11 +233,17 @@ export function StudentOverviewPage() {
         </div>
 
         <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1 sm:pb-0 sm:flex-wrap w-full sm:w-auto">
-          <Link to="/student/qr-checkin" className="btn-secondary shrink-0 rounded-xl px-3.5 py-2 min-h-[40px] text-xs sm:text-sm">QR Check-In</Link>
-          <Link to="/student/eligibility" className="btn-secondary shrink-0 rounded-xl px-3.5 py-2 min-h-[40px] text-xs sm:text-sm">Eligibility</Link>
-          <Link to="/student/fines" className="btn-secondary shrink-0 rounded-xl px-3.5 py-2 min-h-[40px] text-xs sm:text-sm">Fines</Link>
+          <Link to="/student/qr-checkin" className="btn-secondary shrink-0 rounded-xl px-3.5 py-2 min-h-[40px] text-xs sm:text-sm">
+            <QrCode className="w-3.5 h-3.5 text-[#4F46E5] dark:text-[#818CF8]" /> QR Check-In
+          </Link>
+          <Link to="/student/eligibility" className="btn-secondary shrink-0 rounded-xl px-3.5 py-2 min-h-[40px] text-xs sm:text-sm">
+            <Award className="w-3.5 h-3.5 text-[#059669]" /> Eligibility
+          </Link>
+          <Link to="/student/fines" className="btn-secondary shrink-0 rounded-xl px-3.5 py-2 min-h-[40px] text-xs sm:text-sm">
+            <CreditCard className="w-3.5 h-3.5 text-[#D97706]" /> Fines
+          </Link>
           <Link to="/student/calculator" className="btn-secondary shrink-0 rounded-xl px-3.5 py-2 min-h-[40px] text-xs sm:text-sm">
-            <Calculator className="w-4 h-4" /> Predictor
+            <Calculator className="w-3.5 h-3.5 text-[#4F46E5] dark:text-[#818CF8]" /> Predictor
           </Link>
           <Link to="/student/recovery" className="btn-primary shrink-0 rounded-xl px-3.5 py-2 min-h-[40px] text-xs sm:text-sm shadow-sm shadow-indigo-500/20">
             <TrendingUp className="w-4 h-4" /> Recovery Plan
@@ -311,10 +319,16 @@ export function StudentOverviewPage() {
 
       {/* Primary Attendance Hero Card + Next Lecture Countdown */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-        <div className="lg:col-span-2 hero-card-surface p-6 flex flex-col sm:flex-row items-center gap-6">
-          {/* Animated SVG Circular Progress Ring */}
+        <div className="lg:col-span-2 hero-card-surface p-6 flex flex-col sm:flex-row items-center gap-6 relative overflow-hidden">
+          {/* Animated SVG Circular Progress Ring with Ambient Glow */}
           <div className="relative w-36 h-36 shrink-0 flex items-center justify-center">
-            <svg className="w-36 h-36 -rotate-90" viewBox="0 0 128 128" aria-label={`Overall attendance ${totals.pct}%`}>
+            <svg className="w-36 h-36 -rotate-90 drop-shadow-sm" viewBox="0 0 128 128" aria-label={`Overall attendance ${totals.pct}%`}>
+              <defs>
+                <linearGradient id="attendanceHeroGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stopColor={totals.health.tier === 'shortage' ? '#EF4444' : totals.health.tier === 'at_risk' ? '#F59E0B' : '#4F46E5'} />
+                  <stop offset="100%" stopColor={totals.health.tier === 'shortage' ? '#DC2626' : totals.health.tier === 'at_risk' ? '#D97706' : '#10B981'} />
+                </linearGradient>
+              </defs>
               <circle
                 cx="64"
                 cy="64"
@@ -322,14 +336,14 @@ export function StudentOverviewPage() {
                 fill="none"
                 stroke="currentColor"
                 strokeWidth="10"
-                className="text-slate-200 dark:text-[#27272A]"
+                className="text-slate-200/80 dark:text-[#27272A]"
               />
               <circle
                 cx="64"
                 cy="64"
                 r={ringRadius}
                 fill="none"
-                stroke={totals.conducted > 0 ? ringStroke : '#94A3B8'}
+                stroke={totals.conducted > 0 ? 'url(#attendanceHeroGradient)' : ringStroke}
                 strokeWidth="10"
                 strokeLinecap="round"
                 strokeDasharray={ringCircumference}
@@ -338,29 +352,43 @@ export function StudentOverviewPage() {
               />
             </svg>
             <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-              <span className="text-2xl font-extrabold tabular-metrics">
+              <span className="text-2xl font-extrabold tabular-metrics tracking-tight">
                 {totals.conducted > 0 ? `${totals.pct}%` : 'N/A'}
               </span>
-              <span className="text-[11px] text-[#64748B] dark:text-[#A1A1AA]">Min {minThreshold}%</span>
+              <span className="mt-0.5 px-2 py-0.5 rounded-full bg-white/80 dark:bg-[#18181B]/80 border border-[#E2E8F0] dark:border-[#3F3F46] text-[10px] font-semibold text-[#64748B] dark:text-[#A1A1AA]">
+                Min {minThreshold}%
+              </span>
             </div>
           </div>
 
-          <div className="flex-1 space-y-3 text-center sm:text-left">
+          <div className="flex-1 w-full space-y-3.5 text-center sm:text-left">
             <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
               <StatusBadge status={totals.health.tier} label={totals.health.label} />
               <span className={`inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-semibold border ${totals.risk.colorClass}`}>
                 {totals.risk.label}
               </span>
-              <span className="text-xs text-[#64748B] dark:text-[#A1A1AA]">
+              <span className="text-xs font-medium text-[#64748B] dark:text-[#A1A1AA]">
                 {totals.effective} / {totals.conducted} attended
               </span>
             </div>
-            <p className="text-sm text-[#64748B] dark:text-[#A1A1AA]">{totals.risk.suggestion}</p>
-            <div className="flex flex-wrap justify-center sm:justify-start gap-4 text-xs pt-1 text-[#64748B] tabular-metrics">
-              <span>Theory: <strong>{totals.theoryPct !== null ? `${totals.theoryPct}%` : '--'}</strong></span>
-              <span>Practical: <strong>{totals.practicalPct !== null ? `${totals.practicalPct}%` : '--'}</strong></span>
-              <span>Remaining: <strong>{totals.remainingScheduled ?? 'Not configured'}</strong></span>
-              <span>Today: <strong>{totals.todayMarks.length} marked</strong></span>
+            <p className="text-sm text-[#475569] dark:text-[#D4D4D8] leading-relaxed">{totals.risk.suggestion}</p>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-left tabular-metrics">
+              <div className="p-2.5 rounded-xl bg-white/75 dark:bg-[#18181B]/75 border border-[#E2E8F0]/80 dark:border-[#3F3F46]/80">
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-[#64748B] dark:text-[#A1A1AA]">Theory</p>
+                <p className="text-sm font-bold mt-0.5">{totals.theoryPct !== null ? `${totals.theoryPct}%` : '--'}</p>
+              </div>
+              <div className="p-2.5 rounded-xl bg-white/75 dark:bg-[#18181B]/75 border border-[#E2E8F0]/80 dark:border-[#3F3F46]/80">
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-[#64748B] dark:text-[#A1A1AA]">Practical</p>
+                <p className="text-sm font-bold mt-0.5">{totals.practicalPct !== null ? `${totals.practicalPct}%` : '--'}</p>
+              </div>
+              <div className="p-2.5 rounded-xl bg-white/75 dark:bg-[#18181B]/75 border border-[#E2E8F0]/80 dark:border-[#3F3F46]/80">
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-[#64748B] dark:text-[#A1A1AA]">Remaining</p>
+                <p className="text-sm font-bold mt-0.5">{totals.remainingScheduled ?? 'N/A'}</p>
+              </div>
+              <div className="p-2.5 rounded-xl bg-white/75 dark:bg-[#18181B]/75 border border-[#E2E8F0]/80 dark:border-[#3F3F46]/80">
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-[#64748B] dark:text-[#A1A1AA]">Today</p>
+                <p className="text-sm font-bold mt-0.5">{totals.todayMarks.length} marked</p>
+              </div>
             </div>
           </div>
         </div>
@@ -472,13 +500,25 @@ export function StudentOverviewPage() {
                   <Link
                     key={s.subject_id}
                     to={`/student/subjects/${s.subject_id}`}
-                    className="p-4 rounded-xl elevated-surface hover:border-[#818CF8] transition-colors space-y-2"
+                    className="p-4 rounded-xl elevated-surface hover:border-[#818CF8] transition-all space-y-2.5 group"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-xs font-bold text-[#4F46E5] dark:text-[#818CF8]">{s.subject_code}</span>
                       <StatusBadge status={health.tier} label={health.label} />
                     </div>
-                    <p className="font-semibold text-sm truncate">{s.subject_name}</p>
+                    <p className="font-semibold text-sm truncate group-hover:text-[#4F46E5] dark:group-hover:text-[#818CF8] transition-colors">{s.subject_name}</p>
+                    <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-zinc-700/70 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all duration-500 ${
+                          health.tier === 'shortage'
+                            ? 'bg-[#DC2626]'
+                            : health.tier === 'at_risk'
+                            ? 'bg-[#D97706]'
+                            : 'bg-gradient-to-r from-[#4F46E5] to-[#10B981]'
+                        }`}
+                        style={{ width: `${Math.min(100, Math.max(0, Number(s.percentage) || 0))}%` }}
+                      />
+                    </div>
                     <div className="flex items-center justify-between text-xs text-[#64748B] dark:text-[#A1A1AA] tabular-metrics">
                       <span>{s.effective_attended}/{s.total_conducted} attended</span>
                       <span className="font-bold text-[#0F172A] dark:text-[#FAFAFA]">

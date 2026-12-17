@@ -227,8 +227,11 @@ export function TeacherOverviewPage() {
 
       {/* Current & Next Lecture Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="card-surface p-5 space-y-2">
-          <span className="text-xs font-semibold uppercase text-[#059669]">Current Lecture</span>
+        <div className="hero-card-surface p-5 space-y-2.5">
+          <div className="flex items-center gap-2">
+            <span className="inline-block w-2 h-2 rounded-full bg-[#059669] animate-pulse" />
+            <span className="text-xs font-bold uppercase tracking-wider text-[#059669]">Current Lecture</span>
+          </div>
           {currentLecture ? (
             <div className="flex items-center justify-between gap-3">
               <div>

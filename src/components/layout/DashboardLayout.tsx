@@ -546,7 +546,7 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
             {children}
           </main>
 
-          <nav aria-label="Mobile navigation" className="no-print lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#18181B]/95 backdrop-blur-md border-t border-[#E2E8F0] dark:border-[#3F3F46] shadow-[0_-6px_28px_rgba(15,23,42,0.08)] dark:shadow-[0_-6px_28px_rgba(0,0,0,0.45)] grid grid-cols-5 px-1.5 pt-1.5 pb-safe">
+          <nav aria-label="Mobile navigation" className="no-print lg:hidden fixed bottom-0 inset-x-0 z-30 rounded-t-2xl bg-white/95 dark:bg-[#18181B]/95 backdrop-blur-lg border-t border-[#E2E8F0]/90 dark:border-[#3F3F46]/90 shadow-[0_-8px_32px_rgba(15,23,42,0.09)] dark:shadow-[0_-8px_32px_rgba(0,0,0,0.5)] grid grid-cols-5 px-2 pt-1.5 pb-safe">
             {bottomNavItems.map((item) => {
               const Icon = item.icon;
               const isProminent = 'prominent' in item && item.prominent;
@@ -557,13 +557,13 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
                   end={item.end}
                   onClick={() => void triggerNativeHaptic('light')}
                   className={({ isActive }) =>
-                    `relative flex flex-col items-center justify-center py-1.5 rounded-xl text-[11px] font-medium min-h-[48px] transition-all duration-150 active:scale-95 ${
+                    `relative flex flex-col items-center justify-center py-1.5 rounded-2xl text-[11px] font-semibold min-h-[48px] transition-all duration-150 active:scale-95 ${
                       isProminent
                         ? isActive
-                          ? 'text-white bg-gradient-to-br from-[#4F46E5] to-[#6366F1] mx-1 shadow-md shadow-indigo-500/30'
-                          : 'text-[#4F46E5] dark:text-[#818CF8] bg-indigo-50/90 dark:bg-indigo-950/60 border border-indigo-200/70 dark:border-indigo-800/50 mx-1'
+                          ? '-mt-2 py-2 text-white bg-gradient-to-br from-[#4F46E5] to-[#6366F1] mx-1 shadow-lg shadow-indigo-500/35 ring-2 ring-white dark:ring-[#18181B]'
+                          : '-mt-1.5 py-2 text-white bg-gradient-to-br from-[#4F46E5]/95 to-[#6366F1]/95 mx-1 shadow-md shadow-indigo-500/25 ring-2 ring-white/80 dark:ring-[#18181B]'
                         : isActive
-                        ? 'text-[#4F46E5] dark:text-[#818CF8] bg-indigo-50/60 dark:bg-indigo-950/30'
+                        ? 'text-[#4F46E5] dark:text-[#818CF8] bg-indigo-50/80 dark:bg-indigo-950/45'
                         : 'text-[#64748B] dark:text-[#A1A1AA]'
                     }`
                   }

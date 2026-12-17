@@ -767,10 +767,10 @@ export function PresenceGuardLiveCard({
       : gpsDistanceMeters <= (campusPolicy.radiusMeters ?? 100);
 
   return (
-    <div className="card-surface p-5 border-l-4 border-l-[#4F46E5] space-y-4">
+    <div className="hero-card-surface p-5 border-l-4 border-l-[#4F46E5] space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
-          <div className="w-9 h-9 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 text-[#4F46E5] dark:text-[#818CF8] flex items-center justify-center shrink-0">
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#4F46E5] to-[#6366F1] text-white shadow-sm shadow-indigo-500/25 flex items-center justify-center shrink-0">
             <ShieldCheck className="w-5 h-5" />
           </div>
           <div>

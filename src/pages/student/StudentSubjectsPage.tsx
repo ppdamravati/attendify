@@ -88,6 +88,21 @@ export function StudentSubjectsPage() {
                   <StatusBadge status={health.tier} label={health.label} />
                 </div>
 
+                <div className="space-y-1.5">
+                  <div className="relative h-2 w-full rounded-full bg-slate-200 dark:bg-zinc-700/80 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all duration-500 ${
+                        health.tier === 'shortage'
+                          ? 'bg-[#DC2626]'
+                          : health.tier === 'at_risk'
+                          ? 'bg-[#D97706]'
+                          : 'bg-gradient-to-r from-[#4F46E5] to-[#10B981]'
+                      }`}
+                      style={{ width: `${Math.min(100, Math.max(0, total > 0 ? pct : 0))}%` }}
+                    />
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-4 gap-2 text-center elevated-surface p-3 tabular-metrics">
                   <div>
                     <p className="text-[11px] text-[#64748B]">Conducted</p>
