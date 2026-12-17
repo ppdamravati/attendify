@@ -38,11 +38,24 @@
 
 @layer components {
   .card-surface {
-    @apply bg-white dark:bg-[#18181B] border border-[#E2E8F0] dark:border-[#3F3F46] rounded-xl shadow-soft transition-colors;
+    @apply bg-white dark:bg-[#18181B] border border-[#E2E8F0] dark:border-[#3F3F46] rounded-2xl shadow-soft transition-all duration-200;
+  }
+
+  .hero-card-surface {
+    @apply bg-gradient-to-br from-white via-indigo-50/40 to-emerald-50/25 dark:from-[#18181B] dark:via-indigo-950/20 dark:to-emerald-950/15 border border-indigo-200/70 dark:border-indigo-900/50 rounded-2xl shadow-soft transition-all duration-200;
   }
 
   .elevated-surface {
-    @apply bg-slate-50 dark:bg-[#27272A] border border-[#E2E8F0] dark:border-[#3F3F46] rounded-lg;
+    @apply bg-slate-50/90 dark:bg-[#27272A]/85 border border-[#E2E8F0] dark:border-[#3F3F46] rounded-xl;
+  }
+
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
   }
 
   .btn-primary {

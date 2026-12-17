@@ -129,12 +129,12 @@ export function TeacherOverviewPage() {
             {getGreetingInKolkata()}, {profile?.full_name}
           </h1>
         </div>
-        <div className="flex flex-wrap gap-2">
-          <Link to="/teacher/qr-attendance" className="btn-secondary">
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1 sm:pb-0 sm:flex-wrap w-full sm:w-auto">
+          <Link to="/teacher/qr-attendance" className="btn-secondary shrink-0 rounded-xl px-3.5 py-2 min-h-[40px] text-xs sm:text-sm">
             <QrCode className="w-4 h-4" />
             Start Live Attendance
           </Link>
-          <Link to="/teacher/take-attendance" className="btn-primary">
+          <Link to="/teacher/take-attendance" className="btn-primary shrink-0 rounded-xl px-3.5 py-2 min-h-[40px] text-xs sm:text-sm shadow-sm shadow-indigo-500/20">
             <ClipboardCheck className="w-4 h-4" />
             Take Attendance
           </Link>

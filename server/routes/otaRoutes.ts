@@ -296,7 +296,7 @@ export async function handleAppReleaseRoute(
       !resolvedPayload.disabledBundleCodes.includes(latestOtaCode);
 
     if (!res.headersSent) {
-      res.setHeader('Cache-Control', 'public, max-age=15, s-maxage=30');
+      res.setHeader('Cache-Control', 'no-store, max-age=0');
     }
     sendJson(res, 200, {
       channel,

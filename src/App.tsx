@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { BrowserRouter, useNavigate } from 'react-router-dom';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { BrowserRouter, useLocation, useNavigate } from 'react-router-dom';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { attendifyQueryClient, invalidateAttendanceQueries } from './lib/queryClient';
 import {
@@ -17,9 +17,11 @@ import {
   type InstalledAndroidAppInfo,
 } from './lib/appUpdates';
 import {
+  applyPendingOtaIfSafe,
   confirmNativeBootHealthy,
   getNativeOtaStatus,
   reportOtaConfirmed,
+  shouldDelayAutoOtaReload,
   syncNativeOtaLifecycle,
 } from './lib/otaUpdater';
 import { apiRequest } from './utils/apiClient';
@@ -32,6 +34,7 @@ import { AndroidUpdateModal } from './components/shared/AndroidUpdateModal';
 import { AppRoutes } from './routes/AppRoutes';
 
 const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const OTA_RESUME_COOLDOWN_MS = 45_000;
 const UPDATE_CHECK_STORAGE_KEY = 'attendify_last_apk_update_check_ms';
 
 function NativeRuntimeBridge() {
@@ -39,7 +42,17 @@ function NativeRuntimeBridge() {
   const { resolvedTheme } = useTheme();
   const { user, profile, restricted = false } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
   const pendingDeepLinkRef = useRef<string | null>(null);
+  const lastOtaCheckMsRef = useRef<number>(0);
+  const otaCheckInFlightRef = useRef<boolean>(false);
+  const otaDeferredRef = useRef<boolean>(false);
+  const autoApplyTimerRef = useRef<number | null>(null);
+  const [pendingOtaBanner, setPendingOtaBanner] = useState<{
+    bundleVersion: string;
+    bundleVersionCode: number;
+    applying: boolean;
+  } | null>(null);
   const [updatePrompt, setUpdatePrompt] = useState<{
     installed: InstalledAndroidAppInfo;
     latest: AndroidReleaseInfo;
@@ -81,10 +94,80 @@ function NativeRuntimeBridge() {
     }
   }, [activeUserId, navigate]);
 
-  // Boot health confirmation + background ECDSA-verified OTA sync & APK update check
+  const scheduleSafeAutoApply = useCallback((info: { bundleVersion: string; bundleVersionCode: number }) => {
+    if (autoApplyTimerRef.current !== null) {
+      window.clearTimeout(autoApplyTimerRef.current);
+      autoApplyTimerRef.current = null;
+    }
+
+    const canApplyNow = !otaDeferredRef.current && !shouldDelayAutoOtaReload();
+    setPendingOtaBanner({
+      bundleVersion: info.bundleVersion,
+      bundleVersionCode: info.bundleVersionCode,
+      applying: canApplyNow,
+    });
+
+    if (!canApplyNow) {
+      return;
+    }
+
+    autoApplyTimerRef.current = window.setTimeout(() => {
+      autoApplyTimerRef.current = null;
+      if (otaDeferredRef.current || shouldDelayAutoOtaReload()) {
+        setPendingOtaBanner((prev) => (prev ? { ...prev, applying: false } : null));
+        return;
+      }
+      void applyPendingOtaIfSafe();
+    }, 1600);
+  }, []);
+
+  const runOtaSync = useCallback(
+    async (force = false) => {
+      if (!isNativeAndroid() || otaCheckInFlightRef.current) return;
+      const now = Date.now();
+      if (!force && now - lastOtaCheckMsRef.current < OTA_RESUME_COOLDOWN_MS) return;
+
+      otaCheckInFlightRef.current = true;
+      lastOtaCheckMsRef.current = now;
+      try {
+        await syncNativeOtaLifecycle({
+          onStaged: ({ bundleVersion, bundleVersionCode }) => {
+            otaDeferredRef.current = false;
+            scheduleSafeAutoApply({ bundleVersion, bundleVersionCode });
+          },
+          onAutoRolledBack: ({ fromVersion, toVersion }) => {
+            showToast('Recovered from faulty update', {
+              message: `Automatically rolled back ${fromVersion} to ${toVersion}.`,
+              variant: 'warning',
+            });
+          },
+          onApkUpdateAvailable: ({ installed, latest }) => {
+            if (!isAndroidUpdateAvailable(installed, latest)) return;
+            try {
+              const lastRaw = localStorage.getItem(UPDATE_CHECK_STORAGE_KEY);
+              const lastMs = lastRaw ? Number.parseInt(lastRaw, 10) : 0;
+              if (lastMs && Date.now() - lastMs < UPDATE_CHECK_INTERVAL_MS && !latest.mandatory) {
+                return;
+              }
+              localStorage.setItem(UPDATE_CHECK_STORAGE_KEY, String(Date.now()));
+            } catch {
+              // Ignore storage restriction
+            }
+            setUpdatePrompt({ installed, latest });
+          },
+        });
+      } finally {
+        otaCheckInFlightRef.current = false;
+      }
+    },
+    [scheduleSafeAutoApply, showToast]
+  );
+
+  // Boot health confirmation + automatic OTA sync (startup, foreground resume, online restore)
   useEffect(() => {
     if (!isNativeAndroid()) return;
     let cancelled = false;
+    let cleanupAppListener: (() => void) | null = null;
 
     const healthTimer = window.setTimeout(() => {
       if (cancelled) return;
@@ -102,48 +185,56 @@ function NativeRuntimeBridge() {
     }, 1500);
 
     const otaTimer = window.setTimeout(() => {
-      if (cancelled) return;
+      if (!cancelled) {
+        void runOtaSync(true);
+      }
+    }, 1200);
 
-      void syncNativeOtaLifecycle({
-        onStaged: ({ bundleVersion }) => {
-          if (!cancelled) {
-            showToast(`Update v${bundleVersion} ready`, {
-              message: 'Verified in background and will apply safely on next launch.',
-              variant: 'info',
-            });
+    void import('@capacitor/app')
+      .then(async ({ App: CapacitorApp }) => {
+        if (cancelled) return;
+        const handle = await CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+          if (isActive && !cancelled) {
+            void runOtaSync(false);
           }
-        },
-        onAutoRolledBack: ({ fromVersion, toVersion }) => {
-          if (!cancelled) {
-            showToast('Recovered from faulty update', {
-              message: `Automatically rolled back ${fromVersion} to ${toVersion}.`,
-              variant: 'warning',
-            });
-          }
-        },
-        onApkUpdateAvailable: ({ installed, latest }) => {
-          if (cancelled || !isAndroidUpdateAvailable(installed, latest)) return;
-          try {
-            const lastRaw = localStorage.getItem(UPDATE_CHECK_STORAGE_KEY);
-            const lastMs = lastRaw ? Number.parseInt(lastRaw, 10) : 0;
-            if (lastMs && Date.now() - lastMs < UPDATE_CHECK_INTERVAL_MS && !latest.mandatory) {
-              return;
-            }
-            localStorage.setItem(UPDATE_CHECK_STORAGE_KEY, String(Date.now()));
-          } catch {
-            // Ignore storage restriction
-          }
-          setUpdatePrompt({ installed, latest });
-        },
-      });
-    }, 2500);
+        });
+        if (cancelled) {
+          void handle.remove();
+        } else {
+          cleanupAppListener = () => void handle.remove().catch(() => undefined);
+        }
+      })
+      .catch(() => undefined);
+
+    const handleOnline = () => {
+      if (!cancelled) {
+        void runOtaSync(true);
+      }
+    };
+    window.addEventListener('online', handleOnline);
 
     return () => {
       cancelled = true;
       window.clearTimeout(healthTimer);
       window.clearTimeout(otaTimer);
+      if (autoApplyTimerRef.current !== null) {
+        window.clearTimeout(autoApplyTimerRef.current);
+      }
+      window.removeEventListener('online', handleOnline);
+      cleanupAppListener?.();
     };
-  }, [showToast]);
+  }, [runOtaSync]);
+
+  // Automatically reflect staged OTA UI updates as soon as user leaves an active attendance route
+  useEffect(() => {
+    if (!isNativeAndroid() || !pendingOtaBanner || otaDeferredRef.current) return;
+    if (!shouldDelayAutoOtaReload() && !pendingOtaBanner.applying) {
+      scheduleSafeAutoApply({
+        bundleVersion: pendingOtaBanner.bundleVersion,
+        bundleVersionCode: pendingOtaBanner.bundleVersionCode,
+      });
+    }
+  }, [location.pathname, pendingOtaBanner, scheduleSafeAutoApply]);
 
   useEffect(() => {
     if (!isNativeAndroid() || !activeUserId || pushOptOut) return;
@@ -187,12 +278,58 @@ function NativeRuntimeBridge() {
   }, [activeUserId, pushOptOut, navigate, showToast]);
 
   return (
-    <AndroidUpdateModal
-      isOpen={Boolean(updatePrompt)}
-      installed={updatePrompt?.installed ?? null}
-      latest={updatePrompt?.latest ?? null}
-      onDismiss={() => setUpdatePrompt(null)}
-    />
+    <>
+      {pendingOtaBanner && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="no-print fixed top-[calc(env(safe-area-inset-top)+4.5rem)] right-4 left-4 sm:left-auto sm:w-96 z-50 rounded-2xl border border-indigo-200/90 dark:border-indigo-800/80 bg-white/95 dark:bg-[#18181B]/95 backdrop-blur-md shadow-xl p-3.5 flex items-center justify-between gap-3 animate-fadeIn"
+        >
+          <div className="min-w-0">
+            <p className="text-xs font-bold text-[#4F46E5] dark:text-[#818CF8]">
+              {pendingOtaBanner.applying ? 'Applying Live UI Update' : 'Live UI Update Ready'}
+            </p>
+            <p className="text-xs text-[#0F172A] dark:text-[#FAFAFA] truncate">
+              v{pendingOtaBanner.bundleVersion} verified — no reinstall required.
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {!pendingOtaBanner.applying && (
+              <button
+                type="button"
+                onClick={() => {
+                  otaDeferredRef.current = false;
+                  void applyPendingOtaIfSafe();
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-[#4F46E5] text-white text-xs font-semibold hover:bg-[#4338CA]"
+              >
+                Apply
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                otaDeferredRef.current = true;
+                if (autoApplyTimerRef.current !== null) {
+                  window.clearTimeout(autoApplyTimerRef.current);
+                  autoApplyTimerRef.current = null;
+                }
+                setPendingOtaBanner(null);
+              }}
+              className="px-2 py-1.5 rounded-lg text-xs font-medium text-[#64748B] hover:bg-slate-100 dark:hover:bg-[#27272A]"
+            >
+              Later
+            </button>
+          </div>
+        </div>
+      )}
+      <AndroidUpdateModal
+        isOpen={Boolean(updatePrompt)}
+        installed={updatePrompt?.installed ?? null}
+        latest={updatePrompt?.latest ?? null}
+        onDismiss={() => setUpdatePrompt(null)}
+      />
+    </>
   );
 }
 

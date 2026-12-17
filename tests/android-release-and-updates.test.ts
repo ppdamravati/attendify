@@ -13,7 +13,7 @@ import {
   getFallbackAndroidRelease,
   isAndroidUpdateAvailable,
 } from '../src/lib/appUpdates';
-import { checkNativePluginCompatibility } from '../src/lib/otaUpdater';
+import { checkNativePluginCompatibility, shouldDelayAutoOtaReload } from '../src/lib/otaUpdater';
 
 describe('Attendify Android Release Distribution, OTA Signing & Updater', () => {
   it('returns valid default Android release metadata pinned to official GitHub Releases and signing cert', () => {
@@ -132,5 +132,20 @@ describe('Attendify Android Release Distribution, OTA Signing & Updater', () => 
     expect(bucketA).toBe(computeRolloutBucket('device-123', 'rel-1'));
     expect(bucketA).toBeGreaterThanOrEqual(0);
     expect(bucketA).toBeLessThan(100);
+  });
+
+  it('delays automatic OTA reloads during live attendance routes or focused inputs', () => {
+    window.history.pushState({}, '', '/student/dashboard');
+    expect(shouldDelayAutoOtaReload()).toBe(false);
+
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    input.focus();
+    expect(shouldDelayAutoOtaReload()).toBe(true);
+    input.remove();
+
+    window.history.pushState({}, '', '/student/qr-checkin');
+    expect(shouldDelayAutoOtaReload()).toBe(true);
+    window.history.pushState({}, '', '/student/dashboard');
   });
 });

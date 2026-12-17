@@ -10158,9 +10158,9 @@ var androidRelease_default = {
   downloadUrl: "https://github.com/ppdamravati/attendify/releases/download/v1.0.0/Attendify-v1.0.0.apk",
   releasePageUrl: "https://github.com/ppdamravati/attendify/releases/tag/v1.0.0",
   checksumsUrl: "https://github.com/ppdamravati/attendify/releases/download/v1.0.0/SHA256SUMS.txt",
-  sizeBytes: 28805050,
+  sizeBytes: 28807392,
   sizeLabel: "27.47 MB",
-  sha256: "6B08C36837683775A66E5E57E4D14849368BA1F861FC9774049C578B5051952A",
+  sha256: "BBAC982615C94502B35DAE277340AB3812EAB7F9036956B81F1060F52C0414C9",
   signingCertSha256: "86228ff8e2f4f17c7c95cb9e7b382129bb964a156a47e5a0fdb81ffdc0f18556",
   publishedAt: "2026-12-17",
   mandatory: false,
@@ -10433,7 +10433,7 @@ async function handleAppReleaseRoute(subPath, req, res) {
     const inRolloutCohort = latestRolloutPct >= 100 || !deviceId || computeRolloutBucket(deviceId, latestOtaId) < latestRolloutPct;
     const shouldOfferOta = resolvedPayload.otaUpdate !== null && latestOtaCode > currentOtaCode && inRolloutCohort && !resolvedPayload.disabledBundleCodes.includes(latestOtaCode);
     if (!res.headersSent) {
-      res.setHeader("Cache-Control", "public, max-age=15, s-maxage=30");
+      res.setHeader("Cache-Control", "no-store, max-age=0");
     }
     sendJson(res, 200, {
       channel,

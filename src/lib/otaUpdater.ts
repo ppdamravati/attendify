@@ -119,6 +119,18 @@ export function isAttendanceSessionBusy(): boolean {
   return false;
 }
 
+export function shouldDelayAutoOtaReload(): boolean {
+  if (isAttendanceSessionBusy()) return true;
+  if (typeof document === 'undefined') return false;
+  const active = document.activeElement as HTMLElement | null;
+  if (!active) return false;
+  const tag = active.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+    return true;
+  }
+  return Boolean(active.isContentEditable);
+}
+
 export function checkNativePluginCompatibility(
   status: Pick<NativeOtaStatus, 'appVersionCode' | 'compiledPlugins'>,
   update: Pick<OtaUpdateDescriptor, 'minNativeVersionCode' | 'maxNativeVersionCode' | 'requiredPlugins'>
@@ -210,7 +222,7 @@ async function reportOtaTelemetry(payload: {
 }
 
 export async function syncNativeOtaLifecycle(options?: {
-  onStaged?: (info: { bundleVersion: string; bundleVersionCode: number }) => void;
+  onStaged?: (info: { bundleVersion: string; bundleVersionCode: number; alreadyStaged?: boolean }) => void;
   onAutoRolledBack?: (report: { fromVersion: string; toVersion: string }) => void;
   onApkUpdateAvailable?: (info: {
     installed: { versionName: string; versionCode: number; packageId: string };
@@ -298,6 +310,11 @@ export async function syncNativeOtaLifecycle(options?: {
       }
 
       if (status.pendingBundleCode === data.otaUpdate.bundleVersionCode) {
+        options?.onStaged?.({
+          bundleVersion: status.pendingBundleVersion || data.otaUpdate.bundleVersion,
+          bundleVersionCode: status.pendingBundleCode,
+          alreadyStaged: true,
+        });
         return data;
       }
 
@@ -313,20 +330,23 @@ export async function syncNativeOtaLifecycle(options?: {
         ecdsaSignature: data.otaUpdate.ecdsaSignature,
       });
 
-      if (stageRes.staged && !stageRes.alreadyStaged) {
-        void reportOtaTelemetry({
-          deviceId: status.deviceId,
-          channel,
-          appVersionCode: status.appVersionCode,
-          fromBundleCode: status.activeBundleCode,
-          targetBundleVersion: stageRes.bundleVersion,
-          targetBundleCode: stageRes.bundleVersionCode,
-          eventType: 'staged',
-          details: 'Cryptographically verified and staged for next safe launch.',
-        });
+      if (stageRes.staged) {
+        if (!stageRes.alreadyStaged) {
+          void reportOtaTelemetry({
+            deviceId: status.deviceId,
+            channel,
+            appVersionCode: status.appVersionCode,
+            fromBundleCode: status.activeBundleCode,
+            targetBundleVersion: stageRes.bundleVersion,
+            targetBundleCode: stageRes.bundleVersionCode,
+            eventType: 'staged',
+            details: 'Cryptographically verified and ready for automatic activation.',
+          });
+        }
         options?.onStaged?.({
           bundleVersion: stageRes.bundleVersion,
           bundleVersionCode: stageRes.bundleVersionCode,
+          alreadyStaged: stageRes.alreadyStaged,
         });
       }
     }
