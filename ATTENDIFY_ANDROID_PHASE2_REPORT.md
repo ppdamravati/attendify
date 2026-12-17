@@ -3,8 +3,9 @@
 **Branch:** `android-development` (Vercel Production and `main` remain untouched until approval)  
 **Package ID:** `com.attendify.app`  
 **Debug APK Path:** `c:\Attendance\android\app\build\outputs\apk\debug\app-debug.apk`  
-**Debug APK Size:** `30,961,630` bytes (`29.53 MB` — includes local bundled `dist/` assets + ML Kit native vision libraries)  
-**Protected Preview URL:** `https://attendify-4b2yi5v4z-ppdamravati-8475.vercel.app` (`dpl_EKxhyngyYtxMDXBJMJ8Q8kU1EpXU`, Vercel Authentication protected)
+**Debug APK Size:** `31,023,402` bytes (`29.59 MB` — includes local bundled `dist/` assets + ML Kit native vision libraries + Google Services `attendify-8b77b` resources)  
+**Configured APK Backend URL (`VITE_API_BASE_URL`):** `https://attendify-nw0nf2rj9-ppdamravati-8475.vercel.app` (`dpl_DNikccgGMVFxx6eB2jcnDP7NHsZx`, Preview Deployment Protection: `vercel_authentication`)  
+**Default Fallback Production Backend URL (unused when `VITE_API_BASE_URL` is set):** `https://attendify-olive-eta.vercel.app`
 
 ---
 
@@ -19,10 +20,12 @@
 - **Channel Separation & Zero Cookie Exposure to JS (`capacitor.config.ts`, `server/services/sessions.ts`):**
   - Audited Phase 1 config and **disabled** `CapacitorCookies` (`enabled: false`) and `CapacitorHttp` (`enabled: false`) so `HttpOnly` credentials are never bridged into WebView JS.
   - `auth_sessions.auth_channel` enforces strict isolation between `web_cookie` sessions and `native_bearer` sessions: web cookies fail closed if presented in `Authorization: Bearer`, and native Bearer tokens cannot mint PKCE authorization codes.
-- **Android Keystore Vault & Rotating Refresh Families (`AttendifySecurityPlugin.java`):**
+- **Chrome Custom Tabs Coverage Across All Turnstile Entrypoints (`LoginPage.tsx`, `StudentRegisterPage.tsx`, `PasswordPages.tsx`):** Inside `isNativeAndroid()`, login (`/auth/native-bridge`), student registration (`/register`), and password recovery (`/forgot-password`) all launch `@capacitor/browser` on the authorized HTTPS domain instead of rendering `<TurnstileWidget />` on `https://localhost`. On Vercel (`VERCEL=1`), `verifyTurnstileServer()` never admits `localhost` or `127.0.0.1` into `allowedHosts`.
+- **Android Keystore Vault, Rotating Refresh Families & Concurrent Refresh Mutex (`AttendifySecurityPlugin.java`, `AuthContext.tsx`):**
   - Short-lived `accessToken` + `csrfToken` reside strictly in JavaScript memory (`src/utils/apiClient.ts`) — never written to `localStorage`, `sessionStorage`, or cookies.
-  - Refresh tokens (`30-day` family in `native_refresh_tokens`) are AES-256-GCM encrypted using an `AndroidKeyStore` secret key (`attendify_vault_aes_v1`). Each refresh rotates atomically; reusing an already-rotated refresh token revokes the entire token family + user sessions (`NATIVE_REFRESH_REUSE_REVOKED`).
-  - Both `/api/auth/native/revoke` (app sign-out) and global user revocation (`revokeUserSessions` on password reset/change or suspension) revoke active `native_refresh_tokens`.
+  - Client-side `rotateNativeSessionFromVault()` in `AuthContext.tsx` shares a single in-flight promise (`inflightNativeRefreshPromise`) so parallel `401` API responses trigger one atomic refresh rather than tripping server-side reuse detection (`NATIVE_REFRESH_REUSE_REVOKED`).
+  - Server-side `rotateNativeRefreshToken()` atomically claims `rotated_at IS NULL AND revoked_at IS NULL`, verified under concurrent `Promise.all` race testing (exactly one `200`, concurrent sibling `401`).
+  - Refresh tokens (`30-day` family in `native_refresh_tokens`) are AES-256-GCM encrypted using an `AndroidKeyStore` secret key (`attendify_vault_aes_v1`). Both `/api/auth/native/revoke` and global `revokeUserSessions` revoke active `native_refresh_tokens`.
 
 ### B. Android Keystore Cryptographic Device Binding (Layer 1)
 - `AttendifySecurityPlugin.java` generates a persistent P-256 ECDSA keypair inside `AndroidKeyStore` (`attendify_device_ecdsa_v1`) and honestly reports key backing via `KeyInfo.getSecurityLevel()` (`STRONGBOX`, `TRUSTED_ENVIRONMENT`, `UNKNOWN_SECURE`, or `SOFTWARE` on API 31+).
@@ -58,45 +61,48 @@
 
 ---
 
-## 3. Manual Firebase Setup Required for Native Android Push (`com.attendify.app`)
+## 3. Firebase Android Configuration (`com.attendify.app`)
 
-`@capacitor/push-notifications`, notification channels (`attendify_attendance`, `attendify_alerts`, `attendify_announcements` in `MainActivity.java`), foreground/tap deep-link listeners (`src/App.tsx`), and backend `android_native` platform registration (`server/routes/notificationRoutes.ts` + migration `022`) are implemented and gracefully guarded when `google-services.json` is absent.
-
-To activate real FCM delivery on Android:
-1. Open the **Firebase Console** for your existing project (`attendify-8b77b` — do **not** place the Admin SDK JSON from Downloads inside `android/`).
-2. Click **Add app -> Android**, set **Android package name** to `com.attendify.app`, optionally add your debug SHA-1 certificate fingerprint (`keytool -list -v -keystore %USERPROFILE%\.android\debug.keystore -alias androiddebugkey -storepass android`), and click **Register app**.
-3. Download **`google-services.json`** and place it at `c:\Attendance\android\app\google-services.json` (remember `android/.gitignore` excludes `google-services.json` from Git by default; only commit if intended).
-4. Rebuild the APK (`npx cap sync android` + `.\gradlew.bat assembleDebug`), install on a physical Android phone, approve notifications, verify token registration in `push_device_tokens` (`platform = 'android_native'`), and send one test push notification.
-5. **Keep `DISABLE_FCM_PUSH=true` in Production** until a physical Android device receives the test push notification cleanly.
+`@capacitor/push-notifications`, notification channels (`attendify_attendance`, `attendify_alerts`, `attendify_announcements` in `MainActivity.java`), foreground/tap deep-link listeners (`src/App.tsx`), and backend `android_native` platform registration (`server/routes/notificationRoutes.ts` + migration `022`) are implemented.
+- **`android/app/google-services.json` Status:** Present (`677` bytes, Firebase project `attendify-8b77b`, package `com.attendify.app`, API key present; left untracked in Git).
+- **Gradle Integration Verified:** `:app:processDebugGoogleServices` ran during `assembleDebug`, generating `android/app/build/generated/res/processDebugGoogleServices`.
+- **Remaining Push Gate:** Keep `DISABLE_FCM_PUSH=true` in Production until a physical Android device approves notification permission, registers an `android_native` token in `push_device_tokens`, and receives one live test push notification.
 
 ---
 
-## 4. Database Migration, Protected Preview & Test Results
+## 4. Database Backup, Migration Status, Protected Preview & Test Results
 
-### Non-Destructive Database & Protected Preview Verification
-- **PostgreSQL Migration `022_android_native_security.sql`:** Verified inside a **live transactional `BEGIN ... ROLLBACK`** against `DATABASE_URL` (`native_auth_codes`, `native_refresh_tokens`, `auth_sessions.auth_channel`, `trusted_devices.keystore_key_id`, and `push_device_tokens_platform_check` all validated with 0 errors; rolled back so Production schema & academic records remain untouched).
-  - *Before physical/Preview PKCE browser testing against live Supabase, run `022_android_native_security.sql` cleanly in Supabase SQL Editor.*
-- **Protected Vercel Preview:** Deployed (`npx vercel deploy --yes`, no `--prod`!) to `https://attendify-4b2yi5v4z-ppdamravati-8475.vercel.app` (`deploymentProtection: ["vercel_authentication"]`).
-  - `GET /api/health` -> `200 OK`
-  - `OPTIONS /api/auth/login` (`Origin: https://localhost`) -> `204 No Content` with `Access-Control-Allow-Origin: https://localhost` & `Access-Control-Allow-Credentials: true`
-  - `OPTIONS /api/auth/login` (`Origin: https://evil.example`) -> `403 Forbidden` (no CORS headers)
+### Pre-022 Backup & Non-Destructive Database Migration Status
+- **Verified PostgreSQL Backups Created (`backups/` is gitignored):**
+  - `backups/supabase-pre-022-android-2026-12-17.dump`: `793,187` bytes (`pg_restore --list` verified: `1,154` TOC lines)
+  - `backups/supabase-pre-022-android-2026-12-17.sql`: `819,646` bytes (`101` `CREATE TABLE` statements verified)
+- **PostgreSQL Migration `022_android_native_security.sql`:** `.env` `DATABASE_URL` points to the shared Supabase PostgreSQL database (no isolated staging `DATABASE_URL` is configured). Previously verified inside a transactional `BEGIN ... ROLLBACK` dry-run without altering live schema; **awaiting explicit user authorization** before applying to the shared database.
+
+### Protected Vercel Preview & Deployment Protection Analysis
+- **Preview Deployment:** `https://attendify-nw0nf2rj9-ppdamravati-8475.vercel.app` (`dpl_DNikccgGMVFxx6eB2jcnDP7NHsZx`, `readyState: READY`, `deploymentProtection: ["vercel_authentication"]`).
+- **Authenticated `vercel curl` Endpoint Results:**
+  - `GET /api/health` -> `200 OK` (`{"ok":true,"service":"attendify-server",...}`)
+  - `OPTIONS /api/auth/native/token` (`Origin: https://localhost`) -> `204 No Content` with `Access-Control-Allow-Origin: https://localhost` & `Access-Control-Allow-Credentials: true`
+  - `OPTIONS /api/auth/native/token` (`Origin: https://evil.example`) -> `403 Forbidden`
   - `POST /api/auth/native/authorize` (unauthenticated) -> `403 Forbidden`
+  - `POST /api/auth/native/token` (invalid code/verifier JSON) -> `400 Bad Request` (`{"error":"Invalid authorization code or PKCE code verifier."}`)
+- **Important Preview APK & Turnstile Finding:** Direct unauthenticated `fetch('https://attendify-nw0nf2rj9-ppdamravati-8475.vercel.app/api/health')` redirects to `https://vercel.com/login?next=%2Fsso-api...` (`vercel_authentication`). Because bypass secrets must **never** be embedded inside an APK, physical-device testing against a Preview URL requires temporarily relaxing Preview Deployment Protection for authorized testers and allowing `attendify-nw0nf2rj9-ppdamravati-8475.vercel.app` in Cloudflare Turnstile (Production `attendify-olive-eta.vercel.app` does not have Vercel SSO in front of `/api/*` and already allows its domain in Turnstile).
 
-### Automated Regression & Build Results (Observed)
+### Automated Regression & Build Results (Observed After Final Code Edits)
 - **`npm audit --omit=dev`:** `0` production dependency vulnerabilities.
 - **`npm run lint` (`eslint .`):** `0` errors (`10` pre-existing `react-refresh` warnings).
-- **`npm test` (`vitest run`):** **15 / 15** test files passed, **88 / 88** tests passed (including `tests/native-phase2-security.test.ts` covering PKCE S256, redirect allowlist, Admin MFA AAL2 enforcement, single-use replay detection, rotating refresh theft revocation, channel isolation, Keystore ECDSA binding, account-switching isolation, mock-GPS rejection, geofence failure, 5s QR expiry, duplicate check-in block, and device revocation).
-- **`npm run build`:** Passed (`api/index.mjs` + `tsc -b` + Vite production build in `27.28s`; entry chunk `index-*.js` is `52.07 kB` gzip; PWA SW `86` entries).
-- **Android Gradle Build (`.\gradlew.bat assembleDebug --no-daemon`):** `BUILD SUCCESSFUL in 1m 28s` (`367 actionable tasks` against `android-36`, JDK 21).
-- **APK Secret Scan:** Inspected all **697** extracted files inside `app-debug.apk` (`29.53 MB`, 102 local assets verified under `assets/public/assets`) against 16 `.env` server secrets: **0 leaked secret values**; `CapacitorCookies=false`, `CapacitorHttp=false`.
+- **`npm test` (`vitest run`):** **15 / 15** test files passed, **88 / 88** tests passed (including concurrent `/api/auth/native/token` refresh race handling alongside PKCE S256, redirect allowlist, Admin MFA AAL2 enforcement, single-use replay detection, rotating refresh theft revocation, channel isolation, Keystore ECDSA binding, account-switching isolation, mock-GPS rejection, geofence failure, 5s QR expiry, duplicate check-in block, and device revocation).
+- **Preview-Connected Frontend Build (`npx tsc -b && npx vite build`):** Passed cleanly with `VITE_API_BASE_URL=https://attendify-nw0nf2rj9-ppdamravati-8475.vercel.app`.
+- **Android Gradle Build (`.\gradlew.bat assembleDebug --no-daemon`):** `BUILD SUCCESSFUL in 51s` (`368 actionable tasks`, `:app:processDebugGoogleServices` included).
+- **APK Bundle & Secret Scan:** Inspected `android/app/src/main/assets/public/assets` (`102` asset files) against `14` server secret keys from `.env`: **0 leaked secrets**, `hasVercelBypassHeaderInApk: false`, and `index-D6Q5DHh2.js` confirmed built with `https://attendify-nw0nf2rj9-ppdamravati-8475.vercel.app`.
 
 ---
 
-## 5. Pending Physical-Device Tests (Not Yet Executed — No USB Device Connected)
+## 5. Production Release Recommendation & Remaining Gates
 
-`adb devices -l` returned no connected Android device during this run. Therefore, the following remain **pending real-phone testing** before any Production promotion or student distribution:
-1. End-to-end **Chrome Custom Tabs PKCE sign-in** (student trusted device, Brevo Email OTP, Admin TOTP MFA, session persistence across app restart, and logout revocation) on a physical Android phone.
-2. Live **ML Kit CameraX** 5-second rotating QR decoding, flashlight toggle, camera lifecycle, and QR rotation recovery under real projector lighting.
-3. Live **Android GPS & Mock-Location** check inside/outside campus geofence boundaries.
-4. Hardware **Android Keystore (`STRONGBOX` / `TRUSTED_ENVIRONMENT`)** ECDSA binding verification on real device hardware.
-5. Physical-device **Firebase FCM notification** receipt, foreground/background presentation, and notification deep-link routing (after adding `google-services.json`).
+**Current Release Decision: NO-GO for Production Promotion** until the following required gates are completed:
+1. **Authorize & Apply Migration `022_android_native_security.sql`:** Confirm authorization to apply `022` to the shared Supabase PostgreSQL database (after reviewing backups above).
+2. **Physical-Device Verification (`adb devices -l` returned no connected Android device):**
+   - Complete Chrome Custom Tabs PKCE sign-in, student registration, password recovery, Student trusted-device login, Brevo Email OTP, Admin TOTP MFA, session persistence, concurrent refresh, and logout revocation on a real Android phone.
+   - Verify live ML Kit CameraX 5-second rotating QR decoding, flashlight toggle, camera permission recovery, native GPS + mock-location rejection, Android Keystore hardware ECDSA binding, and FCM push receipt/deep-linking (`android_native`).
+3. **Final Production Rebuild Before Student Distribution:** Rebuild the release/signed APK without Preview `VITE_API_BASE_URL` so `getApiBaseOrigin()` targets Production (`https://attendify-olive-eta.vercel.app`) once backend promotion is approved.

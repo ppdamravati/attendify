@@ -239,6 +239,10 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
+// Single-flight mutex prevents concurrent 401 responses on Android from sending
+// duplicate refresh tokens and triggering reuse-revocation on /api/auth/native/token.
+let inflightNativeRefreshPromise: Promise<boolean> | null = null;
+
 function syntheticUserFromProfile(profile: Profile): User {
   return {
     id: profile.id,
@@ -367,38 +371,47 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const rotateNativeSessionFromVault = useCallback(async (): Promise<boolean> => {
     if (!isNativeAndroid()) return false;
-    const stored = await loadNativeRefreshVault();
-    if (!stored?.refreshToken) return false;
-    const keyInfo = await getNativeDeviceKeyInfo();
-    if (keyInfo?.keystoreKeyId) {
-      setNativeKeystoreKeyId(keyInfo.keystoreKeyId);
+    if (inflightNativeRefreshPromise) {
+      return inflightNativeRefreshPromise;
     }
-    const res = await apiRequest<SessionPayload>('/api/auth/native/token', {
-      method: 'POST',
-      body: {
-        grantType: 'refresh_token',
-        refreshToken: stored.refreshToken,
-        keystoreKeyId: keyInfo?.keystoreKeyId ?? stored.keystoreKeyId ?? undefined,
-      },
-    });
-    if (!res.ok || !res.data?.accessToken || !res.data?.profile) {
-      if (res.status === 401 || res.status === 403) {
-        await clearNativeRefreshVault();
-        setNativeAccessToken(null);
-        setCsrfToken(null);
-        setSessionExpired(true);
+    const run = (async (): Promise<boolean> => {
+      const stored = await loadNativeRefreshVault();
+      if (!stored?.refreshToken) return false;
+      const keyInfo = await getNativeDeviceKeyInfo();
+      if (keyInfo?.keystoreKeyId) {
+        setNativeKeystoreKeyId(keyInfo.keystoreKeyId);
       }
-      return false;
-    }
-    if (res.data.refreshToken) {
-      await storeNativeRefreshVault({
-        refreshToken: res.data.refreshToken,
-        userId: res.data.profile.id,
-        keystoreKeyId: keyInfo?.keystoreKeyId ?? stored.keystoreKeyId ?? null,
+      const res = await apiRequest<SessionPayload>('/api/auth/native/token', {
+        method: 'POST',
+        body: {
+          grantType: 'refresh_token',
+          refreshToken: stored.refreshToken,
+          keystoreKeyId: keyInfo?.keystoreKeyId ?? stored.keystoreKeyId ?? undefined,
+        },
       });
-    }
-    applyServerSession({ ...res.data, authenticated: true });
-    return true;
+      if (!res.ok || !res.data?.accessToken || !res.data?.profile) {
+        if (res.status === 401 || res.status === 403) {
+          await clearNativeRefreshVault();
+          setNativeAccessToken(null);
+          setCsrfToken(null);
+          setSessionExpired(true);
+        }
+        return false;
+      }
+      if (res.data.refreshToken) {
+        await storeNativeRefreshVault({
+          refreshToken: res.data.refreshToken,
+          userId: res.data.profile.id,
+          keystoreKeyId: keyInfo?.keystoreKeyId ?? stored.keystoreKeyId ?? null,
+        });
+      }
+      applyServerSession({ ...res.data, authenticated: true });
+      return true;
+    })().finally(() => {
+      inflightNativeRefreshPromise = null;
+    });
+    inflightNativeRefreshPromise = run;
+    return run;
   }, [applyServerSession]);
 
   const refreshAuthData = useCallback(async () => {

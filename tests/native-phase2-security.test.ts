@@ -626,6 +626,67 @@ describe('Attendify Android Phase 2 Security Suite (PKCE, Keystore, PresenceGuar
       logoutRes.res
     );
     expect(logoutRes.status()).toBe(200);
+
+    // 8. Concurrent refresh race on server: only 1 succeeds, concurrent sibling returns 401 and does not mint a duplicate token
+    store.authSessions[0].revoked_at = null;
+    const authRes3 = makeRes();
+    await dispatchApiRequest(
+      '/api/auth/native/authorize',
+      makeReq(
+        'POST',
+        {
+          clientId: 'attendify_android',
+          redirectUri: 'com.attendify.app://auth/callback',
+          codeChallenge: challenge,
+          codeChallengeMethod: 'S256',
+          state: 'state_token_concurrent_12',
+        },
+        { cookieSid: webRawSid, csrfToken: webCsrf }
+      ),
+      authRes3.res
+    );
+    expect(authRes3.status()).toBe(200);
+    const code3 = new URL(String(authRes3.json().redirectUrl)).searchParams.get('code')!;
+    const tokRes3 = makeRes();
+    await dispatchApiRequest(
+      '/api/auth/native/token',
+      makeReq('POST', {
+        grantType: 'authorization_code',
+        code: code3,
+        codeVerifier: verifier,
+        redirectUri: 'com.attendify.app://auth/callback',
+        clientId: 'attendify_android',
+        keystoreKeyId: 'aks1_device_key_A',
+      }),
+      tokRes3.res
+    );
+    expect(tokRes3.status()).toBe(200);
+    const sharedRefresh = String(tokRes3.json().refreshToken);
+
+    const raceA = makeRes();
+    const raceB = makeRes();
+    await Promise.all([
+      dispatchApiRequest(
+        '/api/auth/native/token',
+        makeReq('POST', {
+          grantType: 'refresh_token',
+          refreshToken: sharedRefresh,
+          keystoreKeyId: 'aks1_device_key_A',
+        }),
+        raceA.res
+      ),
+      dispatchApiRequest(
+        '/api/auth/native/token',
+        makeReq('POST', {
+          grantType: 'refresh_token',
+          refreshToken: sharedRefresh,
+          keystoreKeyId: 'aks1_device_key_A',
+        }),
+        raceB.res
+      ),
+    ]);
+    const statuses = [raceA.status(), raceB.status()].sort();
+    expect(statuses).toEqual([200, 401]);
   }, 15_000);
 
   it('enforces Android Keystore ECDSA device binding, account-switching isolation, mock GPS rejection, geofence, 5s QR expiry, and duplicate check-in block', async () => {
