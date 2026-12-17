@@ -19,6 +19,7 @@ import {
   redisSetJson,
 } from '../lib/redis';
 import {
+  broadcastDivisionSessionSignal,
   buildCampusSnapshot,
   computeHaversineMeters,
   DEFAULT_APPROVED_DEVICES_LIMIT,
@@ -122,6 +123,47 @@ async function resolveActiveStudent(session: ActiveSessionContext) {
     .eq('is_active', true)
     .maybeSingle();
   return st;
+}
+
+async function isStudentEligibleForToken(
+  db: ReturnType<typeof getServerDb>,
+  student: NonNullable<Awaited<ReturnType<typeof resolveActiveStudent>>>,
+  token: Record<string, unknown>
+): Promise<boolean> {
+  if (token.division_id !== student.division_id) return false;
+  if (token.batch_id && token.batch_id !== student.batch_id) return false;
+  if (token.academic_year_id && student.academic_year_id && String(token.academic_year_id) !== String(student.academic_year_id)) {
+    return false;
+  }
+  if (token.semester_id && student.semester_id && String(token.semester_id) !== String(student.semester_id)) {
+    return false;
+  }
+  const subjectId = token.subject_id ? String(token.subject_id) : '';
+  if (!subjectId) return true;
+
+  const { data: myEnr } = await db
+    .from('student_enrollments')
+    .select('status')
+    .eq('student_id', student.id)
+    .eq('subject_id', subjectId)
+    .eq('division_id', student.division_id)
+    .maybeSingle();
+
+  if (myEnr) {
+    return myEnr.status === 'active';
+  }
+
+  const { count: explicitCount } = await db
+    .from('student_enrollments')
+    .select('id', { count: 'exact', head: true })
+    .eq('subject_id', subjectId)
+    .eq('division_id', student.division_id)
+    .eq('status', 'active');
+
+  if (typeof explicitCount === 'number' && explicitCount > 0) {
+    return false;
+  }
+  return true;
 }
 
 function getSafeStudentPolicy(snapshot: Partial<CampusSecuritySnapshot> | Record<string, unknown> | null) {
@@ -412,6 +454,7 @@ export async function handlePresenceRoute(
 
     await Promise.all([
       invalidateLiveSessionDivisionCache(divisionId),
+      broadcastDivisionSessionSignal({ divisionId, event: 'started', sessionId: inserted.id }),
       logSecurityEvent({
         actorId: session.userId,
         actorEmail: session.email,
@@ -585,7 +628,11 @@ export async function handlePresenceRoute(
         .eq('id', tokenId);
 
       const liveCacheKey = `${buildCacheKey('default', 'teacher', authz.teacherId, 'pg_live')}:${tokenId}`;
-      await Promise.all([invalidateLiveSessionDivisionCache(divisionId), redisDeleteKeys([liveCacheKey])]);
+      await Promise.all([
+        invalidateLiveSessionDivisionCache(divisionId),
+        redisDeleteKeys([liveCacheKey]),
+        broadcastDivisionSessionSignal({ divisionId, event: 'extended', sessionId: tokenId }),
+      ]);
       sendJson(res, 200, { ok: true, expiresAt: newExpiresAt, serverNowMs: Date.now() });
       return true;
     }
@@ -594,7 +641,11 @@ export async function handlePresenceRoute(
       const nowIso = new Date().toISOString();
       await db.from('qr_attendance_tokens').update({ is_active: false, ended_at: nowIso }).eq('id', tokenId);
       const liveCacheKey = `${buildCacheKey('default', 'teacher', authz.teacherId, 'pg_live')}:${tokenId}`;
-      await Promise.all([invalidateLiveSessionDivisionCache(divisionId), redisDeleteKeys([liveCacheKey])]);
+      await Promise.all([
+        invalidateLiveSessionDivisionCache(divisionId),
+        redisDeleteKeys([liveCacheKey]),
+        broadcastDivisionSessionSignal({ divisionId, event: 'ended', sessionId: tokenId }),
+      ]);
       sendJson(res, 200, { ok: true, endedAt: nowIso });
       return true;
     }
@@ -750,6 +801,7 @@ export async function handlePresenceRoute(
       await Promise.all([
         invalidateLiveSessionDivisionCache(divisionId),
         redisDeleteKeys([liveCacheKey]),
+        broadcastDivisionSessionSignal({ divisionId, event: 'finalized', sessionId: tokenId }),
         invalidateAttendanceMutationCaches({
           studentIds: rosterIds,
           teacherId: authz.teacherId,
@@ -899,32 +951,94 @@ export async function handlePresenceRoute(
     return sendJson(res, 403, { error: 'Active verified student profile required.' }), true;
   }
 
-  // 1. GET /api/presence/student/active (cached per division in Redis for 400-student burst scale)
+  // 1. GET /api/presence/student/active (adaptive division Redis cache + forced manual Sync bypass + enrollment match)
   if (subPath === '/student/active' && req.method === 'GET') {
-    const { data: divisionTokens } = await getCachedActiveLiveSessionsByDivision<Array<Record<string, unknown>>>(
-      student.division_id,
-      async () => {
-        const nowIso = new Date().toISOString();
-        const { data } = await db
-          .from('qr_attendance_tokens')
-          .select(
-            'id, teacher_id, subject_id, division_id, batch_id, session_date, time_slot_id, lecture_type, expires_at, started_at, ended_at, is_active, session_mode, rotation_seconds, campus_snapshot, teacher:teachers(id, profile:profiles(full_name)), subject:subjects(id, code, name), time_slot:time_slots(id, label)'
-          )
-          .eq('division_id', student.division_id)
-          .eq('session_mode', 'presence_guard')
-          .eq('is_active', true)
-          .is('finalized_session_id', null)
-          .gt('expires_at', nowIso)
-          .order('created_at', { ascending: false })
-          .limit(5);
-        return (data ?? []) as Array<Record<string, unknown>>;
+    const reqUrl = new URL(req.url || '/', 'http://localhost');
+    const forceSync = reqUrl.searchParams.get('sync') === '1';
+    if (forceSync) {
+      const rlSync = await consumeRateLimit(`pg_sync:${session.userId}`, 25, 30, 5);
+      if (!rlSync.allowed) {
+        return sendJson(res, 429, { error: 'Too many manual sync taps. Wait a few seconds and retry.' }), true;
       }
+    }
+
+    let divisionTokens: Array<Record<string, unknown>> = [];
+    let cacheHit = false;
+    try {
+      const cached = await getCachedActiveLiveSessionsByDivision<Array<Record<string, unknown>>>(
+        student.division_id,
+        async () => {
+          const nowIso = new Date().toISOString();
+          const { data, error } = await db
+            .from('qr_attendance_tokens')
+            .select(
+              'id, teacher_id, subject_id, division_id, batch_id, academic_year_id, semester_id, session_date, time_slot_id, lecture_type, expires_at, started_at, ended_at, is_active, session_mode, rotation_seconds, campus_snapshot, finalized_session_id, teacher:teachers(id, profile:profiles(full_name)), subject:subjects(id, code, name), time_slot:time_slots(id, label)'
+            )
+            .eq('division_id', student.division_id)
+            .eq('session_mode', 'presence_guard')
+            .eq('is_active', true)
+            .is('finalized_session_id', null)
+            .gt('expires_at', nowIso)
+            .order('created_at', { ascending: false })
+            .limit(5);
+          if (error) {
+            throw new Error(error.message || 'Unable to query active classroom sessions.');
+          }
+          return (data ?? []) as Array<Record<string, unknown>>;
+        },
+        { forceRefresh: forceSync }
+      );
+      divisionTokens = cached.data;
+      cacheHit = cached.cacheHit;
+    } catch (err) {
+      return sendJson(res, 503, {
+        error: err instanceof Error ? err.message : 'Unable to synchronize active sessions right now.',
+      }), true;
+    }
+
+    const nowMs = Date.now();
+    // Enforce live validity & student eligibility EVEN after a Redis cache read
+    const liveCandidates = divisionTokens.filter(
+      (t) =>
+        Boolean(t.is_active) &&
+        !t.finalized_session_id &&
+        !t.ended_at &&
+        new Date(String(t.expires_at)).getTime() > nowMs
     );
 
-    const eligibleTokens = divisionTokens.filter(
-      (t) => !t.batch_id || t.batch_id === student.batch_id
-    );
+    const eligibleTokens: Array<Record<string, unknown>> = [];
+    for (const tok of liveCandidates) {
+      if (await isStudentEligibleForToken(db, student, tok)) {
+        eligibleTokens.push(tok);
+      }
+    }
     const activeSession = eligibleTokens[0] ? sanitizeTokenForClient(eligibleTokens[0]) : null;
+
+    // Optional recent expired/closed context (within 3 mins) so UI clearly distinguishes Session Expired vs Waiting
+    let recentlyEndedSession: { id: string; subjectCode?: string | null; subjectName?: string | null; expiresAt: string; closedByTeacher: boolean } | null = null;
+    if (!activeSession) {
+      const recentCutoffIso = new Date(nowMs - 3 * 60_000).toISOString();
+      const { data: endedRows } = await db
+        .from('qr_attendance_tokens')
+        .select('id, expires_at, ended_at, is_active, finalized_session_id, batch_id, subject:subjects(code, name)')
+        .eq('division_id', student.division_id)
+        .eq('session_mode', 'presence_guard')
+        .gte('expires_at', recentCutoffIso)
+        .order('created_at', { ascending: false })
+        .limit(1);
+      const ended = endedRows?.[0] as
+        | { id: string; batch_id?: string | null; expires_at: string; ended_at?: string | null; is_active?: boolean; finalized_session_id?: string | null; subject?: { code?: string | null; name?: string | null } | null }
+        | undefined;
+      if (ended && (!ended.batch_id || ended.batch_id === student.batch_id)) {
+        recentlyEndedSession = {
+          id: ended.id,
+          subjectCode: ended.subject?.code ?? null,
+          subjectName: ended.subject?.name ?? null,
+          expiresAt: ended.expires_at,
+          closedByTeacher: Boolean(ended.ended_at || ended.finalized_session_id || ended.is_active === false),
+        };
+      }
+    }
 
     const [deviceCheck, myCheckinRes] = await Promise.all([
       verifyStudentTrustedDevice({ req, userId: session.userId, ua }),
@@ -967,6 +1081,8 @@ export async function handlePresenceRoute(
       ok: true,
       presenceGuardEnabled: guardEnabled,
       serverNowMs: Date.now(),
+      cacheHit,
+      divisionId: student.division_id,
       activeSession: activeSession
         ? {
             ...activeSession,
@@ -975,6 +1091,7 @@ export async function handlePresenceRoute(
             ),
           }
         : null,
+      recentlyEndedSession,
       myCheckin: myCheckinRes.data ?? null,
       deviceStatus: {
         state: deviceState,
@@ -1113,15 +1230,15 @@ export async function handlePresenceRoute(
     const nowMs = Date.now();
     const { data: qr } = await db
       .from('qr_attendance_tokens')
-      .select('id, division_id, batch_id, is_active, expires_at, finalized_session_id, session_mode, campus_snapshot')
+      .select('id, subject_id, division_id, batch_id, academic_year_id, semester_id, is_active, expires_at, finalized_session_id, session_mode, campus_snapshot')
       .eq('id', sessionId)
       .maybeSingle();
 
     if (!qr || qr.session_mode !== 'presence_guard') {
       return sendJson(res, 404, { error: 'Live lecture session not found.' }), true;
     }
-    if (qr.division_id !== student.division_id || (qr.batch_id && qr.batch_id !== student.batch_id)) {
-      return sendJson(res, 403, { error: 'You are not enrolled in this class/batch session.' }), true;
+    if (!(await isStudentEligibleForToken(db, student, qr as Record<string, unknown>))) {
+      return sendJson(res, 403, { error: 'You are not enrolled in this class/subject/batch session.' }), true;
     }
     if (!qr.is_active || qr.finalized_session_id || nowMs > new Date(String(qr.expires_at)).getTime()) {
       return sendJson(res, 410, { error: 'This live attendance session has already closed or expired.' }), true;
@@ -1197,8 +1314,8 @@ export async function handlePresenceRoute(
     if (!qr || qr.session_mode !== 'presence_guard') {
       return sendJson(res, 404, { error: 'Live attendance session not found.' }), true;
     }
-    if (qr.division_id !== student.division_id || (qr.batch_id && qr.batch_id !== student.batch_id)) {
-      return sendJson(res, 403, { error: 'You are not enrolled in this class division or practical batch.' }), true;
+    if (!(await isStudentEligibleForToken(db, student, qr as Record<string, unknown>))) {
+      return sendJson(res, 403, { error: 'You are not enrolled in this subject, division, or practical batch.' }), true;
     }
     if (!qr.is_active || qr.finalized_session_id || nowMs > new Date(String(qr.expires_at)).getTime()) {
       return sendJson(res, 410, { error: 'Live attendance session has ended or expired.', code: 'SESSION_EXPIRED' }), true;

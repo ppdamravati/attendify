@@ -98,6 +98,7 @@ async function executeApiFetch<T>(
       method,
       headers,
       credentials: 'include',
+      cache: 'no-store',
       body: body ? JSON.stringify(body) : undefined,
       signal: controller.signal,
     });
@@ -185,6 +186,7 @@ export async function apiRequest<T = Record<string, unknown>>(
     method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
     body?: Record<string, unknown>;
     timeoutMs?: number;
+    bypassDedupe?: boolean;
   }
 ): Promise<ApiResponse<T>> {
   const method = options?.method ?? (options?.body ? 'POST' : 'GET');
@@ -193,8 +195,12 @@ export async function apiRequest<T = Record<string, unknown>>(
 
   if (method === 'GET' && !options?.body) {
     const capturedEpoch = authRequestEpoch;
+    const basePrefix = urlPath.split('?')[0];
+    if (options?.bypassDedupe) {
+      invalidateInflightGetRequests(basePrefix);
+    }
     const key = `${capturedEpoch}:${urlPath}`;
-    const existing = inflightGetRequests.get(key);
+    const existing = options?.bypassDedupe ? undefined : inflightGetRequests.get(key);
     if (existing && !existing.invalidated) {
       return existing.promise as Promise<ApiResponse<T>>;
     }

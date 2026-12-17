@@ -177,7 +177,7 @@ async function mockAuthenticatedRole(page: Page, role: 'student' | 'teacher' | '
     });
   });
 
-  await page.route('**/api/presence/student/active', async (route) => {
+  await page.route('**/api/presence/student/active*', async (route) => {
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -843,8 +843,8 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
 
     await expect(page).toHaveURL(/\/student\/dashboard/);
     await expect(page.getByText('OTP Student User').first()).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Retry' })).toBeVisible();
-    await page.getByRole('button', { name: 'Retry' }).click();
+    await expect(page.getByRole('button', { name: 'Retry', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Retry', exact: true }).click();
     await expect(page.getByRole('main').getByRole('link', { name: 'Recovery Plan' })).toBeVisible();
 
     // F5 refresh stays on /student/dashboard cleanly
@@ -952,7 +952,7 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
     await expect(page.getByText(/Attendify PresenceGuard Live/i)).toBeVisible();
     await expect(page.getByText(/Approved Attendance Device Verified/i)).toBeVisible();
     await expect(page.getByText(/Campus Geofence: HVPM Main Campus \(100m radius/i)).toBeVisible();
-    await expect(page.getByRole('button', { name: /Scan QR & Check In/i })).toBeVisible();
+    await expect(page.getByRole('button', { name: /Verify Campus & Scan QR|Scan QR & Check In/i })).toBeVisible();
 
     await page.unrouteAll();
     await mockAuthenticatedRole(page, 'admin');
@@ -1056,7 +1056,7 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
     });
 
     await page.goto('/student/dashboard');
-    await page.getByRole('button', { name: /Scan QR & Check In/i }).click();
+    await page.getByRole('button', { name: /Verify Campus & Scan QR|Scan QR & Check In/i }).click();
 
     await expect(page.getByText(/Attendance Verified for BCA501/i)).toBeVisible({ timeout: 10_000 });
     await expect(page.getByText(/Ref: PG-PGCHK-99/i)).toBeVisible();
@@ -1077,7 +1077,7 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
       });
     });
     await page.goto('/student/dashboard?denyCamera=1');
-    await page.getByRole('button', { name: /Scan QR & Check In/i }).click();
+    await page.getByRole('button', { name: /Verify Campus & Scan QR|Scan QR & Check In/i }).click();
     await expect(page.getByText(/Camera Access Required/i)).toBeVisible();
     await expect(page.getByRole('button', { name: /Retry Camera/i })).toBeVisible();
     await page.getByRole('button', { name: 'Close scanner' }).click();
@@ -1187,5 +1187,227 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
 
     expect(diag.pageErrors).toEqual([]);
     expect(diag.serverErrors).toEqual([]);
+  });
+
+  test('two-context regression: student standby -> teacher starts -> auto sync & manual Sync -> location + camera QR verify once -> error & close recovery', async ({ browser, baseURL }) => {
+    const teacherCtx = await browser.newContext();
+    const studentCtx = await browser.newContext();
+    const teacherPage = await teacherCtx.newPage();
+    const studentPage = await studentCtx.newPage();
+    const originUrl = baseURL || 'http://127.0.0.1:4173';
+
+    try {
+      let activeSession: Record<string, unknown> | null = null;
+      let endedSession: Record<string, unknown> | null = null;
+      let staleRedisEmptyUntilMs = Date.now() + 60_000;
+      let forceFailSyncCount = 0;
+      let checkinCount = 0;
+      const syncRequests: string[] = [];
+
+      const livePgToken = 'PG1.two-ctx-rotating-qr-token-5s-window-xyz';
+      const qrImgDataUrl = await QRCode.toDataURL(`${originUrl}/student/qr-checkin?pg=${livePgToken}`, {
+        width: 280,
+        margin: 2,
+      });
+
+      await studentPage.addInitScript((imgUrl: string) => {
+        const img = new Image();
+        img.src = imgUrl;
+        const canvas = document.createElement('canvas');
+        canvas.width = 320;
+        canvas.height = 320;
+        const ctx = canvas.getContext('2d');
+        const draw = () => {
+          if (ctx) {
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(0, 0, 320, 320);
+            if (img.complete) ctx.drawImage(img, 20, 20, 280, 280);
+          }
+        };
+        img.onload = draw;
+        window.setInterval(draw, 100);
+
+        Object.defineProperty(navigator, 'mediaDevices', {
+          configurable: true,
+          value: { getUserMedia: async () => canvas.captureStream(10) },
+        });
+        Object.defineProperty(navigator, 'geolocation', {
+          configurable: true,
+          value: {
+            getCurrentPosition: (cb: (pos: unknown) => void) =>
+              cb({ coords: { latitude: 20.93742, longitude: 77.77961, accuracy: 11 }, timestamp: Date.now() }),
+          },
+        });
+      }, qrImgDataUrl);
+
+      await mockAuthenticatedRole(teacherPage, 'teacher');
+      await mockAuthenticatedRole(studentPage, 'student');
+
+      await studentPage.route('**/api/presence/student/active*', async (route) => {
+        const url = route.request().url();
+        syncRequests.push(url);
+        if (forceFailSyncCount > 0) {
+          forceFailSyncCount -= 1;
+          await route.fulfill({
+            status: 503,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: 'Temporary database timeout during sync.' }),
+          });
+          return;
+        }
+        const isManualBypass = url.includes('sync=1');
+        const returnedActive = !isManualBypass && Date.now() < staleRedisEmptyUntilMs ? null : activeSession;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            presenceGuardEnabled: true,
+            serverNowMs: Date.now(),
+            activeSession: returnedActive,
+            recentlyEndedSession: returnedActive ? null : endedSession,
+            myCheckin: checkinCount > 0 ? { id: 'chk-two-1', verification_status: 'verified', verification_method: 'presence_guard_auto', checked_in_at: new Date().toISOString(), distance_meters: 3 } : null,
+            deviceStatus: { state: 'approved', deviceId: 'dev-stu-pw' },
+            campusPolicy: {
+              enablePresenceGuard: true,
+              campusName: 'Main Campus',
+              geofencingEnabled: true,
+              radiusMeters: 100,
+              maxAccuracyMeters: 100,
+              rotationSeconds: 5,
+            },
+          }),
+        });
+      });
+
+      await studentPage.route('**/api/presence/student/prepare', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            attemptChallenge: 'two-ctx-challenge-1',
+            serverNowMs: Date.now(),
+            campusPolicy: { enablePresenceGuard: true, campusName: 'Main Campus', geofencingEnabled: true, radiusMeters: 100, maxAccuracyMeters: 100, rotationSeconds: 5 },
+          }),
+        });
+      });
+
+      await studentPage.route('**/api/presence/student/checkin', async (route) => {
+        checkinCount += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            checkinId: 'chk-two-1',
+            checkedInAt: new Date().toISOString(),
+            verificationStatus: 'verified',
+            subjectCode: 'BCA501',
+            subjectName: 'Cloud Computing',
+            sessionDate: '2026-12-17',
+            distanceMeters: 3,
+          }),
+        });
+      });
+
+      await teacherPage.route('**/api/presence/teacher/sessions/active', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, presenceGuardEnabled: true, serverNowMs: Date.now(), campusLocations: [], sessions: activeSession ? [activeSession] : [] }),
+        });
+      });
+
+      await teacherPage.route('**/api/presence/teacher/sessions/start', async (route) => {
+        activeSession = {
+          id: 'pg-two-ctx-1',
+          subject_id: 'sub1',
+          division_id: 'div1',
+          batch_id: null,
+          session_date: '2026-12-17',
+          lecture_type: 'Theory',
+          started_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 120_000).toISOString(),
+          rotation_seconds: 5,
+          is_active: true,
+          campus_snapshot: { campus_name: 'Main Campus', geofencing_enabled: true, radius_meters: 100 },
+          subject: { id: 'sub1', code: 'BCA501', name: 'Cloud Computing' },
+          division: { id: 'div1', name: 'SY BCA A' },
+          teacher: { id: 'teach-e2e-1', profile: { full_name: 'Prof. Kulkarni' } },
+          time_slot: { id: 'slot-1', label: '11:15 - 12:15' },
+        };
+        staleRedisEmptyUntilMs = 0;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            session: activeSession,
+            serverNowMs: Date.now(),
+            slots: [{ slot: 1, token: livePgToken, validFromMs: Date.now() - 1000, validUntilMs: Date.now() + 4500 }],
+          }),
+        });
+      });
+
+      await teacherPage.route('**/api/presence/teacher/sessions/pg-two-ctx-1/qr', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ isActive: true, expired: false, serverNowMs: Date.now(), slots: [{ slot: 1, token: livePgToken, validFromMs: Date.now() - 1000, validUntilMs: Date.now() + 4500 }] }),
+        });
+      });
+
+      await teacherPage.route('**/api/presence/teacher/sessions/pg-two-ctx-1/live', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ session: activeSession, serverNowMs: Date.now(), roster: [], checkins: [], attempts: [], deviceRequests: [] }),
+        });
+      });
+
+      // 1-3: Student opens QR Check-In page before teacher starts -> sees Waiting for teacher standby
+      await teacherPage.goto('/teacher/qr-attendance');
+      await studentPage.goto('/student/qr-checkin');
+      await expect(studentPage.getByText('Waiting for teacher')).toBeVisible();
+      await expect(studentPage.getByText(/Live Classroom Attendance Standby/i)).toBeVisible();
+
+      // Verify explicit connection error + Retry Sync recovery (fail both initial try & 350ms transient retry)
+      forceFailSyncCount = 2;
+      await studentPage.getByRole('button', { name: /^Sync$/i }).click();
+      await expect(studentPage.getByText(/Synchronization Error/i)).toBeVisible();
+      await studentPage.getByRole('button', { name: /Retry Sync/i }).click();
+      await expect(studentPage.getByText(/Synchronization Error/i)).not.toBeVisible();
+
+      // 4-5: Teacher starts attendance in independent context -> student receives live session automatically on resume/poll
+      const selectLocs = teacherPage.locator('select');
+      await selectLocs.nth(0).selectOption({ index: 1 });
+      await selectLocs.nth(1).selectOption({ index: 1 });
+      await teacherPage.getByRole('button', { name: /Start Live Attendance/i }).click();
+      await expect(teacherPage.getByAltText(/PresenceGuard 5-Second Rotating QR Code/i)).toBeVisible();
+
+      await studentPage.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      await expect(studentPage.getByText('Live attendance available')).toBeVisible({ timeout: 9_000 });
+      await expect(studentPage.getByText(/BCA501 — Cloud Computing/i).first()).toBeVisible();
+
+      // 6: Manual Sync bypasses cache cleanly and shows last-synced timestamp
+      await studentPage.getByRole('button', { name: /^Sync$/i }).click();
+      await expect(studentPage.getByText(/Last synced:/i)).toBeVisible();
+      expect(syncRequests.some((u) => u.includes('sync=1'))).toBe(true);
+
+      // 7-10: Student verifies location -> opens camera -> decodes QR -> commits exactly once
+      await studentPage.getByRole('button', { name: /Verify Campus & Scan QR/i }).click();
+      await expect(studentPage.getByText(/Attendance Verified for BCA501/i)).toBeVisible({ timeout: 10_000 });
+      expect(checkinCount).toBe(1);
+
+      // Teacher closes session -> student sees Session closed state on next sync
+      activeSession = null;
+      endedSession = { id: 'pg-two-ctx-1', subjectCode: 'BCA501', subjectName: 'Cloud Computing', expiresAt: new Date().toISOString(), closedByTeacher: true };
+      await studentPage.getByRole('button', { name: /^Sync$/i }).click();
+      await expect(studentPage.getByText('Session closed')).toBeVisible();
+    } finally {
+      await teacherCtx.close();
+      await studentCtx.close();
+    }
   });
 });

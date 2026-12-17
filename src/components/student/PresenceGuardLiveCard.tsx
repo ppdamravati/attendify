@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
@@ -12,11 +12,14 @@ import {
   ShieldAlert,
   ShieldCheck,
   Smartphone,
+  WifiOff,
 } from 'lucide-react';
+import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import { apiRequest } from '../../utils/apiClient';
 import { extractPresenceTokenClient } from '../../utils/presence';
 import { getDeviceFingerprint } from '../../utils/security';
 import { useAuth } from '../../contexts/AuthContext';
+import { useConnectivity } from '../../contexts/ConnectivityContext';
 import { useToast } from '../../contexts/ToastContext';
 
 const LazyPresenceGuardScannerModal = lazy(() =>
@@ -53,6 +56,13 @@ interface ActivePresenceResponse {
   presenceGuardEnabled: boolean;
   serverNowMs: number;
   activeSession: ActivePresenceSession | null;
+  recentlyEndedSession?: {
+    id: string;
+    subjectCode?: string | null;
+    subjectName?: string | null;
+    expiresAt: string;
+    closedByTeacher: boolean;
+  } | null;
   myCheckin: {
     id: string;
     verification_status: 'verified' | 'pending_teacher' | 'assisted_verified' | 'rejected';
@@ -86,11 +96,18 @@ export function PresenceGuardLiveCard({
   onVerifiedSuccess?: (info: { session_date: string; subject_code?: string | null; subject_name?: string | null }) => void;
 }) {
   const { student } = useAuth();
+  const { isOnline } = useConnectivity();
   const { showToast } = useToast();
   const queryClient = useQueryClient();
 
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [isVisible, setIsVisible] = useState(() =>
+    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden'
+  );
+  const [manualSyncing, setManualSyncing] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [lastSyncedAtMs, setLastSyncedAtMs] = useState<number | null>(null);
   const [registeringDevice, setRegisteringDevice] = useState(false);
   const [showReplaceForm, setShowReplaceForm] = useState(false);
   const [replaceReason, setReplaceReason] = useState('');
@@ -104,6 +121,7 @@ export function PresenceGuardLiveCard({
   const [scanBanner, setScanBanner] = useState<string | null>(null);
   const [submittingScan, setSubmittingScan] = useState(false);
   const [verifiedNotice, setVerifiedNotice] = useState<{
+    sessionId: string;
     checkinId: string | null;
     checkedInAt: string;
     subjectCode: string | null;
@@ -118,20 +136,135 @@ export function PresenceGuardLiveCard({
 
   const submittingLockRef = useRef(false);
   const lastSubmittedQrRef = useRef<string>('');
+  const manualSyncLockRef = useRef(false);
 
-  const { data, isLoading, refetch } = useQuery<ActivePresenceResponse>({
-    queryKey: ['presence', 'student', 'active', student?.id ?? 'anon'],
-    enabled: Boolean(student?.id) && !DISABLE_PRESENCE_GUARD_ENV,
-    staleTime: 18_000,
-    refetchInterval: 28_000,
+  const queryKey = useMemo(
+    () => ['presence', 'student', 'active', student?.id ?? 'anon'] as const,
+    [student?.id]
+  );
+
+  const { data, isLoading, isFetching, isError, error, refetch } = useQuery<ActivePresenceResponse>({
+    queryKey,
+    enabled: Boolean(student?.id) && !DISABLE_PRESENCE_GUARD_ENV && isOnline,
+    staleTime: 0,
+    refetchOnMount: 'always',
+    refetchOnReconnect: 'always',
+    refetchOnWindowFocus: true,
+    refetchInterval: (query) => {
+      if (!isVisible || !isOnline) return false;
+      const hasLive = Boolean(query.state.data?.activeSession);
+      return showWhenIdle || hasLive ? 6_000 : 15_000;
+    },
     queryFn: async () => {
-      const res = await apiRequest<ActivePresenceResponse>('/api/presence/student/active', { method: 'GET' });
+      const res = await apiRequest<ActivePresenceResponse>('/api/presence/student/active', {
+        method: 'GET',
+        bypassDedupe: true,
+      });
       if (!res.ok || !res.data) {
-        throw new Error(res.error ?? 'Failed to inspect live attendance sessions.');
+        throw new Error(res.error ?? 'Failed to synchronize live attendance sessions.');
       }
+      setLastSyncedAtMs(Date.now());
+      setSyncNotice(null);
       return res.data;
     },
   });
+
+  const handleManualSync = useCallback(
+    async (opts?: { silent?: boolean; forceBypassCache?: boolean }) => {
+      if (!student?.id || DISABLE_PRESENCE_GUARD_ENV) return;
+      if (manualSyncLockRef.current) return;
+      if (!navigator.onLine) {
+        if (!opts?.silent) {
+          showToast('You are offline', { message: 'Reconnect to internet to synchronize live attendance.', variant: 'error' });
+        }
+        return;
+      }
+
+      manualSyncLockRef.current = true;
+      setManualSyncing(true);
+      setSyncNotice(null);
+      try {
+        // Trigger background Service Worker check so installed PWAs receive updated bundles promptly
+        if (!opts?.silent && 'serviceWorker' in navigator) {
+          void navigator.serviceWorker.getRegistration().then((reg) => reg?.update()).catch(() => {});
+        }
+
+        const qs = opts?.forceBypassCache === false ? '' : `?sync=1&_t=${Date.now()}`;
+        await queryClient.cancelQueries({ queryKey });
+        const res = await apiRequest<ActivePresenceResponse>(`/api/presence/student/active${qs}`, {
+          method: 'GET',
+          bypassDedupe: true,
+        });
+        if (!res.ok || !res.data) {
+          const msg = res.error ?? 'Unable to synchronize live classroom attendance.';
+          setSyncNotice(msg);
+          if (!opts?.silent) {
+            showToast('Sync failed', { message: msg, variant: 'error' });
+          }
+          return;
+        }
+        queryClient.setQueryData(queryKey, res.data);
+        setLastSyncedAtMs(Date.now());
+        if (!opts?.silent) {
+          showToast(
+            res.data.activeSession ? 'Live attendance session synced' : 'Synced — awaiting teacher session',
+            { variant: res.data.activeSession ? 'success' : 'info' }
+          );
+        }
+      } finally {
+        setManualSyncing(false);
+        manualSyncLockRef.current = false;
+      }
+    },
+    [queryClient, queryKey, showToast, student?.id]
+  );
+
+  // Foreground resume, PWA focus, and network reconnect auto-synchronization
+  useEffect(() => {
+    if (!student?.id || DISABLE_PRESENCE_GUARD_ENV) return;
+    const onVisibility = () => {
+      const visible = document.visibilityState !== 'hidden';
+      setIsVisible(visible);
+      if (visible) {
+        void handleManualSync({ silent: true, forceBypassCache: true });
+      }
+    };
+    const onFocus = () => {
+      setIsVisible(true);
+      void handleManualSync({ silent: true, forceBypassCache: true });
+    };
+    const onOnline = () => {
+      void handleManualSync({ silent: true, forceBypassCache: true });
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [handleManualSync, student?.id]);
+
+  // Authorized non-sensitive Supabase Realtime broadcast subscription on live deployments
+  // (skipped cleanly on loopback/offline test hosts so adaptive foreground polling handles discovery without DNS noise)
+  useEffect(() => {
+    const isLoopback =
+      typeof window !== 'undefined' &&
+      (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost');
+    if (!isSupabaseConfigured || !student?.division_id || DISABLE_PRESENCE_GUARD_ENV || !isOnline || isLoopback) {
+      return;
+    }
+    const channel = supabase
+      .channel(`pg-division-${student.division_id}`)
+      .on('broadcast', { event: 'session_update' }, () => {
+        void handleManualSync({ silent: true, forceBypassCache: true });
+      })
+      .subscribe();
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [handleManualSync, isOnline, student?.division_id]);
 
   useEffect(() => {
     if (data?.serverNowMs) {
@@ -157,10 +290,12 @@ export function PresenceGuardLiveCard({
   const remainingSec = activeSession ? Math.max(0, Math.ceil((expiresAtMs - syncedNowMs) / 1000)) : 0;
   const progressRatio = activeSession ? Math.max(0, Math.min(1, (expiresAtMs - syncedNowMs) / totalDurationMs)) : 0;
   const isExpired = Boolean(activeSession && remainingSec <= 0);
-  const isAlreadyVerified =
-    Boolean(verifiedNotice) ||
-    myCheckin?.verification_status === 'verified' ||
-    myCheckin?.verification_status === 'assisted_verified';
+  const isAlreadyVerified = Boolean(
+    activeSession &&
+      ((verifiedNotice && verifiedNotice.sessionId === activeSession.id) ||
+        myCheckin?.verification_status === 'verified' ||
+        myCheckin?.verification_status === 'assisted_verified')
+  );
 
   useEffect(() => {
     if (isExpired && scannerOpen) {
@@ -246,6 +381,7 @@ export function PresenceGuardLiveCard({
 
       setScannerOpen(false);
       setVerifiedNotice({
+        sessionId: activeSession.id,
         checkinId: res.data?.checkinId ?? null,
         checkedInAt: res.data?.checkedInAt ?? new Date().toISOString(),
         subjectCode: res.data?.subjectCode ?? activeSession.subject?.code ?? null,
@@ -409,13 +545,36 @@ export function PresenceGuardLiveCard({
     return null;
   }
 
-  if (isLoading && !data) {
+  if (isLoading && !data && !showWhenIdle) {
     return null;
   }
 
-  if (!activeSession && !showWhenIdle) {
+  if (!activeSession && !showWhenIdle && !isError && isOnline) {
     return null;
   }
+
+  const isSyncingNow = isFetching || manualSyncing;
+  const recentlyEnded = data?.recentlyEndedSession ?? null;
+
+  const statusBadgeInfo: { label: string; cls: string } = !isOnline
+    ? { label: 'Connection error · Offline', cls: 'bg-red-50 dark:bg-red-950/40 text-[#DC2626] border-red-200 dark:border-red-900' }
+    : isError || syncNotice
+    ? { label: 'Connection error', cls: 'bg-red-50 dark:bg-red-950/40 text-[#DC2626] border-red-200 dark:border-red-900' }
+    : isSyncingNow && !data
+    ? { label: 'Synchronizing...', cls: 'bg-indigo-50 dark:bg-indigo-950/40 text-[#4F46E5] dark:text-[#818CF8] border-indigo-200 dark:border-indigo-900' }
+    : isAlreadyVerified
+    ? { label: 'Attendance verified', cls: 'bg-emerald-50 dark:bg-emerald-950/40 text-[#059669] border-emerald-200 dark:border-emerald-900' }
+    : scannerOpen
+    ? { label: 'Camera scanning', cls: 'bg-indigo-50 dark:bg-indigo-950/40 text-[#4F46E5] dark:text-[#818CF8] border-indigo-200 dark:border-indigo-900' }
+    : preparing && gps.status === 'acquiring'
+    ? { label: 'Campus verification', cls: 'bg-indigo-50 dark:bg-indigo-950/40 text-[#4F46E5] dark:text-[#818CF8] border-indigo-200 dark:border-indigo-900' }
+    : activeSession && isExpired
+    ? { label: 'Session expired', cls: 'bg-red-50 dark:bg-red-950/40 text-[#DC2626] border-red-200 dark:border-red-900' }
+    : activeSession
+    ? { label: 'Live attendance available', cls: 'bg-emerald-50 dark:bg-emerald-950/40 text-[#059669] border-emerald-200 dark:border-emerald-900' }
+    : recentlyEnded
+    ? { label: recentlyEnded.closedByTeacher ? 'Session closed' : 'Session expired', cls: 'bg-amber-50 dark:bg-amber-950/40 text-[#D97706] border-amber-200 dark:border-amber-900' }
+    : { label: 'Waiting for teacher', cls: 'bg-slate-100 dark:bg-zinc-800 text-[#64748B] dark:text-[#A1A1AA] border-[#E2E8F0] dark:border-[#3F3F46]' };
 
   const ringRadius = 32;
   const ringCircumference = 2 * Math.PI * ringRadius;
@@ -447,25 +606,58 @@ export function PresenceGuardLiveCard({
             <ShieldCheck className="w-5 h-5" />
           </div>
           <div>
-            <p className="text-[11px] font-bold uppercase tracking-wider text-[#4F46E5] dark:text-[#818CF8]">
-              Attendify PresenceGuard Live
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#4F46E5] dark:text-[#818CF8]">
+                Attendify PresenceGuard Live
+              </p>
+              <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-semibold ${statusBadgeInfo.cls}`}>
+                {isSyncingNow && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
+                {statusBadgeInfo.label}
+              </span>
+            </div>
             <h2 className="text-base font-bold">
               {activeSession
                 ? `${activeSession.subject?.code ?? ''} — ${activeSession.subject?.name ?? 'Live Lecture'}`
                 : 'Live Classroom Attendance Standby'}
             </h2>
+            {lastSyncedAtMs && (
+              <p className="text-[10px] text-[#64748B] dark:text-[#A1A1AA] tabular-metrics">
+                Last synced: {new Date(lastSyncedAtMs).toLocaleTimeString()}
+              </p>
+            )}
           </div>
         </div>
         <button
           type="button"
-          onClick={() => void refetch()}
+          disabled={isSyncingNow}
+          onClick={() => void handleManualSync({ silent: false, forceBypassCache: true })}
           className="btn-secondary text-xs px-2.5 py-1.5"
           title="Refresh live session status"
         >
-          <RefreshCw className="w-3.5 h-3.5" /> Sync
+          <RefreshCw className={`w-3.5 h-3.5 ${isSyncingNow ? 'animate-spin text-[#4F46E5]' : ''}`} />
+          {isSyncingNow ? 'Syncing...' : 'Sync'}
         </button>
       </div>
+
+      {(!isOnline || isError || syncNotice) && (
+        <div role="alert" className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-[#DC2626] dark:text-red-300 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-start gap-2">
+            <WifiOff className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold">{!isOnline ? 'No Internet Connection' : 'Synchronization Error'}</p>
+              <p>{!isOnline ? 'Reconnect to Wi-Fi or mobile data, then tap Retry Sync.' : syncNotice || (error instanceof Error ? error.message : 'Unable to reach Attendance Server.')}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={isSyncingNow}
+            onClick={() => void handleManualSync({ silent: false, forceBypassCache: true })}
+            className="btn-secondary text-xs py-1 px-2.5 shrink-0"
+          >
+            Retry Sync
+          </button>
+        </div>
+      )}
 
       {/* 4-Step Verification Progress Stepper */}
       <div className="grid grid-cols-4 gap-1.5" aria-label="PresenceGuard verification progress">
@@ -556,9 +748,24 @@ export function PresenceGuardLiveCard({
       )}
 
       {!activeSession ? (
-        <p className="text-xs text-[#64748B] dark:text-[#A1A1AA]">
-          No active PresenceGuard session is currently open for your division. When your teacher starts live attendance, it will appear automatically here and on your dashboard.
-        </p>
+        <div className="space-y-2 text-xs text-[#64748B] dark:text-[#A1A1AA]">
+          {recentlyEnded ? (
+            <div className="p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-200">
+              <p className="font-semibold">
+                Recent session ended ({recentlyEnded.subjectCode ?? 'Lecture'}{recentlyEnded.subjectName ? ` — ${recentlyEnded.subjectName}` : ''})
+              </p>
+              <p className="text-[11px] mt-0.5">
+                {recentlyEnded.closedByTeacher
+                  ? 'Your teacher closed or finalized that check-in window.'
+                  : 'That live QR window expired. Ask your teacher to extend or start a new session.'}
+              </p>
+            </div>
+          ) : (
+            <p>
+              Waiting for your teacher to start live attendance. This card updates automatically on session start, app resume, and manual Sync.
+            </p>
+          )}
+        </div>
       ) : isAlreadyVerified ? (
         <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 flex items-start gap-3 animate-fadeIn">
           <CheckCircle2 className="w-8 h-8 text-[#059669] shrink-0 mt-0.5" />
@@ -677,7 +884,7 @@ export function PresenceGuardLiveCard({
                 ) : (
                   <>
                     <QrCode className="w-4 h-4" />
-                    Scan QR &amp; Check In
+                    {campusPolicy?.geofencingEnabled ? 'Verify Campus & Scan QR' : 'Scan QR & Check In'}
                   </>
                 )}
               </button>

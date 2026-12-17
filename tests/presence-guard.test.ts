@@ -66,7 +66,7 @@ function makeRes() {
 function makeReq(
   method: string,
   body?: Record<string, unknown>,
-  opts?: { cookies?: Record<string, string>; csrfToken?: string; ua?: string }
+  opts?: { cookies?: Record<string, string>; csrfToken?: string; ua?: string; url?: string }
 ): IncomingMessage {
   const cookieHeader = opts?.cookies
     ? Object.entries(opts.cookies)
@@ -76,6 +76,7 @@ function makeReq(
     : '';
   const req = Readable.from(body ? [JSON.stringify(body)] : []) as unknown as IncomingMessage;
   req.method = method;
+  if (opts?.url) req.url = opts.url;
   req.headers = {
     'content-type': 'application/json',
     'user-agent': opts?.ua ?? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36',
@@ -752,5 +753,70 @@ describe('Attendify PresenceGuard Live Security, Geofence, 5s QR & Exception Sui
     expect(rDel.status()).toBe(200);
     expect(state.campusLocations.length).toBe(0);
     expect(state.auditLogs.some((l) => l.event_type === 'CAMPUS_LOCATION_DELETED')).toBe(true);
+  });
+
+  it('bypasses stale Redis cache on manual ?sync=1, filters expired cached sessions, and enforces semester/enrollment eligibility', async () => {
+    const { handlePresenceRoute } = await import('../server/routes/presenceRoutes');
+
+    // Seed stale empty Redis cache for division div-1 while DB actually has a valid active live session!
+    state.redisMap.set('attendify:pgtest:v1:pg:active:div-1', JSON.stringify([]));
+    state.qrTokens.push({
+      id: 'tok-stale-test-1',
+      teacher_id: 'tchr-1',
+      subject_id: 'sub-1',
+      division_id: 'div-1',
+      batch_id: null,
+      academic_year_id: 'ay-1',
+      semester_id: 'sem-1',
+      session_mode: 'presence_guard',
+      is_active: true,
+      finalized_session_id: null,
+      ended_at: null,
+      expires_at: new Date(Date.now() + 90_000).toISOString(),
+      created_at: new Date().toISOString(),
+      rotation_seconds: 5,
+      campus_snapshot: { campus_name: 'Main', geofencing_enabled: false, radius_meters: 100 },
+    });
+
+    state.activeSession = {
+      sessionId: 'sess-s1-sync',
+      userId: 'prof-stu-1',
+      email: 'stu1@college.edu',
+      role: 'student',
+      profileStatus: 'active',
+      aalLevel: 'aal1',
+      csrfToken: 'csrf-s1',
+    };
+
+    // Normal poll reads stale [] from Redis
+    const rStale = makeRes();
+    await handlePresenceRoute('/student/active', makeReq('GET', undefined, { url: '/api/presence/student/active' }), rStale.res);
+    expect(rStale.status()).toBe(200);
+    expect(rStale.json().activeSession).toBeNull();
+    expect(rStale.json().cacheHit).toBe(true);
+
+    // Manual Sync (?sync=1) bypasses stale Redis cache and fetches live token immediately!
+    const rFresh = makeRes();
+    await handlePresenceRoute('/student/active', makeReq('GET', undefined, { url: '/api/presence/student/active?sync=1&_t=12345' }), rFresh.res);
+    expect(rFresh.status()).toBe(200);
+    expect((rFresh.json().activeSession as { id: string } | null)?.id).toBe('tok-stale-test-1');
+    expect(rFresh.json().cacheHit).toBe(false);
+
+    // Expired cached session inside Redis MUST be rejected after read!
+    state.redisMap.set(
+      'attendify:pgtest:v1:pg:active:div-1',
+      JSON.stringify([{ ...state.qrTokens[0], expires_at: new Date(Date.now() - 5_000).toISOString() }])
+    );
+    const rExpired = makeRes();
+    await handlePresenceRoute('/student/active', makeReq('GET', undefined, { url: '/api/presence/student/active' }), rExpired.res);
+    expect(rExpired.status()).toBe(200);
+    expect(rExpired.json().activeSession).toBeNull();
+
+    // Semester mismatch rejects session eligibility cleanly!
+    state.qrTokens[0].semester_id = 'sem-other-2';
+    const rSemMismatch = makeRes();
+    await handlePresenceRoute('/student/active', makeReq('GET', undefined, { url: '/api/presence/student/active?sync=1' }), rSemMismatch.res);
+    expect(rSemMismatch.status()).toBe(200);
+    expect(rSemMismatch.json().activeSession).toBeNull();
   });
 });

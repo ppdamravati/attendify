@@ -4619,14 +4619,47 @@ function activeDivisionCacheKey(divisionId) {
 async function invalidateLiveSessionDivisionCache(divisionId) {
   await redisDeleteKeys([activeDivisionCacheKey(divisionId)]);
 }
-async function getCachedActiveLiveSessionsByDivision(divisionId, fetcher) {
+async function broadcastDivisionSessionSignal(params) {
+  try {
+    const { supabaseUrl, supabaseSecretKey } = getServerConfig();
+    if (!supabaseUrl || !supabaseSecretKey || !params.divisionId) return;
+    await fetch(`${supabaseUrl.replace(/\/$/, "")}/realtime/v1/api/broadcast`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: supabaseSecretKey,
+        Authorization: `Bearer ${supabaseSecretKey}`
+      },
+      body: JSON.stringify({
+        messages: [
+          {
+            topic: `pg-division-${params.divisionId}`,
+            event: "session_update",
+            payload: {
+              divisionId: params.divisionId,
+              sessionId: params.sessionId,
+              action: params.event,
+              sentAtMs: Date.now()
+            }
+          }
+        ]
+      }),
+      signal: AbortSignal.timeout(800)
+    });
+  } catch {
+  }
+}
+async function getCachedActiveLiveSessionsByDivision(divisionId, fetcher, options) {
   const key = activeDivisionCacheKey(divisionId);
-  const hit = await redisGetJson(key);
-  if (hit !== null) {
-    return { data: hit, cacheHit: true };
+  if (!options?.forceRefresh) {
+    const hit = await redisGetJson(key);
+    if (hit !== null) {
+      return { data: hit, cacheHit: true };
+    }
   }
   const fresh = await fetcher();
-  await redisSetJson(key, fresh, 20);
+  const ttlSeconds = Array.isArray(fresh) && fresh.length === 0 ? 3 : 5;
+  await redisSetJson(key, fresh, ttlSeconds);
   return { data: fresh, cacheHit: false };
 }
 async function recordPresenceAttempt(params) {
@@ -8228,6 +8261,27 @@ async function resolveActiveStudent(session) {
   const { data: st } = await db.from("students").select("id, profile_id, full_name, roll_number, division_id, batch_id, semester_id, academic_year_id, verification_status, is_active").eq("profile_id", session.userId).eq("verification_status", "verified").eq("is_active", true).maybeSingle();
   return st;
 }
+async function isStudentEligibleForToken(db, student, token) {
+  if (token.division_id !== student.division_id) return false;
+  if (token.batch_id && token.batch_id !== student.batch_id) return false;
+  if (token.academic_year_id && student.academic_year_id && String(token.academic_year_id) !== String(student.academic_year_id)) {
+    return false;
+  }
+  if (token.semester_id && student.semester_id && String(token.semester_id) !== String(student.semester_id)) {
+    return false;
+  }
+  const subjectId = token.subject_id ? String(token.subject_id) : "";
+  if (!subjectId) return true;
+  const { data: myEnr } = await db.from("student_enrollments").select("status").eq("student_id", student.id).eq("subject_id", subjectId).eq("division_id", student.division_id).maybeSingle();
+  if (myEnr) {
+    return myEnr.status === "active";
+  }
+  const { count: explicitCount } = await db.from("student_enrollments").select("id", { count: "exact", head: true }).eq("subject_id", subjectId).eq("division_id", student.division_id).eq("status", "active");
+  if (typeof explicitCount === "number" && explicitCount > 0) {
+    return false;
+  }
+  return true;
+}
 function getSafeStudentPolicy(snapshot) {
   const snap = snapshot ?? {};
   return {
@@ -8404,6 +8458,7 @@ async function handlePresenceRoute(subPath, req, res) {
     });
     await Promise.all([
       invalidateLiveSessionDivisionCache(divisionId),
+      broadcastDivisionSessionSignal({ divisionId, event: "started", sessionId: inserted.id }),
       logSecurityEvent({
         actorId: session.userId,
         actorEmail: session.email,
@@ -8529,7 +8584,11 @@ async function handlePresenceRoute(subPath, req, res) {
       const newExpiresAt = new Date(baseMs + addMinutes * 60 * 1e3).toISOString();
       await db.from("qr_attendance_tokens").update({ expires_at: newExpiresAt, is_active: true, ended_at: null }).eq("id", tokenId);
       const liveCacheKey = `${buildCacheKey("default", "teacher", authz.teacherId, "pg_live")}:${tokenId}`;
-      await Promise.all([invalidateLiveSessionDivisionCache(divisionId), redisDeleteKeys([liveCacheKey])]);
+      await Promise.all([
+        invalidateLiveSessionDivisionCache(divisionId),
+        redisDeleteKeys([liveCacheKey]),
+        broadcastDivisionSessionSignal({ divisionId, event: "extended", sessionId: tokenId })
+      ]);
       sendJson(res, 200, { ok: true, expiresAt: newExpiresAt, serverNowMs: Date.now() });
       return true;
     }
@@ -8537,7 +8596,11 @@ async function handlePresenceRoute(subPath, req, res) {
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       await db.from("qr_attendance_tokens").update({ is_active: false, ended_at: nowIso }).eq("id", tokenId);
       const liveCacheKey = `${buildCacheKey("default", "teacher", authz.teacherId, "pg_live")}:${tokenId}`;
-      await Promise.all([invalidateLiveSessionDivisionCache(divisionId), redisDeleteKeys([liveCacheKey])]);
+      await Promise.all([
+        invalidateLiveSessionDivisionCache(divisionId),
+        redisDeleteKeys([liveCacheKey]),
+        broadcastDivisionSessionSignal({ divisionId, event: "ended", sessionId: tokenId })
+      ]);
       sendJson(res, 200, { ok: true, endedAt: nowIso });
       return true;
     }
@@ -8652,6 +8715,7 @@ async function handlePresenceRoute(subPath, req, res) {
       await Promise.all([
         invalidateLiveSessionDivisionCache(divisionId),
         redisDeleteKeys([liveCacheKey]),
+        broadcastDivisionSessionSignal({ divisionId, event: "finalized", sessionId: tokenId }),
         invalidateAttendanceMutationCaches({
           studentIds: rosterIds,
           teacherId: authz.teacherId,
@@ -8752,20 +8816,64 @@ async function handlePresenceRoute(subPath, req, res) {
     return sendJson(res, 403, { error: "Active verified student profile required." }), true;
   }
   if (subPath === "/student/active" && req.method === "GET") {
-    const { data: divisionTokens } = await getCachedActiveLiveSessionsByDivision(
-      student.division_id,
-      async () => {
-        const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-        const { data } = await db.from("qr_attendance_tokens").select(
-          "id, teacher_id, subject_id, division_id, batch_id, session_date, time_slot_id, lecture_type, expires_at, started_at, ended_at, is_active, session_mode, rotation_seconds, campus_snapshot, teacher:teachers(id, profile:profiles(full_name)), subject:subjects(id, code, name), time_slot:time_slots(id, label)"
-        ).eq("division_id", student.division_id).eq("session_mode", "presence_guard").eq("is_active", true).is("finalized_session_id", null).gt("expires_at", nowIso).order("created_at", { ascending: false }).limit(5);
-        return data ?? [];
+    const reqUrl = new URL(req.url || "/", "http://localhost");
+    const forceSync = reqUrl.searchParams.get("sync") === "1";
+    if (forceSync) {
+      const rlSync = await consumeRateLimit(`pg_sync:${session.userId}`, 25, 30, 5);
+      if (!rlSync.allowed) {
+        return sendJson(res, 429, { error: "Too many manual sync taps. Wait a few seconds and retry." }), true;
       }
+    }
+    let divisionTokens = [];
+    let cacheHit = false;
+    try {
+      const cached = await getCachedActiveLiveSessionsByDivision(
+        student.division_id,
+        async () => {
+          const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+          const { data, error } = await db.from("qr_attendance_tokens").select(
+            "id, teacher_id, subject_id, division_id, batch_id, academic_year_id, semester_id, session_date, time_slot_id, lecture_type, expires_at, started_at, ended_at, is_active, session_mode, rotation_seconds, campus_snapshot, finalized_session_id, teacher:teachers(id, profile:profiles(full_name)), subject:subjects(id, code, name), time_slot:time_slots(id, label)"
+          ).eq("division_id", student.division_id).eq("session_mode", "presence_guard").eq("is_active", true).is("finalized_session_id", null).gt("expires_at", nowIso).order("created_at", { ascending: false }).limit(5);
+          if (error) {
+            throw new Error(error.message || "Unable to query active classroom sessions.");
+          }
+          return data ?? [];
+        },
+        { forceRefresh: forceSync }
+      );
+      divisionTokens = cached.data;
+      cacheHit = cached.cacheHit;
+    } catch (err) {
+      return sendJson(res, 503, {
+        error: err instanceof Error ? err.message : "Unable to synchronize active sessions right now."
+      }), true;
+    }
+    const nowMs = Date.now();
+    const liveCandidates = divisionTokens.filter(
+      (t) => Boolean(t.is_active) && !t.finalized_session_id && !t.ended_at && new Date(String(t.expires_at)).getTime() > nowMs
     );
-    const eligibleTokens = divisionTokens.filter(
-      (t) => !t.batch_id || t.batch_id === student.batch_id
-    );
+    const eligibleTokens = [];
+    for (const tok of liveCandidates) {
+      if (await isStudentEligibleForToken(db, student, tok)) {
+        eligibleTokens.push(tok);
+      }
+    }
     const activeSession = eligibleTokens[0] ? sanitizeTokenForClient(eligibleTokens[0]) : null;
+    let recentlyEndedSession = null;
+    if (!activeSession) {
+      const recentCutoffIso = new Date(nowMs - 3 * 6e4).toISOString();
+      const { data: endedRows } = await db.from("qr_attendance_tokens").select("id, expires_at, ended_at, is_active, finalized_session_id, batch_id, subject:subjects(code, name)").eq("division_id", student.division_id).eq("session_mode", "presence_guard").gte("expires_at", recentCutoffIso).order("created_at", { ascending: false }).limit(1);
+      const ended = endedRows?.[0];
+      if (ended && (!ended.batch_id || ended.batch_id === student.batch_id)) {
+        recentlyEndedSession = {
+          id: ended.id,
+          subjectCode: ended.subject?.code ?? null,
+          subjectName: ended.subject?.name ?? null,
+          expiresAt: ended.expires_at,
+          closedByTeacher: Boolean(ended.ended_at || ended.finalized_session_id || ended.is_active === false)
+        };
+      }
+    }
     const [deviceCheck, myCheckinRes] = await Promise.all([
       verifyStudentTrustedDevice({ req, userId: session.userId, ua }),
       activeSession ? db.from("qr_checkins").select("id, verification_status, verification_method, distance_meters, failure_reason, checked_in_at, assisted_reason").eq("qr_token_id", String(activeSession.id)).eq("student_id", student.id).maybeSingle() : Promise.resolve({ data: null })
@@ -8785,12 +8893,15 @@ async function handlePresenceRoute(subPath, req, res) {
       ok: true,
       presenceGuardEnabled: guardEnabled,
       serverNowMs: Date.now(),
+      cacheHit,
+      divisionId: student.division_id,
       activeSession: activeSession ? {
         ...activeSession,
         campusPolicy: getSafeStudentPolicy(
           activeSession.campus_snapshot ?? settings
         )
       } : null,
+      recentlyEndedSession,
       myCheckin: myCheckinRes.data ?? null,
       deviceStatus: {
         state: deviceState,
@@ -8892,12 +9003,12 @@ async function handlePresenceRoute(subPath, req, res) {
       return sendJson(res, 403, { error: devCheck.error, code: devCheck.code }), true;
     }
     const nowMs = Date.now();
-    const { data: qr } = await db.from("qr_attendance_tokens").select("id, division_id, batch_id, is_active, expires_at, finalized_session_id, session_mode, campus_snapshot").eq("id", sessionId).maybeSingle();
+    const { data: qr } = await db.from("qr_attendance_tokens").select("id, subject_id, division_id, batch_id, academic_year_id, semester_id, is_active, expires_at, finalized_session_id, session_mode, campus_snapshot").eq("id", sessionId).maybeSingle();
     if (!qr || qr.session_mode !== "presence_guard") {
       return sendJson(res, 404, { error: "Live lecture session not found." }), true;
     }
-    if (qr.division_id !== student.division_id || qr.batch_id && qr.batch_id !== student.batch_id) {
-      return sendJson(res, 403, { error: "You are not enrolled in this class/batch session." }), true;
+    if (!await isStudentEligibleForToken(db, student, qr)) {
+      return sendJson(res, 403, { error: "You are not enrolled in this class/subject/batch session." }), true;
     }
     if (!qr.is_active || qr.finalized_session_id || nowMs > new Date(String(qr.expires_at)).getTime()) {
       return sendJson(res, 410, { error: "This live attendance session has already closed or expired." }), true;
@@ -8955,8 +9066,8 @@ async function handlePresenceRoute(subPath, req, res) {
     if (!qr || qr.session_mode !== "presence_guard") {
       return sendJson(res, 404, { error: "Live attendance session not found." }), true;
     }
-    if (qr.division_id !== student.division_id || qr.batch_id && qr.batch_id !== student.batch_id) {
-      return sendJson(res, 403, { error: "You are not enrolled in this class division or practical batch." }), true;
+    if (!await isStudentEligibleForToken(db, student, qr)) {
+      return sendJson(res, 403, { error: "You are not enrolled in this subject, division, or practical batch." }), true;
     }
     if (!qr.is_active || qr.finalized_session_id || nowMs > new Date(String(qr.expires_at)).getTime()) {
       return sendJson(res, 410, { error: "Live attendance session has ended or expired.", code: "SESSION_EXPIRED" }), true;

@@ -344,17 +344,57 @@ export async function invalidateLiveSessionDivisionCache(divisionId: string): Pr
   await redisDeleteKeys([activeDivisionCacheKey(divisionId)]);
 }
 
+export async function broadcastDivisionSessionSignal(params: {
+  divisionId: string;
+  event: 'started' | 'extended' | 'ended' | 'finalized';
+  sessionId: string;
+}): Promise<void> {
+  try {
+    const { supabaseUrl, supabaseSecretKey } = getServerConfig();
+    if (!supabaseUrl || !supabaseSecretKey || !params.divisionId) return;
+    await fetch(`${supabaseUrl.replace(/\/$/, '')}/realtime/v1/api/broadcast`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: supabaseSecretKey,
+        Authorization: `Bearer ${supabaseSecretKey}`,
+      },
+      body: JSON.stringify({
+        messages: [
+          {
+            topic: `pg-division-${params.divisionId}`,
+            event: 'session_update',
+            payload: {
+              divisionId: params.divisionId,
+              sessionId: params.sessionId,
+              action: params.event,
+              sentAtMs: Date.now(),
+            },
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(800),
+    });
+  } catch {
+    // Non-blocking best-effort wakeup; foreground adaptive polling handles recovery cleanly
+  }
+}
+
 export async function getCachedActiveLiveSessionsByDivision<T>(
   divisionId: string,
-  fetcher: () => Promise<T>
+  fetcher: () => Promise<T>,
+  options?: { forceRefresh?: boolean }
 ): Promise<{ data: T; cacheHit: boolean }> {
   const key = activeDivisionCacheKey(divisionId);
-  const hit = await redisGetJson<T>(key);
-  if (hit !== null) {
-    return { data: hit, cacheHit: true };
+  if (!options?.forceRefresh) {
+    const hit = await redisGetJson<T>(key);
+    if (hit !== null) {
+      return { data: hit, cacheHit: true };
+    }
   }
   const fresh = await fetcher();
-  await redisSetJson(key, fresh, 20);
+  const ttlSeconds = Array.isArray(fresh) && fresh.length === 0 ? 3 : 5;
+  await redisSetJson(key, fresh, ttlSeconds);
   return { data: fresh, cacheHit: false };
 }
 
