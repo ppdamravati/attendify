@@ -13,11 +13,11 @@
 | 1 | Verified DB backups & migration `022` compatibility | **PASSED** | `pg_dump` `.dump` (`793,187` bytes) & `.sql` (`819,646` bytes) SHA-256 reconfirmed; `022` verified backward-compatible with `main` backend. |
 | 2 | Transactional migration `022` & schema/RLS verification | **PASSED (Applied)** | Authorized transactional `BEGIN; ... COMMIT;` succeeded on `DATABASE_URL`; RLS enabled, `service_role` granted, `anon`/`authenticated` denied, all `95` profiles & existing rows preserved. |
 | 3 | Preview access without APK bypass secrets | **RESOLVED (WAF IP-Restricted)** | Published Vercel WAF rule `Restrict Preview Hosts to Authorized Tester IP` (`rule_restrict_preview_hosts_to_authorized_tester_ip_LW5QxS`) allowing only `43.242.208.252` on non-Production hosts, paired with temporary `ssoProtection: false`. No bypass secret in APK (`hasVercelBypassHeaderInApk: false`); `app-debug.apk` on OnePlus `CPH2793` gets `200 OK` with `Access-Control-Allow-Origin: https://localhost`. |
-| 4 | Cloudflare Turnstile hostname compatibility | **PARTIAL (Cloudflare Dashboard)** | Server admits `VERCEL_URL` / `VERCEL_BRANCH_URL` / `APP_URL` and blocks `localhost`; CSP allows `challenges.cloudflare.com`. Exact hostname `attendify-nw0nf2rj9-ppdamravati-8475.vercel.app` must be confirmed in Cloudflare Turnstile Widget Hostname Management. |
+| 4 | Cloudflare Turnstile hostname compatibility | **BLOCKED (`Error 110200`)** | Verified widget key `0x4AAAAAAGytjdR0mk7dDes4` loads cleanly on Production (`attendify-olive-eta.vercel.app`), whereas `attendify-nw0nf2rj9-ppdamravati-8475.vercel.app/auth/native-bridge` still returns HTTP `400` + `[Cloudflare Turnstile] Error: 110200` in Chrome. |
 | 5 | Physical phone Custom Tabs PKCE, OTP, MFA, rotation & logout | **READY FOR INTERACTIVE TAP QA** | Deep link `com.attendify.app://auth/callback` (`MainActivity`), Chrome Custom Tabs (`IntentDispatcher`), and clean Preview `/api/health` (`0` CORS errors in Logcat) verified on OnePlus `CPH2793` (Android 16); interactive sign-in & permissions require user interaction on phone screen. |
 | 6 | Physical phone ML Kit 5-second rotating QR scan | **PENDING INTERACTIVE QA** | `CAMERA` permission declared (`granted=false`, prompts at runtime); awaiting live scan on connected phone. |
 | 7 | Physical phone GPS, geofence & mock-location check | **PENDING INTERACTIVE QA** | `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION` declared (`granted=false`, prompts at runtime); awaiting live campus boundary & mock-location test. |
-| 8 | Physical phone Android Keystore challenge-response | **PENDING INTERACTIVE QA** | Awaits authenticated enrollment against Preview backend after Step B. |
+| 8 | Physical phone Android Keystore challenge-response | **HARDWARE VERIFIED / ENROLLMENT PENDING** | Via WebView DevTools on OnePlus `CPH2793`: P-256 ECDSA `signChallenge()` (`securityLevel: TRUSTED_ENVIRONMENT`, `hardwareBacked: true`, key `aks1_b6d9ef82e137eeb34ee98967b1794167`) and AES-256-GCM encrypted vault round-trip succeeded on real phone hardware; server enrollment awaits Turnstile + login. |
 | 9 | Physical phone FCM registration (`android_native`) & push test | **INITIALIZED / PENDING TOKEN** | `google-services.json` (`attendify-8b77b`, `com.attendify.app`) compiled; OnePlus Logcat confirmed `FirebaseApp initialization successful`; `POST_NOTIFICATIONS` awaits runtime grant + live token upload (`DISABLE_FCM_PUSH=true` stays set in Production). |
 | 10 | Preserve existing Website, PWA & DB functionality | **PASSED (Post-022)** | Post-migration checks on `https://attendify-olive-eta.vercel.app`: `/api/health` (`200`), `/api/auth/session` (`200`), `/manifest.webmanifest` (`200`), `/login` (`200`); `0` rows modified. |
 | 11 | Automated regression tests, lint & security audit | **PASSED** | `npm audit --omit=dev` -> `0` vulns; `npm run lint` -> `0` errors; `npm test` -> `15/15` files, `88/88` tests passed; `0` leaked secrets in APK. |
@@ -68,11 +68,13 @@ Inspected `main:server/services/sessions.ts`, `main:server/services/trustedDevic
   - `GET /manifest.webmanifest` -> `200 OK`
   - `GET /login` -> `200 OK` with full CSP headers
 - **Debug APK Verified Build:** `c:\Attendance\android\app\build\outputs\apk\debug\app-debug.apk`
-  - Size: `31,023,402` bytes (`29.59 MB`)
-  - SHA-256: `7E1E604B179B0B4B6E1E7DF59F1081A961761B4ECDDB43DE0566B299BC551595`
-  - Baked API origin (`index-D6Q5DHh2.js`): `https://attendify-nw0nf2rj9-ppdamravati-8475.vercel.app`
+  - Size: `31,236,106` bytes (`29.79 MB`)
+  - SHA-256: `A7BFCC03BF0AFC02DD0E07108FAB5A2B31EE2300F875D8E1CD26B2191C82AC13`
+  - Baked API origin: `https://attendify-nw0nf2rj9-ppdamravati-8475.vercel.app`
+  - Phone WebView DevTools (`OnePlus CPH2793`, `363x792` CSS px): `hasServiceWorkerTarget: false` (`sw.js` disabled inside APK), `overflowX: 0`, `headerPaddingTop: 41px` (`safeArea.top`), `safeArea.bottom: 16px`, `domContentLoadedMs: 268`, `/login` clean without duplicate registration link
+  - Real Device Keystore TEE & Vault (`AttendifySecurity`): `hardwareBacked: true`, `securityLevel: "TRUSTED_ENVIRONMENT"`, P-256 ECDSA `signChallenge` (`96`-char Base64 signature) and AES-256-GCM `storeSecureRefresh` / `getSecureRefresh` / `clearSecureRefresh` verified on `CPH2793`
   - Secret scan: `0` leaked `.env` secrets, `hasVercelBypassHeaderInApk: false`, `CapacitorCookies=false`, `CapacitorHttp=false`
-  - Firebase integration: `android/app/google-services.json` (`677` bytes, `attendify-8b77b`, `com.attendify.app`) processed by `:app:processDebugGoogleServices`
+  - Firebase integration: `android/app/google-services.json` (`677` bytes, `attendify-8b77b`, `com.attendify.app`) processed by `:app:processDebugGoogleServices` (`PushNotifications.checkPermissions()` -> `receive: prompt`)
 - **Automated Regression & Audit Results (Observed After Final Code Edits):**
   - `npm audit --omit=dev`: `0` production dependency vulnerabilities
   - `npm run lint`: `0` errors (`10` pre-existing `react-refresh` warnings)
