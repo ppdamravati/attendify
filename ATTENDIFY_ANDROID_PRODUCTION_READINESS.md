@@ -1,8 +1,8 @@
 # Attendify Android App — Final Production Readiness Report
 
 **Date:** 2026-12-17  
-**Git Branch:** `android-development` (commit `1728966` prior to this report; `main` and Production `https://attendify-olive-eta.vercel.app` untouched)  
-**Overall Release Decision:** **NO-GO for Production Promotion** until the authorization, Preview/Turnstile access, and physical Android phone verification gates below pass.
+**Git Branch:** `android-development` (`main` and Production `https://attendify-olive-eta.vercel.app` remain untouched for backend code)  
+**Overall Release Decision:** **NO-GO for Production Promotion** — Migration `022` is applied and verified, and `app-debug.apk` is installed on the attached OnePlus Android 16 phone, while Preview SSO / Turnstile access and live interactive phone QA remain pending manual authorization/interaction.
 
 ---
 
@@ -10,18 +10,18 @@
 
 | # | Requirement | Status | Evidence / Blocker |
 |---|-------------|--------|--------------------|
-| 1 | Verified DB backups & migration `022` compatibility | **PASSED** | `pg_dump` `.dump` (`793,187` bytes) & `.sql` (`819,646` bytes) verified; `022` is strictly additive and compatible with live `main` backend. |
-| 2 | Isolated staging or approval for migration `022` | **BLOCKED (Approval Needed)** | `.env` contains only shared `DATABASE_URL` / `SUPABASE_URL` (no isolated staging DB). Live check confirms `022` objects are not yet applied (`has_native_auth_codes=false`). Requires explicit user authorization before applying. |
-| 3 | Preview access without APK bypass secrets | **ACTION REQUIRED (Dashboard)** | Protected Preview `https://attendify-nw0nf2rj9-ppdamravati-8475.vercel.app` enforces `vercel_authentication`, redirecting unauthenticated WebView requests to Vercel SSO login. Bypass secrets are excluded from APK (`hasVercelBypassHeaderInApk: false`). |
-| 4 | Cloudflare Turnstile hostname compatibility | **PARTIAL (Dashboard Check)** | Server `verifyTurnstileServer()` allows `VERCEL_URL` / `VERCEL_BRANCH_URL` / `APP_URL` and blocks `localhost` on Vercel (`VERCEL=1`). CSP allows `challenges.cloudflare.com`. Exact hostname `attendify-nw0nf2rj9-ppdamravati-8475.vercel.app` must be confirmed in Cloudflare Turnstile Widget Hostname Management. |
-| 5 | Physical phone Custom Tabs PKCE, OTP, MFA, rotation & logout | **NOT EXECUTED** | `adb devices -l` returned `0` connected Android devices. |
-| 6 | Physical phone ML Kit 5-second rotating QR scan | **NOT EXECUTED** | No physical Android device attached. |
-| 7 | Physical phone GPS, geofence & mock-location check | **NOT EXECUTED** | No physical Android device attached. |
-| 8 | Physical phone Android Keystore challenge-response | **NOT EXECUTED** | No physical Android device attached. |
-| 9 | Physical phone FCM registration (`android_native`) & push test | **NOT EXECUTED** | `google-services.json` (`attendify-8b77b`, `com.attendify.app`) compiled into APK via `:app:processDebugGoogleServices`; device token + delivery pending real phone test (`DISABLE_FCM_PUSH=true` remains active in Production). |
-| 10 | Preserve existing Website, PWA & DB functionality | **PASSED** | `https://attendify-olive-eta.vercel.app/api/health` (`200`), `/manifest.webmanifest` (`200`), `/login` (`200`, strict CSP); live DB preserves `95` profiles and existing rows untouched. |
+| 1 | Verified DB backups & migration `022` compatibility | **PASSED** | `pg_dump` `.dump` (`793,187` bytes) & `.sql` (`819,646` bytes) SHA-256 reconfirmed; `022` verified backward-compatible with `main` backend. |
+| 2 | Transactional migration `022` & schema/RLS verification | **PASSED (Applied)** | Authorized transactional `BEGIN; ... COMMIT;` succeeded on `DATABASE_URL`; RLS enabled, `service_role` granted, `anon`/`authenticated` denied, all `95` profiles & existing rows preserved. |
+| 3 | Preview access without APK bypass secrets | **BLOCKED (Vercel Dashboard)** | Vercel `ssoProtection` (`all_except_custom_domains`) intercepts `https://attendify-nw0nf2rj9-ppdamravati-8475.vercel.app/api/*` on physical phone WebView (`No 'Access-Control-Allow-Origin'` in Logcat). Bypass secret intentionally omitted from APK. |
+| 4 | Cloudflare Turnstile hostname compatibility | **PARTIAL (Cloudflare Dashboard)** | Server admits `VERCEL_URL` / `VERCEL_BRANCH_URL` / `APP_URL` and blocks `localhost`; CSP allows `challenges.cloudflare.com`. Exact hostname `attendify-nw0nf2rj9-ppdamravati-8475.vercel.app` must be confirmed in Cloudflare Turnstile Widget Hostname Management. |
+| 5 | Physical phone Custom Tabs PKCE, OTP, MFA, rotation & logout | **READY FOR MANUAL QA** | Deep link `com.attendify.app://auth/callback` (`MainActivity`) and Chrome Custom Tabs (`IntentDispatcher`) verified on OnePlus `CPH2793` (Android 16); live sign-in blocked by Preview SSO above until Step B. |
+| 6 | Physical phone ML Kit 5-second rotating QR scan | **PENDING INTERACTIVE QA** | `CAMERA` permission declared (`granted=false`, prompts at runtime); awaiting live scan on connected phone. |
+| 7 | Physical phone GPS, geofence & mock-location check | **PENDING INTERACTIVE QA** | `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION` declared (`granted=false`, prompts at runtime); awaiting live campus boundary & mock-location test. |
+| 8 | Physical phone Android Keystore challenge-response | **PENDING INTERACTIVE QA** | Awaits authenticated enrollment against Preview backend after Step B. |
+| 9 | Physical phone FCM registration (`android_native`) & push test | **INITIALIZED / PENDING TOKEN** | `google-services.json` (`attendify-8b77b`, `com.attendify.app`) compiled; OnePlus Logcat confirmed `FirebaseApp initialization successful`; `POST_NOTIFICATIONS` awaits runtime grant + live token upload (`DISABLE_FCM_PUSH=true` stays set in Production). |
+| 10 | Preserve existing Website, PWA & DB functionality | **PASSED (Post-022)** | Post-migration checks on `https://attendify-olive-eta.vercel.app`: `/api/health` (`200`), `/api/auth/session` (`200`), `/manifest.webmanifest` (`200`), `/login` (`200`); `0` rows modified. |
 | 11 | Automated regression tests, lint & security audit | **PASSED** | `npm audit --omit=dev` -> `0` vulns; `npm run lint` -> `0` errors; `npm test` -> `15/15` files, `88/88` tests passed; `0` leaked secrets in APK. |
-| 12 | Production promotion & signed release APK | **PENDING APPROVAL** | Awaits Gates 2–9 above plus release `.jks` keystore configuration in `android/app/build.gradle`. |
+| 12 | Production promotion & signed release APK | **PENDING APPROVAL** | Held per instruction until Gates 3–9 pass on physical hardware and release signing keystore is configured. |
 
 ---
 
@@ -33,13 +33,14 @@
 - `backups/supabase-pre-022-android-2026-12-17.sql`: `819,646` bytes (`101` `CREATE TABLE` statements)  
   SHA-256: `ADA6035D38DD1CCFCEB95247A90B77D2E4D1516113657B0334263E4338163E6A`
 
-### Live Database Inspection (Read-Only)
-- `public.native_auth_codes`: `false` (pending `022`)
-- `public.native_refresh_tokens`: `false` (pending `022`)
-- `public.auth_sessions.auth_channel`: `false` (pending `022`)
-- `public.trusted_devices.keystore_key_id` & `device_public_key_spki`: `false` (pending `022`)
-- `public.push_device_tokens_platform_check`: currently `CHECK ((platform = ANY (ARRAY['web'::text, 'android_pwa'::text, 'ios_pwa'::text, 'desktop_pwa'::text])))` (missing `'android_native'` until `022` is applied)
-- Existing data preserved untouched: `95` profiles, `14` active auth sessions, `0` attendance sessions altered.
+### Live Database Verification (Post-Migration `022` — Committed Transactionally)
+- `MIGRATION_022_COMMITTED=true` inside `BEGIN; ... COMMIT;`
+- `public.native_auth_codes`: created (`14` columns, RLS `true`, `idx_native_auth_codes_user_expires`, `service_role` allowed, `anon`/`authenticated` denied)
+- `public.native_refresh_tokens`: created (`16` columns, RLS `true`, `idx_native_refresh_family` & `idx_native_refresh_user_active`, `service_role` allowed)
+- `public.auth_sessions.auth_channel`: added with `auth_sessions_channel_chk` (`'web_cookie'` / `'native_bearer'`)
+- `public.trusted_devices`: added `device_platform`, `keystore_key_id`, `device_public_key_spki`, `hardware_backed`, `security_level`, `key_bound_at`, constraint `trusted_devices_platform_chk`, partial unique index `idx_trusted_devices_active_keystore_key`
+- `public.push_device_tokens`: constraint `push_device_tokens_platform_check` expanded to `'web'`, `'android_pwa'`, `'ios_pwa'`, `'desktop_pwa'`, `'android_native'`
+- Existing row counts unchanged before/after migration: `profiles: 95`, `students: 1`, `teachers: 1`, `auth_sessions: 48`, `trusted_devices: 9`, `attendance_sessions: 0`, `attendance_records: 0`, `push_device_tokens: 0`.
 
 ### Compatibility Review vs. Deployed `main` Production Backend (`https://attendify-olive-eta.vercel.app`)
 Inspected `main:server/services/sessions.ts`, `main:server/services/trustedDevices.ts`, and `supabase/migrations/022_android_native_security.sql`:
