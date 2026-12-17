@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { WifiOff, Download, DatabaseZap, RefreshCw, Share, X } from 'lucide-react';
 import { useConnectivity } from '../../contexts/ConnectivityContext';
+import { isNativeApp } from '../../lib/native';
 import { Modal } from './Modal';
 
 interface BeforeInstallPromptEvent extends Event {
@@ -9,11 +10,16 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 export function usePwaInstall() {
+  const nativeApp = isNativeApp();
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState(false);
+  const [isInstalled, setIsInstalled] = useState(nativeApp);
   const [isIosSafari, setIsIosSafari] = useState(false);
 
   useEffect(() => {
+    if (nativeApp) {
+      setIsInstalled(true);
+      return;
+    }
     const ua = window.navigator.userAgent;
     const isIos = /iPad|iPhone|iPod/.test(ua);
     const isSafari = /Safari/.test(ua) && !/CriOS|FxiOS|EdgiOS/.test(ua);
@@ -39,10 +45,10 @@ export function usePwaInstall() {
       window.removeEventListener('beforeinstallprompt', onBeforeInstall);
       window.removeEventListener('appinstalled', onAppInstalled);
     };
-  }, []);
+  }, [nativeApp]);
 
   const triggerInstall = async () => {
-    if (!installPrompt) return false;
+    if (nativeApp || !installPrompt) return false;
     await installPrompt.prompt();
     const { outcome } = await installPrompt.userChoice;
     if (outcome === 'accepted') {
@@ -53,10 +59,10 @@ export function usePwaInstall() {
   };
 
   return {
-    canInstall: (Boolean(installPrompt) || isIosSafari) && !isInstalled,
-    hasNativePrompt: Boolean(installPrompt),
-    isIosSafari,
-    isInstalled,
+    canInstall: !nativeApp && (Boolean(installPrompt) || isIosSafari) && !isInstalled,
+    hasNativePrompt: !nativeApp && Boolean(installPrompt),
+    isIosSafari: !nativeApp && isIosSafari,
+    isInstalled: nativeApp || isInstalled,
     triggerInstall,
   };
 }
@@ -88,7 +94,7 @@ export function ConnectivityBanner() {
   };
 
   useEffect(() => {
-    if (!('serviceWorker' in navigator)) return;
+    if (isNativeApp() || !('serviceWorker' in navigator)) return;
     navigator.serviceWorker.ready
       .then((reg) => {
         reg.addEventListener('updatefound', () => {
@@ -104,7 +110,7 @@ export function ConnectivityBanner() {
       .catch(() => {});
   }, []);
 
-  const showInstallBanner = canInstall && !installDismissed;
+  const showInstallBanner = !isNativeApp() && canInstall && !installDismissed;
 
   if (isOnline && isConfigured && isDatabaseReachable && !showInstallBanner && !updateReady) {
     return null;

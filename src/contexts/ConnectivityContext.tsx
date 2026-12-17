@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { isSupabaseConfigured } from '../lib/supabase';
+import { resolveApiUrl, subscribeNativeNetwork } from '../lib/native';
 
 interface ConnectivityContextValue {
   isOnline: boolean;
@@ -24,7 +25,7 @@ export function ConnectivityProvider({ children }: { children: React.ReactNode }
       return false;
     }
     try {
-      const res = await fetch('/api/health', { method: 'GET', cache: 'no-store' });
+      const res = await fetch(resolveApiUrl('/api/health'), { method: 'GET', cache: 'no-store' });
       let ok = res.ok;
       if (res.ok) {
         const json = (await res.json()) as { config?: { supabaseConfigured?: boolean } };
@@ -53,6 +54,13 @@ export function ConnectivityProvider({ children }: { children: React.ReactNode }
 
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
+    const unsubscribeNative = subscribeNativeNetwork((connected) => {
+      if (connected) {
+        onOnline();
+      } else {
+        onOffline();
+      }
+    });
 
     if (isSupabaseConfigured && navigator.onLine) {
       void verifyConnection();
@@ -61,6 +69,7 @@ export function ConnectivityProvider({ children }: { children: React.ReactNode }
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      unsubscribeNative();
     };
   }, []);
 

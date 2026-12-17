@@ -1,3 +1,5 @@
+import { isNativeAndroid, resolveApiUrl } from '../lib/native';
+
 let inMemoryCsrfToken: string | null = null;
 let authRequestEpoch = 0;
 
@@ -89,12 +91,16 @@ async function executeApiFetch<T>(
   if (inMemoryCsrfToken && method !== 'GET') {
     headers['X-Attendify-CSRF'] = inMemoryCsrfToken;
   }
+  if (isNativeAndroid()) {
+    headers['X-Attendify-Client'] = 'android-capacitor';
+  }
 
+  const requestUrl = resolveApiUrl(urlPath);
   const isEpochStale = (): boolean =>
     (typeof expectedEpoch === 'number' && expectedEpoch !== authRequestEpoch) || Boolean(entryRef?.invalidated);
 
   try {
-    const response = await fetch(urlPath, {
+    const response = await fetch(requestUrl, {
       method,
       headers,
       credentials: 'include',

@@ -725,6 +725,45 @@ async function flushBackgroundTasks(options) {
 }
 var SESSION_COOKIE_NAME = "attendify_sid";
 var TRUSTED_DEVICE_COOKIE_NAME = "attendify_td";
+var CAPACITOR_NATIVE_ORIGINS = /* @__PURE__ */ new Set([
+  "https://localhost",
+  "http://localhost",
+  "capacitor://localhost"
+]);
+function getAllowedCorsOrigin(req) {
+  const rawOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  if (!rawOrigin) return null;
+  if (CAPACITOR_NATIVE_ORIGINS.has(rawOrigin)) {
+    return rawOrigin;
+  }
+  const cfg = getServerConfig();
+  if (cfg.appUrl) {
+    try {
+      if (new URL(cfg.appUrl).origin === rawOrigin) {
+        return rawOrigin;
+      }
+    } catch {
+    }
+  }
+  return null;
+}
+function applyCorsHeaders(req, res) {
+  const allowedOrigin = getAllowedCorsOrigin(req);
+  if (!allowedOrigin) return false;
+  res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
+  res.setHeader("Access-Control-Allow-Credentials", "true");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+  res.setHeader(
+    "Access-Control-Allow-Headers",
+    "Content-Type, Accept, X-Attendify-CSRF, X-Request-Id, X-Attendify-Client"
+  );
+  res.setHeader("Vary", "Origin");
+  return true;
+}
+function isCapacitorOriginRequest(req) {
+  const rawOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  return CAPACITOR_NATIVE_ORIGINS.has(rawOrigin);
+}
 var HttpError = class extends Error {
   status;
   constructor(status, message) {
@@ -810,12 +849,13 @@ function appendSetCookieHeader(res, cookieValue) {
   res.setHeader("Set-Cookie", filtered);
 }
 function buildSessionCookie(rawToken, maxAgeSeconds, req) {
-  const isProd = process.env.NODE_ENV === "production" || req.headers["x-forwarded-proto"] === "https" || Boolean(req.socket?.encrypted);
+  const isNativeOrigin = isCapacitorOriginRequest(req);
+  const isProd = isNativeOrigin || process.env.NODE_ENV === "production" || req.headers["x-forwarded-proto"] === "https" || Boolean(req.socket?.encrypted);
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
     "HttpOnly",
     "Path=/",
-    "SameSite=Lax"
+    isNativeOrigin ? "SameSite=None" : "SameSite=Lax"
   ];
   if (maxAgeSeconds !== null) {
     parts.push(`Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`);
@@ -826,12 +866,13 @@ function buildSessionCookie(rawToken, maxAgeSeconds, req) {
   return parts.join("; ");
 }
 function buildTrustedDeviceCookie(rawToken, maxAgeSeconds, req) {
-  const isProd = process.env.NODE_ENV === "production" || req.headers["x-forwarded-proto"] === "https" || Boolean(req.socket?.encrypted);
+  const isNativeOrigin = isCapacitorOriginRequest(req);
+  const isProd = isNativeOrigin || process.env.NODE_ENV === "production" || req.headers["x-forwarded-proto"] === "https" || Boolean(req.socket?.encrypted);
   const parts = [
     `${TRUSTED_DEVICE_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
     "HttpOnly",
     "Path=/",
-    "SameSite=Lax",
+    isNativeOrigin ? "SameSite=None" : "SameSite=Lax",
     `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`
   ];
   if (isProd) {
@@ -9332,6 +9373,12 @@ async function dispatchApiRequest(rawUrl, req, res) {
   const urlObj = new URL(rawUrl || "/", "http://localhost");
   const pathOnly = urlObj.pathname.replace(/^\/api/, "") || "/";
   const startedAt = performance.now();
+  const corsAllowed = applyCorsHeaders(req, res);
+  if (req.method === "OPTIONS") {
+    res.statusCode = corsAllowed ? 204 : 403;
+    res.end();
+    return;
+  }
   const correlationId = typeof req.headers["x-request-id"] === "string" && req.headers["x-request-id"].trim() ? req.headers["x-request-id"].trim().slice(0, 64) : crypto9.randomUUID();
   const originalEnd = res.end.bind(res);
   res.end = ((...args) => {

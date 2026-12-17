@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { HttpError, sendJson } from './lib/http';
+import { applyCorsHeaders, HttpError, sendJson } from './lib/http';
 import { getServerConfig, getServerDb } from './lib/env';
 import { getApiPerformanceSummary, recordApiTiming } from './lib/perf';
 import { pingRedisHealth } from './lib/redis';
@@ -23,6 +23,13 @@ export async function dispatchApiRequest(
   const urlObj = new URL(rawUrl || '/', 'http://localhost');
   const pathOnly = urlObj.pathname.replace(/^\/api/, '') || '/';
   const startedAt = performance.now();
+
+  const corsAllowed = applyCorsHeaders(req, res);
+  if (req.method === 'OPTIONS') {
+    res.statusCode = corsAllowed ? 204 : 403;
+    res.end();
+    return;
+  }
   const correlationId =
     typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()
       ? req.headers['x-request-id'].trim().slice(0, 64)

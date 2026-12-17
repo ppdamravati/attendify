@@ -150,7 +150,7 @@ export function LandingPage() {
       <ConnectivityBanner />
 
       {/* Sticky Responsive Header */}
-      <header className="sticky top-0 z-30 bg-white/90 dark:bg-[#09090B]/90 backdrop-blur border-b border-[#E2E8F0] dark:border-[#3F3F46]">
+      <header className="pt-safe sticky top-0 z-30 bg-white/90 dark:bg-[#09090B]/90 backdrop-blur border-b border-[#E2E8F0] dark:border-[#3F3F46]">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
           <Link to="/" aria-label="Attendify Home">
             <BrandLogo showTagline />

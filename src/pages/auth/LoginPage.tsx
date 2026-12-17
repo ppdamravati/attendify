@@ -130,7 +130,7 @@ export function LoginPage() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-[#09090B]">
+    <div className="min-h-screen pt-safe pb-safe flex flex-col bg-[#F8FAFC] dark:bg-[#09090B]">
       <ConnectivityBanner />
 
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-2">
