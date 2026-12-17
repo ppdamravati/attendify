@@ -25,6 +25,9 @@ import { useToast } from '../../contexts/ToastContext';
 const LazyPresenceGuardScannerModal = lazy(() =>
   import('./PresenceGuardScannerModal').then((m) => ({ default: m.PresenceGuardScannerModal }))
 );
+const LazyStudentPresenceMap = lazy(() =>
+  import('./StudentPresenceMap').then((m) => ({ default: m.StudentPresenceMap }))
+);
 
 interface ActivePresenceSession {
   id: string;
@@ -46,6 +49,8 @@ interface CampusPolicyInfo {
   enablePresenceGuard: boolean;
   campusName: string;
   geofencingEnabled: boolean;
+  campusLatitude?: number | null;
+  campusLongitude?: number | null;
   radiusMeters: number;
   maxAccuracyMeters: number;
   rotationSeconds: number;
@@ -518,6 +523,37 @@ export function PresenceGuardLiveCard({
     );
   };
 
+  const handleLocatePreview = () => {
+    if (!navigator.geolocation) {
+      setGps({ status: 'error', code: 'UNAVAILABLE', message: 'Geolocation is unsupported on this device/browser.' });
+      return;
+    }
+    setGps({ status: 'acquiring' });
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setGps({
+          status: 'ready',
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          accuracyMeters: Math.round(pos.coords.accuracy || 999),
+        });
+      },
+      (geoErr) => {
+        const code =
+          geoErr.code === 1 ? 'PERMISSION_DENIED' : geoErr.code === 3 ? 'TIMEOUT' : 'UNAVAILABLE';
+        setGps({
+          status: 'error',
+          code,
+          message:
+            code === 'PERMISSION_DENIED'
+              ? 'Location permission was denied. Enable browser location access or request Teacher-Assisted Verification below.'
+              : 'Unable to lock accurate campus GPS signal. Move near a window and retry.',
+        });
+      },
+      { enableHighAccuracy: true, timeout: 12_000, maximumAge: 0 }
+    );
+  };
+
   const handleSubmitAssistRequest = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeSession) return;
@@ -855,6 +891,34 @@ export function PresenceGuardLiveCard({
               </div>
             </div>
           )}
+
+          {/* Interactive Live Campus Boundary + Student Position Map during active geofenced attendance */}
+          {campusPolicy?.geofencingEnabled &&
+            typeof campusPolicy.campusLatitude === 'number' &&
+            typeof campusPolicy.campusLongitude === 'number' && (
+              <Suspense
+                fallback={
+                  <div className="h-48 rounded-xl border border-[#E2E8F0] dark:border-[#3F3F46] bg-slate-100 dark:bg-zinc-900 animate-pulse flex items-center justify-center text-xs text-[#64748B]">
+                    Loading campus geofence map...
+                  </div>
+                }
+              >
+                <LazyStudentPresenceMap
+                  campusName={campusPolicy.campusName}
+                  campusLatitude={campusPolicy.campusLatitude}
+                  campusLongitude={campusPolicy.campusLongitude}
+                  radiusMeters={campusPolicy.radiusMeters}
+                  maxAccuracyMeters={campusPolicy.maxAccuracyMeters}
+                  studentLocation={
+                    gps.status === 'ready'
+                      ? { lat: gps.lat, lng: gps.lng, accuracyMeters: gps.accuracyMeters }
+                      : null
+                  }
+                  locating={gps.status === 'acquiring'}
+                  onLocateMe={handleLocatePreview}
+                />
+              </Suspense>
+            )}
 
           {scanBanner && (
             <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-200 flex items-center gap-2">

@@ -205,6 +205,8 @@ async function mockAuthenticatedRole(page: Page, role: 'student' | 'teacher' | '
           enablePresenceGuard: true,
           campusName: 'HVPM Main Campus',
           geofencingEnabled: true,
+          campusLatitude: 20.9374,
+          campusLongitude: 77.7796,
           radiusMeters: 100,
           maxAccuracyMeters: 100,
           rotationSeconds: 5,
@@ -946,12 +948,20 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
 
   test('PresenceGuard Live student dashboard card, countdown, device badge, and Admin Campus Security UI render cleanly', async ({ page }) => {
     const diag = attachDiagnostics(page);
+    const transparentPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+      'base64'
+    );
+    await page.route('**/*tile.openstreetmap.org/**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'image/png', body: transparentPng });
+    });
     await mockAuthenticatedRole(page, 'student');
 
     await page.goto('/student/dashboard');
     await expect(page.getByText(/Attendify PresenceGuard Live/i)).toBeVisible();
     await expect(page.getByText(/Approved Attendance Device Verified/i)).toBeVisible();
     await expect(page.getByText(/Campus Geofence: HVPM Main Campus \(100m radius/i)).toBeVisible();
+    await expect(page.getByTestId('student-presence-map')).toBeVisible({ timeout: 10_000 });
     await expect(page.getByRole('button', { name: /Verify Campus & Scan QR|Scan QR & Check In/i })).toBeVisible();
 
     await page.unrouteAll();
@@ -1250,6 +1260,17 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
         });
       }, qrImgDataUrl);
 
+      await studentPage.route('**/*tile.openstreetmap.org/**', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'image/png',
+          body: Buffer.from(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+            'base64'
+          ),
+        });
+      });
+
       await mockAuthenticatedRole(teacherPage, 'teacher');
       await mockAuthenticatedRole(studentPage, 'student');
 
@@ -1282,6 +1303,8 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
               enablePresenceGuard: true,
               campusName: 'Main Campus',
               geofencingEnabled: true,
+              campusLatitude: 20.9374,
+              campusLongitude: 77.7796,
               radiusMeters: 100,
               maxAccuracyMeters: 100,
               rotationSeconds: 5,
@@ -1400,9 +1423,12 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
       await expect(studentPage.getByText('Live attendance available')).toBeVisible({ timeout: 9_000 });
       await expect(studentPage.getByText(/BCA501 — Cloud Computing/i).first()).toBeVisible();
 
-      // 6: Manual Sync bypasses cache cleanly and shows last-synced timestamp
+      // 6: Manual Sync bypasses cache cleanly and shows last-synced timestamp + live Campus Boundary map
       await studentPage.getByRole('button', { name: /^Sync$/i }).click();
       await expect(studentPage.getByText(/Last synced:/i)).toBeVisible();
+      await expect(studentPage.getByTestId('student-presence-map')).toBeVisible({ timeout: 10_000 });
+      await studentPage.getByRole('button', { name: /Show Where I Am/i }).click();
+      await expect(studentPage.getByText(/Inside Main Campus zone/i)).toBeVisible();
       expect(syncRequests.some((u) => u.includes('sync=1'))).toBe(true);
 
       // 7-10: Student verifies location -> opens camera -> decodes QR -> commits exactly once

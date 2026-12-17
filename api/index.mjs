@@ -8309,10 +8309,16 @@ async function isStudentEligibleForToken(db, student, token) {
 }
 function getSafeStudentPolicy(snapshot) {
   const snap = snapshot ?? {};
+  const rawLat = snap.latitude ?? snap.campus_latitude;
+  const rawLng = snap.longitude ?? snap.campus_longitude;
+  const campusLatitude = typeof rawLat === "number" && Number.isFinite(rawLat) ? rawLat : null;
+  const campusLongitude = typeof rawLng === "number" && Number.isFinite(rawLng) ? rawLng : null;
   return {
     enablePresenceGuard: snap.enable_presence_guard !== false,
     campusName: String(snap.campus_name || "Main Campus"),
     geofencingEnabled: Boolean(snap.geofencing_enabled),
+    campusLatitude,
+    campusLongitude,
     radiusMeters: Number(snap.radius_meters ?? snap.campus_radius_meters ?? 100),
     maxAccuracyMeters: Number(snap.max_accuracy_meters ?? snap.max_location_accuracy_meters ?? 100),
     rotationSeconds: Number(snap.rotation_seconds ?? DEFAULT_QR_ROTATION_SECONDS)
