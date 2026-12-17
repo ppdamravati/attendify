@@ -76,7 +76,7 @@
 - **Verified PostgreSQL Backups Created (`backups/` is gitignored):**
   - `backups/supabase-pre-022-android-2026-12-17.dump`: `793,187` bytes (`pg_restore --list` verified: `1,154` TOC lines)
   - `backups/supabase-pre-022-android-2026-12-17.sql`: `819,646` bytes (`101` `CREATE TABLE` statements verified)
-- **PostgreSQL Migration `022_android_native_security.sql`:** `.env` `DATABASE_URL` points to the shared Supabase PostgreSQL database (no isolated staging `DATABASE_URL` is configured). Previously verified inside a transactional `BEGIN ... ROLLBACK` dry-run without altering live schema; **awaiting explicit user authorization** before applying to the shared database.
+- **PostgreSQL Migration `022_android_native_security.sql`:** **Applied cleanly via authorized transactional `BEGIN; ... COMMIT;`** against `DATABASE_URL` (`native_auth_codes`, `native_refresh_tokens`, `auth_sessions.auth_channel`, `trusted_devices` Keystore columns + `idx_trusted_devices_active_keystore_key`, and `push_device_tokens_platform_check` including `'android_native'` verified live with RLS enabled and all `95` profiles preserved untouched).
 
 ### Protected Vercel Preview & Deployment Protection Analysis
 - **Preview Deployment:** `https://attendify-nw0nf2rj9-ppdamravati-8475.vercel.app` (`dpl_DNikccgGMVFxx6eB2jcnDP7NHsZx`, `readyState: READY`, `deploymentProtection: ["vercel_authentication"]`).
@@ -101,8 +101,8 @@
 ## 5. Production Release Recommendation & Remaining Gates
 
 **Current Release Decision: NO-GO for Production Promotion** until the following required gates are completed:
-1. **Authorize & Apply Migration `022_android_native_security.sql`:** Confirm authorization to apply `022` to the shared Supabase PostgreSQL database (after reviewing backups above).
-2. **Physical-Device Verification (`adb devices -l` returned no connected Android device):**
-   - Complete Chrome Custom Tabs PKCE sign-in, student registration, password recovery, Student trusted-device login, Brevo Email OTP, Admin TOTP MFA, session persistence, concurrent refresh, and logout revocation on a real Android phone.
+1. **Resolve Authorized Preview Access & Turnstile Hostname:** Ensure the Preview testing URL allows your authorized phone without embedding bypass secrets in the APK, and verify the exact Preview hostname is allowed in Cloudflare Turnstile.
+2. **Physical-Device Verification (OnePlus `CPH2793` connected via ADB, `app-debug.apk` installed):**
+   - Complete Chrome Custom Tabs PKCE sign-in, student registration, password recovery, Student trusted-device login, Brevo Email OTP, Admin TOTP MFA, session persistence, concurrent refresh, and logout revocation on the physical phone.
    - Verify live ML Kit CameraX 5-second rotating QR decoding, flashlight toggle, camera permission recovery, native GPS + mock-location rejection, Android Keystore hardware ECDSA binding, and FCM push receipt/deep-linking (`android_native`).
 3. **Final Production Rebuild Before Student Distribution:** Rebuild the release/signed APK without Preview `VITE_API_BASE_URL` so `getApiBaseOrigin()` targets Production (`https://attendify-olive-eta.vercel.app`) once backend promotion is approved.

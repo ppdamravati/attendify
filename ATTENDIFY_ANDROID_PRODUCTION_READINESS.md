@@ -12,9 +12,9 @@
 |---|-------------|--------|--------------------|
 | 1 | Verified DB backups & migration `022` compatibility | **PASSED** | `pg_dump` `.dump` (`793,187` bytes) & `.sql` (`819,646` bytes) SHA-256 reconfirmed; `022` verified backward-compatible with `main` backend. |
 | 2 | Transactional migration `022` & schema/RLS verification | **PASSED (Applied)** | Authorized transactional `BEGIN; ... COMMIT;` succeeded on `DATABASE_URL`; RLS enabled, `service_role` granted, `anon`/`authenticated` denied, all `95` profiles & existing rows preserved. |
-| 3 | Preview access without APK bypass secrets | **BLOCKED (Vercel Dashboard)** | Vercel `ssoProtection` (`all_except_custom_domains`) intercepts `https://attendify-nw0nf2rj9-ppdamravati-8475.vercel.app/api/*` on physical phone WebView (`No 'Access-Control-Allow-Origin'` in Logcat). Bypass secret intentionally omitted from APK. |
+| 3 | Preview access without APK bypass secrets | **RESOLVED (WAF IP-Restricted)** | Published Vercel WAF rule `Restrict Preview Hosts to Authorized Tester IP` (`rule_restrict_preview_hosts_to_authorized_tester_ip_LW5QxS`) allowing only `43.242.208.252` on non-Production hosts, paired with temporary `ssoProtection: false`. No bypass secret in APK (`hasVercelBypassHeaderInApk: false`); `app-debug.apk` on OnePlus `CPH2793` gets `200 OK` with `Access-Control-Allow-Origin: https://localhost`. |
 | 4 | Cloudflare Turnstile hostname compatibility | **PARTIAL (Cloudflare Dashboard)** | Server admits `VERCEL_URL` / `VERCEL_BRANCH_URL` / `APP_URL` and blocks `localhost`; CSP allows `challenges.cloudflare.com`. Exact hostname `attendify-nw0nf2rj9-ppdamravati-8475.vercel.app` must be confirmed in Cloudflare Turnstile Widget Hostname Management. |
-| 5 | Physical phone Custom Tabs PKCE, OTP, MFA, rotation & logout | **READY FOR MANUAL QA** | Deep link `com.attendify.app://auth/callback` (`MainActivity`) and Chrome Custom Tabs (`IntentDispatcher`) verified on OnePlus `CPH2793` (Android 16); live sign-in blocked by Preview SSO above until Step B. |
+| 5 | Physical phone Custom Tabs PKCE, OTP, MFA, rotation & logout | **READY FOR INTERACTIVE TAP QA** | Deep link `com.attendify.app://auth/callback` (`MainActivity`), Chrome Custom Tabs (`IntentDispatcher`), and clean Preview `/api/health` (`0` CORS errors in Logcat) verified on OnePlus `CPH2793` (Android 16); interactive sign-in & permissions require user interaction on phone screen. |
 | 6 | Physical phone ML Kit 5-second rotating QR scan | **PENDING INTERACTIVE QA** | `CAMERA` permission declared (`granted=false`, prompts at runtime); awaiting live scan on connected phone. |
 | 7 | Physical phone GPS, geofence & mock-location check | **PENDING INTERACTIVE QA** | `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION` declared (`granted=false`, prompts at runtime); awaiting live campus boundary & mock-location test. |
 | 8 | Physical phone Android Keystore challenge-response | **PENDING INTERACTIVE QA** | Awaits authenticated enrollment against Preview backend after Step B. |
@@ -83,17 +83,13 @@ Inspected `main:server/services/sessions.ts`, `main:server/services/trustedDevic
 
 ## 4. Exact Manual Steps Required Before Production Approval
 
-### Step A — Approve & Apply Additive Migration `022` (Required Before Live Native Login Testing)
-Because `DATABASE_URL` is shared with Production:
-1. Review `supabase/migrations/022_android_native_security.sql` and confirm backups in `backups/` are stored safely.
-2. Execute `supabase/migrations/022_android_native_security.sql` in **Supabase Dashboard -> SQL Editor** (or reply authorizing CLI execution).
-3. Verify tables `native_auth_codes`, `native_refresh_tokens`, column `auth_sessions.auth_channel`, and `push_device_tokens_platform_check` are active.
+### Step A — Applied Migration `022` Status (Completed — No Re-run Needed)
+Migration `supabase/migrations/022_android_native_security.sql` was **already committed transactionally** (`BEGIN; ... COMMIT;`) against `DATABASE_URL` and verified cleanly (`native_auth_codes`, `native_refresh_tokens`, `auth_sessions.auth_channel`, `trusted_devices` hardware key columns + `idx_trusted_devices_active_keystore_key`, `push_device_tokens_platform_check` including `'android_native'`, RLS enabled, and all existing row counts preserved). Do **not** rerun it.
 
-### Step B — Resolve Preview Access & Turnstile Hostname Safely (Without Embedding Bypass Secrets)
-Because `attendify-nw0nf2rj9-ppdamravati-8475.vercel.app` is protected by `vercel_authentication`, unauthenticated WebView API calls (`https://localhost -> https://attendify-nw0nf2rj9-ppdamravati-8475.vercel.app/api/*`) hit Vercel SSO while Chrome Custom Tabs requires an authorized Turnstile hostname:
-1. In **Cloudflare Dashboard -> Turnstile -> Hostname Management**, verify `attendify-nw0nf2rj9-ppdamravati-8475.vercel.app` is listed alongside `attendify-olive-eta.vercel.app` (never add `localhost`).
-2. In **Vercel Dashboard -> Project `attendify` -> Settings -> Deployment Protection**:
-   - Either allowlist your testing Wi-Fi public IP under **Trusted IPs** (if available on your Vercel plan) **OR** temporarily switch **Preview Protection** to **Disabled** strictly during the controlled device-testing window (keep `REDIS_KEY_NAMESPACE=preview` in Preview env and use synthetic/testing student/admin accounts only), then re-enable **Standard Protection** immediately after physical testing completes.
+### Step B — Preview Access Configured (Turnstile Hostname Check + Post-QA Rollback)
+- **Active Preview Access Configuration:** Vercel WAF custom rule `Restrict Preview Hosts to Authorized Tester IP` (`rule_restrict_preview_hosts_to_authorized_tester_ip_LW5QxS`) is live and denies all public IPs except your current testing Wi-Fi IP (`43.242.208.252`) on non-Production hosts (`403 Forbidden`), while `ssoProtection` is temporarily off and Production aliases remain open (`200 OK`).
+- **Turnstile Hostname Action:** In **Cloudflare Dashboard -> Turnstile -> Widget (`VITE_TURNSTILE_SITE_KEY`) -> Hostname Management**, confirm `attendify-nw0nf2rj9-ppdamravati-8475.vercel.app` is listed if Chrome Custom Tabs shows Turnstile error `110200` (never add `localhost`).
+- **Post-QA Lockdown (Run immediately after phone verification finishes):** Re-enable SSO protection (`npx vercel project protection enable attendify --sso`) and remove the temporary WAF IP rule (`npx vercel firewall rules remove "Restrict Preview Hosts to Authorized Tester IP" --yes && npx vercel firewall publish --yes`).
 
 ### Step C — Execute Physical Android Device Verification Checklist
 Connect a physical Android phone via USB debugging (`adb devices`) or sideload `app-debug.apk` and test:
