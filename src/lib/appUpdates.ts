@@ -82,11 +82,15 @@ export function isAndroidUpdateAvailable(
 export async function fetchLatestAndroidRelease(): Promise<AndroidReleaseInfo> {
   const fallback = getFallbackAndroidRelease();
   try {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 3000) : undefined;
     const res = await fetch(resolveApiUrl('/api/app/android-release'), {
       method: 'GET',
       headers: { Accept: 'application/json' },
       cache: 'no-store',
+      signal: controller?.signal,
     });
+    if (timer) clearTimeout(timer);
     if (!res.ok) {
       return fallback;
     }
