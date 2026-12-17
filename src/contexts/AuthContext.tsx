@@ -4,8 +4,10 @@ import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { clearPrivateQueryCache, invalidateAttendanceQueries } from '../lib/queryClient';
 import { registerFcmDeviceToken, subscribeForegroundFcmMessages, unregisterFcmDeviceToken } from '../lib/fcmClient';
 import {
+  clearActiveNativeFcmToken,
   clearNativeRefreshVault,
   consumeMatchingNativePkceCallback,
+  getActiveNativeFcmToken,
   getNativeDeviceKeyInfo,
   isNativeAndroid,
   loadNativeRefreshVault,
@@ -46,6 +48,10 @@ export function hasCompleteRoleContext(payload: {
 
 const TAB_LIFECYCLE_CHANNEL = 'attendify-tab-lifecycle';
 const LOGOUT_SYNC_STORAGE_KEY = 'attendify-logout-broadcast';
+const TAB_INSTANCE_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `tab_${Math.random().toString(36).slice(2)}`;
 
 function markCurrentTabSessionActive(): void {
   if (typeof window === 'undefined') return;
@@ -636,9 +642,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (typeof BroadcastChannel !== 'undefined') {
       try {
         channel = new BroadcastChannel(TAB_LIFECYCLE_CHANNEL);
-        channel.onmessage = (event: MessageEvent<{ type?: string }>) => {
+        channel.onmessage = (event: MessageEvent<{ type?: string; senderId?: string }>) => {
+          if (event.data?.senderId === TAB_INSTANCE_ID) return;
           if (event.data?.type === 'ping') {
-            channel?.postMessage({ type: 'pong' });
+            channel?.postMessage({ type: 'pong', senderId: TAB_INSTANCE_ID });
           } else if (event.data?.type === 'logout') {
             clearLocalAuthState();
           }
@@ -965,17 +972,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     invalidateInflightGetRequests();
     clearPrivateQueryCache();
     localStorage.setItem('attendify-manual-signout', '1');
-    try {
-      if (typeof BroadcastChannel !== 'undefined') {
-        const ch = new BroadcastChannel(TAB_LIFECYCLE_CHANNEL);
-        ch.postMessage({ type: 'logout', ts: Date.now() });
-        ch.close();
-      }
-      localStorage.setItem(LOGOUT_SYNC_STORAGE_KEY, String(Date.now()));
-    } catch {
-      // Ignore storage or channel errors during sign-out broadcast
-    }
+
+    // Revoke server credentials and push registrations BEFORE clearing in-memory tokens,
+    // Keystore vault, or broadcasting logout to tabs (prevents self-clearing mid-request).
     await unregisterFcmDeviceToken();
+    const nativeFcmToken = isNativeAndroid() ? getActiveNativeFcmToken() : null;
+    if (nativeFcmToken) {
+      await apiRequest('/api/notifications/devices/unregister', {
+        method: 'POST',
+        body: { token: nativeFcmToken },
+      }).catch(() => undefined);
+      clearActiveNativeFcmToken();
+    }
     const vaultRecord = isNativeAndroid() ? await loadNativeRefreshVault() : null;
     if (isNativeAndroid()) {
       await apiRequest('/api/auth/native/revoke', {
@@ -992,7 +1000,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (isSupabaseConfigured) {
       await supabase.auth.signOut().catch(() => undefined);
     }
+
     clearLocalAuthState();
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        const ch = new BroadcastChannel(TAB_LIFECYCLE_CHANNEL);
+        ch.postMessage({ type: 'logout', ts: Date.now(), senderId: TAB_INSTANCE_ID });
+        ch.close();
+      }
+      localStorage.setItem(LOGOUT_SYNC_STORAGE_KEY, String(Date.now()));
+    } catch {
+      // Ignore storage or channel errors during sign-out broadcast
+    }
   };
 
   const revokeOtherSessions = async () => {

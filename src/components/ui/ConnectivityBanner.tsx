@@ -117,7 +117,7 @@ export function ConnectivityBanner() {
   }
 
   return (
-    <div className="no-print space-y-1">
+    <div className="no-print pt-safe space-y-1">
       {!isConfigured && (
         <div className="bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-800 px-4 py-2 text-xs text-[#D97706] dark:text-amber-200 flex items-center justify-center gap-2 text-center">
           <DatabaseZap className="w-4 h-4 shrink-0" />

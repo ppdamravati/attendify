@@ -213,7 +213,7 @@ export function registerNativeBackButton(options: {
         }
 
         const currentPath = typeof window !== 'undefined' ? window.location.pathname : '/';
-        if (canGoBack && !rootPaths.has(currentPath) && window.history.length > 1) {
+        if (!rootPaths.has(currentPath) && (canGoBack || window.history.length > 1)) {
           window.history.back();
           return;
         }
@@ -467,6 +467,16 @@ export async function acquireFreshNativeLocation(): Promise<NativeFreshLocationR
 
 // ---------- Native Android Push Notifications (@capacitor/push-notifications) ----------
 
+let activeNativeFcmToken: string | null = null;
+
+export function getActiveNativeFcmToken(): string | null {
+  return activeNativeFcmToken;
+}
+
+export function clearActiveNativeFcmToken(): void {
+  activeNativeFcmToken = null;
+}
+
 export async function initializeNativePushListeners(options: {
   onToken: (token: string) => Promise<void>;
   onNotificationReceived: (payload: { title?: string; body?: string; link?: string }) => void;
@@ -493,6 +503,7 @@ export async function initializeNativePushListeners(options: {
 
     const regHandle = await PushNotifications.addListener('registration', (tok) => {
       if (active && tok?.value) {
+        activeNativeFcmToken = tok.value;
         void options.onToken(tok.value);
       }
     });

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, Navigate } from 'react-router-dom';
 import {
   Activity,
   ArrowRight,
@@ -23,11 +23,12 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
-import { BrandLogo } from '../components/ui/BrandLogo';
+import { BrandLogo, BrandedLoader } from '../components/ui/BrandLogo';
 import { ConnectivityBanner } from '../components/ui/ConnectivityBanner';
 import { useTheme } from '../contexts/ThemeContext';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
+import { isNativeApp } from '../lib/native';
 import { supabase } from '../lib/supabase';
 import { getDashboardPathForRole } from '../components/routes/ProtectedRoute';
 
@@ -104,8 +105,9 @@ const FAQS = [
 
 export function LandingPage() {
   const { resolvedTheme, toggleTheme } = useTheme();
-  const { user, profile } = useAuth();
+  const { user, profile, loading, restricted = false } = useAuth();
   const { showToast } = useToast();
+  const nativeApp = isNativeApp();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [showcaseTab, setShowcaseTab] = useState<'overview' | 'subjects' | 'calculator' | 'recording'>('overview');
   const [openFaq, setOpenFaq] = useState<number | null>(0);
@@ -144,6 +146,21 @@ export function LandingPage() {
     setDemoForm({ full_name: '', email: '', institution_name: '', role_title: 'Department Coordinator / HOD', message: '' });
     showToast('Demo inquiry submitted successfully', { variant: 'success' });
   };
+
+  if (nativeApp) {
+    if (loading) {
+      return <BrandedLoader message="Restoring Attendify session..." />;
+    }
+    if (user && profile && !restricted) {
+      if (profile.status !== 'active') {
+        const path = ['suspended', 'inactive', 'disabled', 'rejected'].includes(profile.status)
+          ? '/account/restricted'
+          : '/account/pending';
+        return <Navigate to={path} replace />;
+      }
+      return <Navigate to={getDashboardPathForRole(profile.role)} replace />;
+    }
+  }
 
   return (
     <div id="home" className="min-h-screen bg-[#F8FAFC] dark:bg-[#09090B] text-[#0F172A] dark:text-[#FAFAFA]">

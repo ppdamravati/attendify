@@ -37,7 +37,7 @@ function NativeRuntimeBridge() {
   }, [showToast]);
 
   const activeUserId = profile?.status === 'active' ? user?.id ?? null : null;
-  const pushOptOut = profile?.notification_preferences?.browser_push === false;
+  const pushOptOut = (profile?.notification_preferences as { native_push?: boolean } | undefined)?.native_push === false;
 
   useEffect(() => {
     if (!isNativeAndroid() || !activeUserId || pushOptOut) return;
