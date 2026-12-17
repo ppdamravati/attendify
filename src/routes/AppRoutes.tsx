@@ -66,6 +66,7 @@ const StudentQrCheckinPage = lazyWithRetry(() => import('../pages/student/Studen
 
 const AdminOverviewPage = lazyWithRetry(() => import('../pages/admin/AdminOverviewPage').then((m) => ({ default: m.AdminOverviewPage })));
 const AdminSecurityCenterPage = lazyWithRetry(() => import('../pages/admin/AdminSecurityCenterPage').then((m) => ({ default: m.AdminSecurityCenterPage })));
+const AdminAndroidReleasesPage = lazyWithRetry(() => import('../pages/admin/AdminAndroidReleasesPage').then((m) => ({ default: m.AdminAndroidReleasesPage })));
 const AdminSystemHealthPage = lazyWithRetry(() => import('../pages/admin/AdminSystemHealthPage').then((m) => ({ default: m.AdminSystemHealthPage })));
 const AdminEmailCenterPage = lazyWithRetry(() => import('../pages/admin/AdminEmailCenterPage').then((m) => ({ default: m.AdminEmailCenterPage })));
 const AdminPendingRegistrationsPage = lazyWithRetry(() => import('../pages/admin/AdminPendingRegistrationsPage').then((m) => ({ default: m.AdminPendingRegistrationsPage })));
@@ -177,6 +178,7 @@ export function AppRoutes() {
           <Route path="/admin/dashboard" element={<AdminOverviewPage />} />
           <Route path="/admin/system-health" element={<AdminSystemHealthPage />} />
           <Route path="/admin/security-center" element={<AdminSecurityCenterPage />} />
+          <Route path="/admin/releases" element={<AdminAndroidReleasesPage />} />
           <Route path="/admin/email-center" element={<AdminEmailCenterPage />} />
           <Route path="/admin/registrations" element={<AdminPendingRegistrationsPage />} />
           <Route path="/admin/students" element={<AdminStudentsPage />} />

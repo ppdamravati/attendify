@@ -10,6 +10,14 @@ import {
   type AndroidReleaseInfo,
   type InstalledAndroidAppInfo,
 } from '../../lib/appUpdates';
+import {
+  applyPendingOtaIfSafe,
+  getNativeOtaStatus,
+  getOtaChannel,
+  isAttendanceSessionBusy,
+  syncNativeOtaLifecycle,
+  type NativeOtaStatus,
+} from '../../lib/otaUpdater';
 import { supabase } from '../../lib/supabase';
 import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
@@ -399,30 +407,43 @@ export function AccountSettingsView() {
   const nativeAndroid = isNativeAndroid();
   const [appVersionInfo, setAppVersionInfo] = useState<InstalledAndroidAppInfo | null>(null);
   const [latestReleaseInfo, setLatestReleaseInfo] = useState<AndroidReleaseInfo | null>(null);
+  const [otaStatus, setOtaStatus] = useState<NativeOtaStatus | null>(null);
   const [checkingAppUpdate, setCheckingAppUpdate] = useState(false);
 
   useEffect(() => {
     if (!nativeAndroid) return;
     void getInstalledAndroidAppInfo().then(setAppVersionInfo);
+    void getNativeOtaStatus().then(setOtaStatus);
   }, [nativeAndroid]);
 
   const handleManualUpdateCheck = async () => {
     setCheckingAppUpdate(true);
-    const [installed, latest] = await Promise.all([
+    const [installed, latest, otaRes] = await Promise.all([
       getInstalledAndroidAppInfo(),
       fetchLatestAndroidRelease(),
+      syncNativeOtaLifecycle(),
     ]);
+    const nextOta = await getNativeOtaStatus();
     setAppVersionInfo(installed);
     setLatestReleaseInfo(latest);
+    setOtaStatus(nextOta);
     setCheckingAppUpdate(false);
-    if (isAndroidUpdateAvailable(installed, latest)) {
-      showToast(`Attendify v${latest.versionName} available`, {
+
+    if (nextOta && nextOta.pendingBundleCode > 0) {
+      showToast(`OTA Update v${nextOta.pendingBundleVersion} staged`, {
+        message: 'Verified cryptographically and ready to apply when idle or on next launch.',
+        variant: 'info',
+      });
+    } else if (isAndroidUpdateAvailable(installed, latest)) {
+      showToast(`Attendify APK v${latest.versionName} available`, {
         message: 'Tap Download Update to install with verified signing certificate.',
         variant: 'info',
       });
+    } else if (otaRes?.otaUpdate) {
+      showToast(`OTA v${otaRes.otaUpdate.bundleVersion} synced`, { variant: 'success' });
     } else {
       showToast('Attendify is up to date', {
-        message: `Running v${installed.versionName} (Build ${installed.versionCode}).`,
+        message: `APK v${installed.versionName} (Build ${installed.versionCode}) · Web ${nextOta?.activeBundleVersion ?? 'bundled'}`,
         variant: 'success',
       });
     }
@@ -660,7 +681,7 @@ export function AccountSettingsView() {
                 Attendify Android App Updates
               </h2>
               <p className="text-xs text-[#64748B] dark:text-[#A1A1AA] mt-0.5">
-                Installed: v{appVersionInfo?.versionName ?? '1.0.0'} (Build {appVersionInfo?.versionCode ?? 1}) &middot; Signing-verified APK updates
+                APK: v{appVersionInfo?.versionName ?? '1.0.0'} (Build {appVersionInfo?.versionCode ?? 1}) &middot; Web Bundle: {otaStatus?.isUsingOtaBundle ? `${otaStatus.activeBundleVersion} (#${otaStatus.activeBundleCode})` : 'Bundled v1.0.0'} &middot; Channel: {getOtaChannel()}
               </p>
             </div>
             <button
@@ -673,6 +694,26 @@ export function AccountSettingsView() {
               {checkingAppUpdate ? 'Checking...' : 'Check for Updates'}
             </button>
           </div>
+          {otaStatus && otaStatus.pendingBundleCode > 0 && (
+            <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div>
+                <p className="font-semibold text-[#0F172A] dark:text-[#FAFAFA]">
+                  OTA Bundle v{otaStatus.pendingBundleVersion} (#{otaStatus.pendingBundleCode}) ready
+                </p>
+                <p className="text-[#64748B] dark:text-[#A1A1AA]">
+                  Cryptographically verified &amp; staged safely. Applies automatically on next launch.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isAttendanceSessionBusy()}
+                onClick={() => void applyPendingOtaIfSafe()}
+                className="btn-primary text-xs"
+              >
+                Apply Now &amp; Reload
+              </button>
+            </div>
+          )}
           {appVersionInfo && latestReleaseInfo && isAndroidUpdateAvailable(appVersionInfo, latestReleaseInfo) && (
             <div className="p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 flex flex-wrap items-center justify-between gap-3 text-xs">
               <div>

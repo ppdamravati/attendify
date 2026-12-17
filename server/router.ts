@@ -12,9 +12,9 @@ import { handleDataRoute } from './routes/dataRoutes';
 import { handleRestGateway } from './routes/dbGateway';
 import { handleNotificationRoute } from './routes/notificationRoutes';
 import { handlePresenceRoute } from './routes/presenceRoutes';
+import { handleAppReleaseRoute } from './routes/otaRoutes';
 import { handleQstashCallback } from './services/qstash';
 import { getSessionFromRequest, isAdminMfaSatisfied } from './services/sessions';
-import { buildAndroidReleaseManifest } from './services/androidRelease';
 
 export async function dispatchApiRequest(
   rawUrl: string,
@@ -104,12 +104,9 @@ export async function dispatchApiRequest(
   }
 
   try {
-    if (pathOnly === '/app/android-release' && req.method === 'GET') {
-      if (!res.headersSent) {
-        res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=300');
-      }
-      sendJson(res, 200, { ...buildAndroidReleaseManifest() });
-      return;
+    if (pathOnly.startsWith('/app/')) {
+      const handled = await handleAppReleaseRoute(pathOnly.slice('/app'.length), req, res);
+      if (handled) return;
     }
 
     if (pathOnly === '/jobs/qstash') {

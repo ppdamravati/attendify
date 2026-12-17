@@ -33,6 +33,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Smartphone,
   Sun,
   TrendingUp,
   User,
@@ -94,6 +95,7 @@ const STUDENT_NAV: NavItem[] = [
 const ADMIN_NAV: NavItem[] = [
   { label: 'Overview', to: '/admin/dashboard', icon: LayoutDashboard, end: true },
   { label: 'System Health', to: '/admin/system-health', icon: Activity },
+  { label: 'Android Releases', to: '/admin/releases', icon: Smartphone },
   { label: 'Security Center', to: '/admin/security-center', icon: ShieldCheck },
   { label: 'Email Studio & Quota', to: '/admin/email-center', icon: Megaphone },
   { label: 'Pending Registrations', to: '/admin/registrations', icon: UserCheck },

@@ -337,6 +337,10 @@ export async function verifyTurnstileServer(
           allowedHosts.add(envHost.trim().replace(/^https?:\/\//i, '').split('/')[0].toLowerCase());
         }
       }
+      if (process.env.VERCEL_ENV === 'preview') {
+        allowedHosts.add('attendify-staging-ppdamravati-8475.vercel.app');
+        allowedHosts.add('attendify-git-android-development-ppdamravati-8475.vercel.app');
+      }
       if (!allowedHosts.has(gotHost)) {
         return { verified: false, error: 'Security verification hostname mismatch.' };
       }
@@ -489,6 +493,9 @@ const FORBIDDEN_EMBEDDED_RESOURCES = [
   'backup_logs',
   'student_registration_applications',
   'teacher_invitations',
+  'android_ota_releases',
+  'android_apk_releases',
+  'android_ota_device_events',
 ];
 
 const PUBLIC_DISALLOWED_EMBEDS = [

@@ -54,12 +54,15 @@ supabase/migrations/*
 !supabase/migrations/020_presence_guard_live_attendance.sql
 !supabase/migrations/021_campus_locations_geofence.sql
 !supabase/migrations/022_android_native_security.sql
+!supabase/migrations/023_android_ota_releases.sql
 
 .vercel
 .env*
+dist-ota/
 
-# Android release keystores, signing properties & Firebase config (NEVER commit)
+# Android release keystores, signing properties, OTA keys & Firebase config (NEVER commit)
 android/keystore.properties
 android/app/google-services.json
 *.jks
 *.keystore
+*.pem

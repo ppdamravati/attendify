@@ -12,12 +12,16 @@ import {
   syncNativeStatusBar,
 } from './lib/native';
 import {
-  fetchLatestAndroidRelease,
-  getInstalledAndroidAppInfo,
   isAndroidUpdateAvailable,
   type AndroidReleaseInfo,
   type InstalledAndroidAppInfo,
 } from './lib/appUpdates';
+import {
+  confirmNativeBootHealthy,
+  getNativeOtaStatus,
+  reportOtaConfirmed,
+  syncNativeOtaLifecycle,
+} from './lib/otaUpdater';
 import { apiRequest } from './utils/apiClient';
 import { ThemeProvider, useTheme } from './contexts/ThemeContext';
 import { ToastProvider, useToast } from './contexts/ToastContext';
@@ -77,38 +81,77 @@ function NativeRuntimeBridge() {
     }
   }, [activeUserId, navigate]);
 
-  // Silent non-blocking APK version check on native Android startup
+  // Boot health confirmation + background ECDSA-verified OTA sync & APK update check
   useEffect(() => {
     if (!isNativeAndroid()) return;
     let cancelled = false;
-    const timer = window.setTimeout(() => {
+
+    const healthTimer = window.setTimeout(() => {
+      if (cancelled) return;
+      const rootEl = document.getElementById('root');
+      if (!rootEl || rootEl.childElementCount === 0) return;
+
+      void confirmNativeBootHealthy().then(async (res) => {
+        if (!cancelled && res?.newlyConfirmed) {
+          const st = await getNativeOtaStatus();
+          if (st) {
+            void reportOtaConfirmed(st, res.activeBundleVersion, res.activeBundleCode);
+          }
+        }
+      });
+    }, 2000);
+
+    const otaTimer = window.setTimeout(() => {
+      if (cancelled) return;
+      let runCheck = true;
       try {
         const lastRaw = localStorage.getItem(UPDATE_CHECK_STORAGE_KEY);
         const lastMs = lastRaw ? Number.parseInt(lastRaw, 10) : 0;
         if (lastMs && Date.now() - lastMs < UPDATE_CHECK_INTERVAL_MS) {
-          return;
+          runCheck = false;
         }
       } catch {
         // Ignore storage restriction
       }
+      if (!runCheck) return;
 
-      void Promise.all([getInstalledAndroidAppInfo(), fetchLatestAndroidRelease()]).then(([installed, latest]) => {
-        if (cancelled) return;
-        try {
-          localStorage.setItem(UPDATE_CHECK_STORAGE_KEY, String(Date.now()));
-        } catch {
-          // Ignore storage restriction
-        }
-        if (isAndroidUpdateAvailable(installed, latest)) {
-          setUpdatePrompt({ installed, latest });
-          showToast(`Attendify v${latest.versionName} is available`, { variant: 'info' });
+      void syncNativeOtaLifecycle({
+        onStaged: ({ bundleVersion }) => {
+          if (!cancelled) {
+            showToast(`Update v${bundleVersion} ready`, {
+              message: 'Verified in background and will apply safely on next launch.',
+              variant: 'info',
+            });
+          }
+        },
+        onAutoRolledBack: ({ fromVersion, toVersion }) => {
+          if (!cancelled) {
+            showToast('Recovered from faulty update', {
+              message: `Automatically rolled back ${fromVersion} to ${toVersion}.`,
+              variant: 'warning',
+            });
+          }
+        },
+        onApkUpdateAvailable: ({ installed, latest }) => {
+          if (!cancelled && isAndroidUpdateAvailable(installed, latest)) {
+            setUpdatePrompt({ installed, latest });
+          }
+        },
+      }).then((res) => {
+        if (res && !cancelled) {
+          try {
+            localStorage.setItem(UPDATE_CHECK_STORAGE_KEY, String(Date.now()));
+          } catch {
+            // Ignore storage restriction
+          }
         }
       });
     }, 3500);
 
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      window.clearTimeout(healthTimer);
+      window.clearTimeout(otaTimer);
     };
   }, [showToast]);
 

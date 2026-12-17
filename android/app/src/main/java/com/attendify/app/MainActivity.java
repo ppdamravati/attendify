@@ -11,8 +11,10 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        AttendifyOtaPlugin.prepareBootBundle(this);
         registerPlugin(AttendifySecurityPlugin.class);
         registerPlugin(AttendifyLocationPlugin.class);
+        registerPlugin(AttendifyOtaPlugin.class);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
         createAttendifyNotificationChannels();
