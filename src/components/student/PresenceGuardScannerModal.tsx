@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import jsQR from 'jsqr';
 import {
   AlertTriangle,
@@ -7,15 +8,18 @@ import {
   Loader2,
   MapPin,
   RefreshCw,
+  Settings,
   ShieldAlert,
   SwitchCamera,
   X,
 } from 'lucide-react';
+import { isNativeAndroid, triggerNativeHaptic } from '../../lib/native';
 
 interface PresenceGuardScannerModalProps {
   open: boolean;
   subjectLabel: string;
   remainingSec: number;
+  progressRatio?: number;
   gpsAccuracyMeters: number | null;
   geofencingEnabled: boolean;
   submittingScan: boolean;
@@ -33,6 +37,7 @@ export function PresenceGuardScannerModal({
   open,
   subjectLabel,
   remainingSec,
+  progressRatio = 1,
   gpsAccuracyMeters,
   geofencingEnabled,
   submittingScan,
@@ -43,19 +48,33 @@ export function PresenceGuardScannerModal({
   onClose,
   onRequestAssist,
 }: PresenceGuardScannerModalProps) {
+  const nativeAndroid = isNativeAndroid();
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const activeTrackRef = useRef<MediaStreamTrack | null>(null);
+  const submittingRef = useRef(submittingScan);
+  submittingRef.current = submittingScan;
 
   const [facingMode, setFacingMode] = useState<FacingMode>('environment');
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraStarting, setCameraStarting] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [permissionDenied, setPermissionDenied] = useState(false);
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
 
-  const stopCamera = useCallback(() => {
+  const stopCamera = useCallback(async () => {
+    if (nativeAndroid) {
+      document.documentElement.classList.remove('barcode-scanner-active');
+      try {
+        const { BarcodeScanner } = await import('@capacitor-mlkit/barcode-scanning');
+        await BarcodeScanner.removeAllListeners().catch(() => undefined);
+        await BarcodeScanner.stopScan().catch(() => undefined);
+      } catch {
+        // Ignore cleanup failures
+      }
+    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((tr) => tr.stop());
       streamRef.current = null;
@@ -64,13 +83,69 @@ export function PresenceGuardScannerModal({
     setCameraActive(false);
     setTorchSupported(false);
     setTorchOn(false);
-  }, []);
+  }, [nativeAndroid]);
 
   const startCamera = useCallback(
     async (mode: FacingMode) => {
-      stopCamera();
+      await stopCamera();
       setCameraError(null);
+      setPermissionDenied(false);
       setCameraStarting(true);
+
+      if (nativeAndroid) {
+        try {
+          const { BarcodeScanner, BarcodeFormat, LensFacing } = await import('@capacitor-mlkit/barcode-scanning');
+          const { supported } = await BarcodeScanner.isSupported();
+          if (!supported) {
+            setCameraStarting(false);
+            setCameraError('Native ML Kit barcode scanning is not supported on this Android device.');
+            return;
+          }
+
+          let perm = await BarcodeScanner.checkPermissions();
+          if (perm.camera !== 'granted') {
+            perm = await BarcodeScanner.requestPermissions();
+          }
+          if (perm.camera !== 'granted') {
+            setCameraStarting(false);
+            setPermissionDenied(true);
+            setCameraError('Camera permission denied. Enable Camera access in Android App Settings or ask your teacher for assisted check-in.');
+            return;
+          }
+
+          const torchRes = await BarcodeScanner.isTorchAvailable().catch(() => ({ available: false }));
+          setTorchSupported(Boolean(torchRes.available));
+
+          await BarcodeScanner.removeAllListeners().catch(() => undefined);
+          await BarcodeScanner.addListener('barcodesScanned', (event) => {
+            if (submittingRef.current) return;
+            const rawVal = event.barcodes?.find((b) => b.rawValue)?.rawValue;
+            if (rawVal) {
+              void triggerNativeHaptic('light');
+              onSubmitToken(rawVal);
+            }
+          });
+
+          document.documentElement.classList.add('barcode-scanner-active');
+          await BarcodeScanner.startScan({
+            formats: [BarcodeFormat.QrCode],
+            lensFacing: mode === 'environment' ? LensFacing.Back : LensFacing.Front,
+          });
+
+          setCameraActive(true);
+          setCameraStarting(false);
+          return;
+        } catch (err) {
+          document.documentElement.classList.remove('barcode-scanner-active');
+          setCameraStarting(false);
+          setCameraError(
+            err instanceof Error
+              ? err.message
+              : 'Unable to open native ML Kit camera. Close other camera apps and tap Retry.'
+          );
+          return;
+        }
+      }
 
       if (!navigator.mediaDevices?.getUserMedia) {
         setCameraStarting(false);
@@ -86,7 +161,6 @@ export function PresenceGuardScannerModal({
             audio: false,
           });
         } catch {
-          // Graceful fallback if constrained facingMode is unsupported on desktop webcam
           stream = await navigator.mediaDevices.getUserMedia({
             video: true,
             audio: false,
@@ -110,6 +184,7 @@ export function PresenceGuardScannerModal({
       } catch (err) {
         const name = err instanceof Error ? err.name : '';
         if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+          setPermissionDenied(true);
           setCameraError(
             'Camera permission denied. Tap the lock/camera icon in your browser address bar, allow Camera access, and tap Retry.'
           );
@@ -122,45 +197,42 @@ export function PresenceGuardScannerModal({
         setCameraStarting(false);
       }
     },
-    [stopCamera]
+    [nativeAndroid, onSubmitToken, stopCamera]
   );
 
   const isSessionOpen = open && remainingSec > 0;
 
-  // Start rear camera on mount/open and always release tracks on close or expiration
   useEffect(() => {
     if (!isSessionOpen) {
-      stopCamera();
+      void stopCamera();
       return;
     }
     void startCamera(facingMode);
     return () => {
-      stopCamera();
+      void stopCamera();
     };
   }, [isSessionOpen, facingMode, startCamera, stopCamera]);
 
-  // Release camera immediately if user switches browser tabs / minimizes app
   useEffect(() => {
     if (!open) return;
     const handleVisibility = () => {
       if (document.hidden) {
-        stopCamera();
+        void stopCamera();
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [open, stopCamera]);
 
-  // Close & release camera if session expires mid-scan
   useEffect(() => {
     if (open && remainingSec <= 0) {
-      stopCamera();
+      void stopCamera();
     }
   }, [open, remainingSec, stopCamera]);
 
-  // Live QR decoding loop (native BarcodeDetector with jsQR cross-browser fallback)
+  // Web/PWA decoding loop (Native Android uses ML Kit barcodesScanned listener directly)
   useEffect(() => {
-    if (!open || !cameraActive || remainingSec <= 0) return;
+    if (nativeAndroid || !open || !cameraActive || remainingSec <= 0) return;
 
     const DetectorCtor = (window as unknown as {
       BarcodeDetector?: new (opts?: { formats?: string[] }) => {
@@ -208,11 +280,23 @@ export function PresenceGuardScannerModal({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [open, cameraActive, remainingSec, submittingScan, onSubmitToken]);
+  }, [nativeAndroid, open, cameraActive, remainingSec, submittingScan, onSubmitToken]);
 
   const handleToggleTorch = async () => {
+    if (!torchSupported) return;
+    if (nativeAndroid) {
+      try {
+        const { BarcodeScanner } = await import('@capacitor-mlkit/barcode-scanning');
+        await BarcodeScanner.toggleTorch();
+        setTorchOn((v) => !v);
+        void triggerNativeHaptic('light');
+      } catch {
+        setTorchSupported(false);
+      }
+      return;
+    }
     const track = activeTrackRef.current;
-    if (!track || !torchSupported) return;
+    if (!track) return;
     const next = !torchOn;
     try {
       await track.applyConstraints({
@@ -224,39 +308,67 @@ export function PresenceGuardScannerModal({
     }
   };
 
+  const handleOpenSettings = async () => {
+    if (!nativeAndroid) return;
+    try {
+      const { BarcodeScanner } = await import('@capacitor-mlkit/barcode-scanning');
+      await BarcodeScanner.openSettings();
+    } catch {
+      // Ignore if settings intent unavailable
+    }
+  };
+
   if (!open) return null;
 
-  return (
+  const miniR = 14;
+  const miniC = 2 * Math.PI * miniR;
+  const miniOffset = miniC * (1 - Math.max(0, Math.min(1, progressRatio)));
+
+  const content = (
     <div
-      className="fixed inset-0 z-50 bg-zinc-950/95 text-white flex flex-col justify-between backdrop-blur-md"
+      className={`fixed inset-0 z-50 text-white flex flex-col justify-between ${
+        nativeAndroid && cameraActive && !cameraError ? 'bg-transparent' : 'bg-zinc-950/95 backdrop-blur-md'
+      }`}
       role="dialog"
       aria-modal="true"
       aria-label="Live Classroom QR Scanner"
     >
       {/* Top Safe Control Bar */}
-      <div className="flex items-center justify-between px-4 py-3 border-b border-white/10 bg-black/50">
+      <div className="pt-safe flex items-center justify-between px-4 py-3 border-b border-white/10 bg-black/70 backdrop-blur-md">
         <div className="min-w-0">
           <p className="text-[11px] font-bold uppercase tracking-wider text-indigo-300">
-            PresenceGuard Camera Scanner
+            {nativeAndroid ? 'ML Kit Native QR Scanner' : 'PresenceGuard Camera Scanner'}
           </p>
           <p className="text-sm font-semibold truncate">{subjectLabel}</p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <span
-            className={`px-2.5 py-1 rounded-full text-xs font-bold tabular-metrics ${
-              remainingSec <= 20 ? 'bg-red-500/20 text-red-300' : 'bg-indigo-500/25 text-indigo-200'
-            }`}
-          >
-            {Math.floor(remainingSec / 60)}:{String(remainingSec % 60).padStart(2, '0')}
-          </span>
+        <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/60 border border-white/15">
+            <svg className="w-7 h-7 -rotate-90" viewBox="0 0 36 36">
+              <circle cx="18" cy="18" r={miniR} stroke="rgba(255,255,255,0.2)" strokeWidth="3" fill="none" />
+              <circle
+                cx="18"
+                cy="18"
+                r={miniR}
+                stroke={remainingSec <= 20 ? '#F87171' : '#818CF8'}
+                strokeWidth="3"
+                strokeLinecap="round"
+                fill="none"
+                strokeDasharray={miniC}
+                strokeDashoffset={miniOffset}
+              />
+            </svg>
+            <span className={`text-xs font-bold tabular-metrics ${remainingSec <= 20 ? 'text-red-300' : 'text-indigo-200'}`}>
+              {Math.floor(remainingSec / 60)}:{String(remainingSec % 60).padStart(2, '0')}
+            </span>
+          </div>
           <button
             type="button"
             onClick={() => {
-              stopCamera();
+              void stopCamera();
               onClose();
             }}
-            className="p-2 rounded-full bg-white/10 hover:bg-white/20 transition-colors"
+            className="p-2.5 rounded-full bg-white/15 hover:bg-white/25 transition-colors"
             aria-label="Close scanner"
           >
             <X className="w-5 h-5" />
@@ -267,91 +379,124 @@ export function PresenceGuardScannerModal({
       {/* Main Viewfinder Area */}
       <div className="flex-1 flex flex-col items-center justify-center p-4 gap-3 overflow-y-auto">
         {geofencingEnabled && gpsAccuracyMeters !== null && (
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/30 text-emerald-200 text-xs">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-600/80 border border-emerald-400/50 text-white text-xs shadow">
             <MapPin className="w-3.5 h-3.5" />
-            <span>Campus GPS locked (±{gpsAccuracyMeters}m) — live scan active</span>
+            <span>Campus GPS locked (&plusmn;{gpsAccuracyMeters}m) &middot; live scan active</span>
           </div>
         )}
 
         {scanBanner && (
-          <div className="w-full max-w-md p-3 rounded-xl bg-amber-500/15 border border-amber-400/40 text-amber-100 text-xs flex items-center gap-2">
+          <div className="w-full max-w-md p-3 rounded-xl bg-amber-950/90 border border-amber-400/60 text-amber-100 text-xs flex items-center gap-2 shadow-lg">
             <ShieldAlert className="w-4 h-4 shrink-0 text-amber-300" />
             <span>{scanBanner}</span>
           </div>
         )}
 
-        <div className="relative w-full max-w-md aspect-[4/3] sm:aspect-video rounded-2xl overflow-hidden bg-black border border-white/15 shadow-2xl flex items-center justify-center">
-          <video ref={videoRef} playsInline muted className="w-full h-full object-cover" />
-          <canvas ref={canvasRef} className="hidden" />
-
-          {/* Aiming reticle overlay */}
-          {cameraActive && !cameraError && (
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-              <div className="w-48 h-48 rounded-2xl border-2 border-indigo-400/80 shadow-[0_0_0_9999px_rgba(0,0,0,0.42)] relative">
-                <div className="absolute inset-x-2 top-1/2 h-0.5 bg-indigo-400/70 animate-pulse" />
+        {nativeAndroid && cameraActive && !cameraError ? (
+          <div className="relative w-64 h-64 sm:w-72 sm:h-72 flex items-center justify-center">
+            <div className="w-full h-full rounded-3xl border-2 border-indigo-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.48)] relative">
+              <div className="absolute -top-1 -left-1 w-8 h-8 border-t-4 border-l-4 border-white rounded-tl-2xl" />
+              <div className="absolute -top-1 -right-1 w-8 h-8 border-t-4 border-r-4 border-white rounded-tr-2xl" />
+              <div className="absolute -bottom-1 -left-1 w-8 h-8 border-b-4 border-l-4 border-white rounded-bl-2xl" />
+              <div className="absolute -bottom-1 -right-1 w-8 h-8 border-b-4 border-r-4 border-white rounded-br-2xl" />
+              <div className="absolute inset-x-3 top-1/2 h-0.5 bg-indigo-400/85 animate-pulse" />
+            </div>
+            {submittingScan && (
+              <div className="absolute inset-0 rounded-3xl bg-black/75 text-white flex items-center justify-center text-xs font-semibold gap-2">
+                <Loader2 className="w-5 h-5 animate-spin text-emerald-400" />
+                Verifying check-in...
               </div>
-            </div>
-          )}
+            )}
+          </div>
+        ) : (
+          <div className="relative w-full max-w-md aspect-[4/3] sm:aspect-video rounded-2xl overflow-hidden bg-black border border-white/15 shadow-2xl flex items-center justify-center">
+            {!nativeAndroid && (
+              <>
+                <video ref={videoRef} playsInline muted className="w-full h-full object-cover" />
+                <canvas ref={canvasRef} className="hidden" />
+              </>
+            )}
 
-          {cameraStarting && (
-            <div className="absolute inset-0 bg-black/75 flex flex-col items-center justify-center gap-2 text-xs text-zinc-200">
-              <Loader2 className="w-6 h-6 animate-spin text-indigo-400" />
-              <span>Starting {facingMode === 'environment' ? 'rear' : 'front'} camera...</span>
-            </div>
-          )}
-
-          {cameraError && (
-            <div className="absolute inset-0 bg-zinc-950/95 p-5 flex flex-col items-center justify-center text-center gap-3">
-              <AlertTriangle className="w-8 h-8 text-amber-400" />
-              <p className="text-xs font-semibold text-white">Camera Access Required</p>
-              <p className="text-xs text-zinc-300 leading-relaxed max-w-xs">{cameraError}</p>
-              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => void startCamera(facingMode)}
-                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold inline-flex items-center gap-1.5"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" /> Retry Camera
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    stopCamera();
-                    onRequestAssist();
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold"
-                >
-                  Teacher Assistance
-                </button>
+            {!nativeAndroid && cameraActive && !cameraError && (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                <div className="w-48 h-48 rounded-2xl border-2 border-indigo-400/80 shadow-[0_0_0_9999px_rgba(0,0,0,0.42)] relative">
+                  <div className="absolute inset-x-2 top-1/2 h-0.5 bg-indigo-400/70 animate-pulse" />
+                </div>
               </div>
-            </div>
-          )}
+            )}
 
-          {submittingScan && (
-            <div className="absolute inset-0 bg-black/75 text-white flex items-center justify-center text-xs font-semibold gap-2">
-              <Loader2 className="w-5 h-5 animate-spin text-emerald-400" />
-              Verifying 3-layer PresenceGuard check-in...
-            </div>
-          )}
-        </div>
+            {cameraStarting && (
+              <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center gap-2 text-xs text-zinc-200">
+                <Loader2 className="w-6 h-6 animate-spin text-indigo-400" />
+                <span>Starting {facingMode === 'environment' ? 'rear' : 'front'} camera...</span>
+              </div>
+            )}
 
-        {/* Camera hardware controls (NO image gallery upload in secure mode) */}
+            {cameraError && (
+              <div className="absolute inset-0 bg-zinc-950/95 p-5 flex flex-col items-center justify-center text-center gap-3">
+                <AlertTriangle className="w-8 h-8 text-amber-400" />
+                <p className="text-xs font-semibold text-white">Camera Access Required</p>
+                <p className="text-xs text-zinc-300 leading-relaxed max-w-xs">{cameraError}</p>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void startCamera(facingMode)}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Retry Camera
+                  </button>
+                  {nativeAndroid && permissionDenied && (
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenSettings()}
+                      className="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Settings className="w-3.5 h-3.5" /> App Settings
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void stopCamera();
+                      onRequestAssist();
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold"
+                  >
+                    Teacher Assistance
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {submittingScan && (
+              <div className="absolute inset-0 bg-black/75 text-white flex items-center justify-center text-xs font-semibold gap-2">
+                <Loader2 className="w-5 h-5 animate-spin text-emerald-400" />
+                Verifying 3-layer PresenceGuard check-in...
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Camera hardware controls */}
         <div className="flex flex-wrap items-center justify-center gap-2">
           <button
             type="button"
-            onClick={() => setFacingMode((m) => (m === 'environment' ? 'user' : 'environment'))}
-            className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+            onClick={() => {
+              void triggerNativeHaptic('light');
+              setFacingMode((m) => (m === 'environment' ? 'user' : 'environment'));
+            }}
+            className="px-3.5 py-2.5 rounded-xl bg-black/65 border border-white/15 hover:bg-black/80 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
           >
             <SwitchCamera className="w-4 h-4" />
-            Switch Camera ({facingMode === 'environment' ? 'Rear' : 'Front'})
+            Camera ({facingMode === 'environment' ? 'Rear' : 'Front'})
           </button>
 
           {torchSupported && (
             <button
               type="button"
               onClick={() => void handleToggleTorch()}
-              className={`px-3 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
-                torchOn ? 'bg-amber-500 text-black font-semibold' : 'bg-white/10 hover:bg-white/20 text-white'
+              className={`px-3.5 py-2.5 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+                torchOn ? 'bg-amber-500 text-black font-semibold' : 'bg-black/65 border border-white/15 hover:bg-black/80 text-white'
               }`}
             >
               <Flashlight className="w-4 h-4" />
@@ -361,8 +506,8 @@ export function PresenceGuardScannerModal({
         </div>
       </div>
 
-      {/* Bottom Security Note + Live Token Fallback (for screen reader / fallback check-in) */}
-      <div className="px-4 py-3 border-t border-white/10 bg-black/60 pb-safe space-y-2">
+      {/* Bottom Security Note + Live Token Fallback */}
+      <div className="px-4 py-3 border-t border-white/10 bg-black/75 backdrop-blur-md pb-safe space-y-2">
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -387,9 +532,11 @@ export function PresenceGuardScannerModal({
         </form>
         <p className="text-[11px] text-center text-zinc-400 flex items-center justify-center gap-1.5">
           <Camera className="w-3.5 h-3.5" />
-          Live camera scan only · image-gallery uploads disabled in secure attendance mode
+          Live camera scan only &middot; 5-second QR auto-recovery enabled
         </p>
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(content, document.body) : content;
 }

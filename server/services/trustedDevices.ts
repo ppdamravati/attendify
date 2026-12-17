@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getServerDb } from '../lib/env';
 import { generateOpaqueToken, hashToken, sha256Hex } from '../lib/crypto';
 import { getRedisKeyPrefix, redisDeleteKeys, redisGetJson, redisSetJson } from '../lib/redis';
+import { verifyKeystoreEcdsaSignature } from './nativeAuth';
 import {
   appendSetCookieHeader,
   buildTrustedDeviceCookie,
@@ -610,4 +611,325 @@ export async function inspectAndRegisterAttendanceDevice(params: {
 
   await redisDeleteKeys([trustedDeviceCacheKey(params.userId, verified.tokenHash)]);
   return { ok: true, code: 'APPROVED', deviceId: verified.deviceId };
+}
+
+export async function inspectNativeKeystoreDeviceStatus(params: {
+  userId: string;
+  keystoreKeyId?: string | null;
+  maxApprovedDevices: number;
+}): Promise<{
+  state: 'approved' | 'unregistered_eligible' | 'limit_reached_needs_approval' | 'key_required';
+  deviceId: string | null;
+}> {
+  const cleanKey = params.keystoreKeyId?.trim();
+  if (!cleanKey) {
+    return { state: 'key_required', deviceId: null };
+  }
+  const db = getServerDb();
+  const nowIso = new Date().toISOString();
+
+  const { data: ownRow } = await db
+    .from('trusted_devices')
+    .select('id, is_trusted, is_attendance_approved, revoked_at, attendance_device_revoked_at, expires_at')
+    .eq('user_id', params.userId)
+    .eq('device_platform', 'android_native')
+    .eq('keystore_key_id', cleanKey)
+    .maybeSingle();
+
+  if (
+    ownRow &&
+    ownRow.is_trusted &&
+    !ownRow.revoked_at &&
+    !ownRow.attendance_device_revoked_at &&
+    (!ownRow.expires_at || new Date(ownRow.expires_at).toISOString() > nowIso)
+  ) {
+    if (ownRow.is_attendance_approved) {
+      return { state: 'approved', deviceId: ownRow.id };
+    }
+  }
+
+  const { count } = await db
+    .from('trusted_devices')
+    .select('id', { count: 'exact', head: true })
+    .eq('user_id', params.userId)
+    .eq('is_trusted', true)
+    .eq('is_attendance_approved', true)
+    .is('revoked_at', null)
+    .is('attendance_device_revoked_at', null);
+
+  const limit = Math.min(5, Math.max(1, params.maxApprovedDevices));
+  return {
+    state: (count ?? 0) < limit ? 'unregistered_eligible' : 'limit_reached_needs_approval',
+    deviceId: ownRow?.id ?? null,
+  };
+}
+
+export async function registerOrInspectNativeKeystoreDevice(params: {
+  userId: string;
+  ua: string;
+  keystoreKeyId: string;
+  publicKeySpkiBase64: string;
+  proofChallenge: string;
+  signatureBase64: string;
+  hardwareBacked: boolean;
+  securityLevel?: string;
+  deviceLabel?: string;
+  maxApprovedDevices: number;
+}): Promise<{
+  ok: boolean;
+  code:
+    | 'APPROVED'
+    | 'ALREADY_APPROVED'
+    | 'APPROVAL_REQUIRED'
+    | 'BOUND_TO_OTHER_STUDENT'
+    | 'INVALID_KEY_PROOF';
+  deviceId?: string;
+  error?: string;
+}> {
+  const cleanKeyId = params.keystoreKeyId.trim();
+  const cleanSpki = params.publicKeySpkiBase64.trim();
+  if (!cleanKeyId || cleanKeyId.length > 128) {
+    return { ok: false, code: 'INVALID_KEY_PROOF', error: 'Invalid hardware device key identifier.' };
+  }
+
+  const sigCheck = verifyKeystoreEcdsaSignature({
+    publicKeySpkiBase64: cleanSpki,
+    challenge: params.proofChallenge,
+    signatureBase64: params.signatureBase64,
+  });
+  if (!sigCheck.ok) {
+    return { ok: false, code: 'INVALID_KEY_PROOF', error: sigCheck.error ?? 'Cryptographic key proof failed.' };
+  }
+
+  const db = getServerDb();
+  const nowDt = new Date();
+  const nowIso = nowDt.toISOString();
+  const expiresAtIso = new Date(nowDt.getTime() + DEFAULT_TRUSTED_DEVICE_DAYS * 86_400_000).toISOString();
+  const label = (params.deviceLabel?.trim() || `Attendify Android (${params.hardwareBacked ? 'Hardware Keystore' : 'Android Keystore'})`).slice(0, 120);
+
+  // Enforce 1-student-per-hardware-key anti-sharing check
+  const { data: foreign } = await db
+    .from('trusted_devices')
+    .select('id, user_id')
+    .eq('keystore_key_id', cleanKeyId)
+    .neq('user_id', params.userId)
+    .is('revoked_at', null)
+    .is('attendance_device_revoked_at', null)
+    .maybeSingle();
+
+  if (foreign) {
+    return {
+      ok: false,
+      code: 'BOUND_TO_OTHER_STUDENT',
+      error:
+        'This physical Android device key is already bound to another student account. Request teacher or administrator approval to transfer it.',
+    };
+  }
+
+  const { data: existingOwn } = await db
+    .from('trusted_devices')
+    .select('id, is_attendance_approved, revoked_at, attendance_device_revoked_at')
+    .eq('user_id', params.userId)
+    .eq('keystore_key_id', cleanKeyId)
+    .maybeSingle();
+
+  if (
+    existingOwn &&
+    existingOwn.is_attendance_approved &&
+    !existingOwn.revoked_at &&
+    !existingOwn.attendance_device_revoked_at
+  ) {
+    return { ok: true, code: 'ALREADY_APPROVED', deviceId: existingOwn.id };
+  }
+
+  const { count: currentApprovedCount } = await db
+    .from('trusted_devices')
+    .select('id', { count: 'exact', head: true })
+    .eq('user_id', params.userId)
+    .eq('is_trusted', true)
+    .eq('is_attendance_approved', true)
+    .is('revoked_at', null)
+    .is('attendance_device_revoked_at', null);
+
+  const canAutoApprove = (currentApprovedCount ?? 0) < Math.max(1, params.maxApprovedDevices);
+  const deviceHash = sha256Hex(`android_ks:${params.userId}:${cleanKeyId}`);
+
+  if (existingOwn) {
+    await db
+      .from('trusted_devices')
+      .update({
+        device_platform: 'android_native',
+        device_public_key_spki: cleanSpki,
+        hardware_backed: Boolean(params.hardwareBacked),
+        security_level: params.securityLevel?.slice(0, 48) ?? null,
+        key_bound_at: nowIso,
+        device_label: label,
+        user_agent_summary: `Attendify Android APK (${params.hardwareBacked ? 'Hardware Keystore' : 'Keystore'})`,
+        is_trusted: true,
+        revoked_at: null,
+        revoked_reason: null,
+        expires_at: expiresAtIso,
+        is_attendance_approved: canAutoApprove,
+        attendance_approved_at: canAutoApprove ? nowIso : null,
+        attendance_approved_by: canAutoApprove ? params.userId : null,
+        attendance_device_revoked_at: null,
+        attendance_device_revoked_reason: null,
+        last_seen_at: nowIso,
+      })
+      .eq('id', existingOwn.id);
+
+    if (!canAutoApprove) {
+      return {
+        ok: false,
+        code: 'APPROVAL_REQUIRED',
+        deviceId: existingOwn.id,
+        error: `Your account already has ${currentApprovedCount} approved attendance device(s) (limit: ${params.maxApprovedDevices}). Submit a replacement request for teacher or admin approval.`,
+      };
+    }
+    return { ok: true, code: 'APPROVED', deviceId: existingOwn.id };
+  }
+
+  const { data: inserted, error: insErr } = await db
+    .from('trusted_devices')
+    .insert({
+      user_id: params.userId,
+      device_hash: deviceHash,
+      device_label: label,
+      user_agent_summary: `Attendify Android APK (${params.hardwareBacked ? 'Hardware Keystore' : 'Keystore'})`,
+      device_platform: 'android_native',
+      keystore_key_id: cleanKeyId,
+      device_public_key_spki: cleanSpki,
+      hardware_backed: Boolean(params.hardwareBacked),
+      security_level: params.securityLevel?.slice(0, 48) ?? null,
+      key_bound_at: nowIso,
+      is_trusted: true,
+      expires_at: expiresAtIso,
+      is_attendance_approved: canAutoApprove,
+      attendance_approved_at: canAutoApprove ? nowIso : null,
+      attendance_approved_by: canAutoApprove ? params.userId : null,
+      last_seen_at: nowIso,
+    })
+    .select('id')
+    .single();
+
+  if (insErr || !inserted) {
+    return { ok: false, code: 'INVALID_KEY_PROOF', error: 'Unable to bind Android Keystore device.' };
+  }
+
+  if (!canAutoApprove) {
+    return {
+      ok: false,
+      code: 'APPROVAL_REQUIRED',
+      deviceId: inserted.id,
+      error: `Your account already has ${currentApprovedCount} approved attendance device(s) (limit: ${params.maxApprovedDevices}). Submit a replacement request for teacher or admin approval.`,
+    };
+  }
+  return { ok: true, code: 'APPROVED', deviceId: inserted.id };
+}
+
+export async function verifyNativeKeystoreAttendanceDevice(params: {
+  userId: string;
+  keystoreKeyId?: string | null;
+  challenge?: string;
+  signatureBase64?: string;
+  requireSignature?: boolean;
+}): Promise<
+  | { approved: true; deviceId: string; keystoreKeyId: string; hardwareBacked: boolean }
+  | {
+      approved: false;
+      code:
+        | 'KEYSTORE_KEY_REQUIRED'
+        | 'BOUND_TO_OTHER_STUDENT'
+        | 'ATTENDANCE_NOT_APPROVED'
+        | 'DEVICE_REVOKED'
+        | 'KEYSTORE_SIGNATURE_INVALID';
+      deviceId?: string;
+      error: string;
+    }
+> {
+  const cleanKeyId = params.keystoreKeyId?.trim() || '';
+  if (!cleanKeyId) {
+    return {
+      approved: false,
+      code: 'KEYSTORE_KEY_REQUIRED',
+      error: 'Hardware-backed Android Keystore key ID is required for mobile attendance.',
+    };
+  }
+
+  const db = getServerDb();
+  const { data: row } = await db
+    .from('trusted_devices')
+    .select(
+      'id, user_id, keystore_key_id, device_public_key_spki, hardware_backed, is_trusted, is_attendance_approved, revoked_at, attendance_device_revoked_at, expires_at'
+    )
+    .eq('keystore_key_id', cleanKeyId)
+    .maybeSingle();
+
+  if (!row) {
+    return {
+      approved: false,
+      code: 'ATTENDANCE_NOT_APPROVED',
+      error: 'This Android phone is not yet registered as an approved attendance device.',
+    };
+  }
+  if (row.user_id !== params.userId) {
+    return {
+      approved: false,
+      code: 'BOUND_TO_OTHER_STUDENT',
+      error: 'This hardware device key is bound to another student account.',
+    };
+  }
+  if (!row.is_trusted || row.revoked_at || row.attendance_device_revoked_at) {
+    return {
+      approved: false,
+      code: 'DEVICE_REVOKED',
+      error: 'This Android device approval has been revoked. Request re-approval from your teacher or admin.',
+    };
+  }
+  if (row.expires_at && new Date(row.expires_at).getTime() <= Date.now()) {
+    return {
+      approved: false,
+      code: 'DEVICE_REVOKED',
+      error: 'This Android device authorization has expired. Re-register this device.',
+    };
+  }
+  if (!row.is_attendance_approved) {
+    return {
+      approved: false,
+      code: 'ATTENDANCE_NOT_APPROVED',
+      deviceId: row.id,
+      error: 'This Android device is awaiting teacher or administrator approval.',
+    };
+  }
+
+  if (params.requireSignature) {
+    if (!row.device_public_key_spki || !params.challenge || !params.signatureBase64) {
+      return {
+        approved: false,
+        code: 'KEYSTORE_SIGNATURE_INVALID',
+        deviceId: row.id,
+        error: 'Cryptographic Android Keystore assertion signature is required.',
+      };
+    }
+    const sigRes = verifyKeystoreEcdsaSignature({
+      publicKeySpkiBase64: row.device_public_key_spki,
+      challenge: params.challenge,
+      signatureBase64: params.signatureBase64,
+    });
+    if (!sigRes.ok) {
+      return {
+        approved: false,
+        code: 'KEYSTORE_SIGNATURE_INVALID',
+        deviceId: row.id,
+        error: sigRes.error ?? 'Android Keystore signature verification failed.',
+      };
+    }
+  }
+
+  return {
+    approved: true,
+    deviceId: row.id,
+    keystoreKeyId: cleanKeyId,
+    hardwareBacked: Boolean(row.hardware_backed),
+  };
 }

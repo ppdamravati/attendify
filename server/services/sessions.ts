@@ -37,6 +37,7 @@ export interface ActiveSessionContext {
   pendingChallengeId: string | null;
   csrfToken: string;
   deviceHash: string;
+  authChannel?: 'web_cookie' | 'native_bearer';
   createdAt: string;
   teacherId?: string | null;
   studentId?: string | null;
@@ -51,13 +52,14 @@ export async function createServerSession(params: {
   res: ServerResponse;
   userId: string;
   deviceFingerprint?: string;
+  channel?: 'web_cookie' | 'native_bearer';
   aalLevel?: 'aal1' | 'aal2';
   isRestricted?: boolean;
   pendingChallengeId?: string | null;
   rememberMe?: boolean;
   idleMinutes?: number;
   maxHours?: number;
-}): Promise<{ sessionId: string; csrfToken: string }> {
+}): Promise<{ sessionId: string; csrfToken: string; accessToken?: string }> {
   const db = getServerDb();
 
   let idleMinutes = params.idleMinutes;
@@ -84,6 +86,8 @@ export async function createServerSession(params: {
   const idleExpiresAt = new Date(now + effectiveIdle * 60_000).toISOString();
   const absoluteExpiresAt = new Date(now + effectiveMax * 3_600_000).toISOString();
 
+  const channel = params.channel ?? 'web_cookie';
+
   const { data, error } = await db
     .from('auth_sessions')
     .insert({
@@ -93,6 +97,7 @@ export async function createServerSession(params: {
       device_hash: deviceHash,
       device_label: ua,
       ip_hash: ipHash,
+      auth_channel: channel,
       aal_level: params.aalLevel ?? 'aal1',
       is_restricted: Boolean(params.isRestricted),
       pending_challenge_id: params.pendingChallengeId ?? null,
@@ -106,6 +111,10 @@ export async function createServerSession(params: {
     throw new Error('Failed to persist session');
   }
 
+  if (channel === 'native_bearer') {
+    return { sessionId: data.id, csrfToken, accessToken: rawToken };
+  }
+
   // Session-only cookie (omits Max-Age) unless user explicitly opted into persistent login,
   // ensuring closing the browser clears the session cookie automatically.
   const maxAgeSeconds = params.isRestricted ? 600 : params.rememberMe === true ? effectiveMax * 3600 : null;
@@ -113,12 +122,22 @@ export async function createServerSession(params: {
   return { sessionId: data.id, csrfToken };
 }
 
+function extractBearerToken(req: IncomingMessage): string | null {
+  const raw = req.headers.authorization;
+  const header = Array.isArray(raw) ? raw[0] : raw;
+  if (!header) return null;
+  const m = header.match(/^Bearer\s+(\S+)$/i);
+  return m?.[1]?.trim() || null;
+}
+
 export async function getSessionFromRequest(
   req: IncomingMessage,
   options?: { allowRestricted?: boolean; touchActivity?: boolean }
 ): Promise<ActiveSessionContext | null> {
-  const cookies = parseCookies(req);
-  const rawToken = cookies[SESSION_COOKIE_NAME];
+  const bearerToken = extractBearerToken(req);
+  const cookies = bearerToken ? {} : parseCookies(req);
+  const rawToken = bearerToken ?? cookies[SESSION_COOKIE_NAME];
+  const expectedChannel: 'native_bearer' | 'web_cookie' = bearerToken ? 'native_bearer' : 'web_cookie';
   if (!rawToken) return null;
 
   const tokenHash = hashToken(rawToken);
@@ -130,6 +149,7 @@ export async function getSessionFromRequest(
     if (
       cached?.context &&
       !cached.context.isRestricted &&
+      (cached.context.authChannel ?? 'web_cookie') === expectedChannel &&
       cached.idleExpiresAtMs > nowMs &&
       cached.absoluteExpiresAtMs > nowMs &&
       !['suspended', 'inactive', 'disabled'].includes(cached.context.profileStatus)
@@ -154,6 +174,8 @@ export async function getSessionFromRequest(
 
     if (!sessionRow) return null;
     if (sessionRow.revoked_at) return null;
+    const rowChannel = sessionRow.auth_channel === 'native_bearer' ? 'native_bearer' : 'web_cookie';
+    if (rowChannel !== expectedChannel) return null;
 
     const now = new Date();
     if (new Date(sessionRow.idle_expires_at) <= now || new Date(sessionRow.absolute_expires_at) <= now) {
@@ -255,6 +277,7 @@ export async function getSessionFromRequest(
       pendingChallengeId: sessionRow.pending_challenge_id ?? null,
       csrfToken: sessionRow.csrf_token,
       deviceHash: sessionRow.device_hash,
+      authChannel: rowChannel,
       createdAt: sessionRow.created_at,
       teacherId: profile.role === 'teacher' ? (roleData?.id ?? null) : null,
       studentId: profile.role === 'student' ? (roleData?.id ?? null) : null,
@@ -325,8 +348,9 @@ export async function promoteRestrictedSession(params: {
 }
 
 export async function revokeCurrentSession(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const bearerToken = extractBearerToken(req);
   const cookies = parseCookies(req);
-  const rawToken = cookies[SESSION_COOKIE_NAME];
+  const rawToken = bearerToken ?? cookies[SESSION_COOKIE_NAME];
   if (rawToken) {
     const tokenHash = hashToken(rawToken);
     const db = getServerDb();
@@ -338,7 +362,9 @@ export async function revokeCurrentSession(req: IncomingMessage, res: ServerResp
       redisDeleteKeys([sessionCacheKey(tokenHash)]),
     ]);
   }
-  appendSetCookieHeader(res, clearSessionCookie(req));
+  if (!bearerToken) {
+    appendSetCookieHeader(res, clearSessionCookie(req));
+  }
 }
 
 export async function revokeUserSessions(
@@ -347,6 +373,7 @@ export async function revokeUserSessions(
   reason: string
 ): Promise<number> {
   const db = getServerDb();
+  const nowIso = new Date().toISOString();
   let hashQuery = db
     .from('auth_sessions')
     .select('id, token_hash')
@@ -366,6 +393,13 @@ export async function revokeUserSessions(
       p_except_session_id: exceptSessionId,
       p_reason: reason,
     }),
+    !exceptSessionId
+      ? db
+          .from('native_refresh_tokens')
+          .update({ revoked_at: nowIso, revoked_reason: reason })
+          .eq('user_id', userId)
+          .is('revoked_at', null)
+      : Promise.resolve(null),
     cacheKeys.length > 0 ? redisDeleteKeys(cacheKeys) : Promise.resolve(0),
   ]);
   return Number(data ?? 0);

@@ -29,6 +29,7 @@ function lazyWithRetry<T extends ComponentType<any>>(
 // Route-level code splitting for fast mobile loads
 const LandingPage = lazyWithRetry(() => import('../pages/LandingPage').then((m) => ({ default: m.LandingPage })));
 const LoginPage = lazyWithRetry(() => import('../pages/auth/LoginPage').then((m) => ({ default: m.LoginPage })));
+const NativeBridgePage = lazyWithRetry(() => import('../pages/auth/NativeBridgePage').then((m) => ({ default: m.NativeBridgePage })));
 const StudentRegisterPage = lazyWithRetry(() => import('../pages/auth/StudentRegisterPage').then((m) => ({ default: m.StudentRegisterPage })));
 const TeacherInvitePage = lazyWithRetry(() => import('../pages/auth/TeacherInvitePage').then((m) => ({ default: m.TeacherInvitePage })));
 const AccountPendingPage = lazyWithRetry(() => import('../pages/auth/AccountStatusPages').then((m) => ({ default: m.AccountPendingPage })));
@@ -65,6 +66,7 @@ const StudentQrCheckinPage = lazyWithRetry(() => import('../pages/student/Studen
 
 const AdminOverviewPage = lazyWithRetry(() => import('../pages/admin/AdminOverviewPage').then((m) => ({ default: m.AdminOverviewPage })));
 const AdminSecurityCenterPage = lazyWithRetry(() => import('../pages/admin/AdminSecurityCenterPage').then((m) => ({ default: m.AdminSecurityCenterPage })));
+const AdminAndroidReleasesPage = lazyWithRetry(() => import('../pages/admin/AdminAndroidReleasesPage').then((m) => ({ default: m.AdminAndroidReleasesPage })));
 const AdminSystemHealthPage = lazyWithRetry(() => import('../pages/admin/AdminSystemHealthPage').then((m) => ({ default: m.AdminSystemHealthPage })));
 const AdminEmailCenterPage = lazyWithRetry(() => import('../pages/admin/AdminEmailCenterPage').then((m) => ({ default: m.AdminEmailCenterPage })));
 const AdminPendingRegistrationsPage = lazyWithRetry(() => import('../pages/admin/AdminPendingRegistrationsPage').then((m) => ({ default: m.AdminPendingRegistrationsPage })));
@@ -108,6 +110,7 @@ export function AppRoutes() {
         {/* Public Pages */}
         <Route path="/" element={<LandingPage />} />
         <Route path="/login" element={<LoginPage />} />
+        <Route path="/auth/native-bridge" element={<NativeBridgePage />} />
         {/* Legacy login URLs redirect silently to universal login */}
         <Route path="/login/student" element={<Navigate to="/login" replace />} />
         <Route path="/login/teacher" element={<Navigate to="/login" replace />} />
@@ -175,6 +178,7 @@ export function AppRoutes() {
           <Route path="/admin/dashboard" element={<AdminOverviewPage />} />
           <Route path="/admin/system-health" element={<AdminSystemHealthPage />} />
           <Route path="/admin/security-center" element={<AdminSecurityCenterPage />} />
+          <Route path="/admin/releases" element={<AdminAndroidReleasesPage />} />
           <Route path="/admin/email-center" element={<AdminEmailCenterPage />} />
           <Route path="/admin/registrations" element={<AdminPendingRegistrationsPage />} />
           <Route path="/admin/students" element={<AdminStudentsPage />} />

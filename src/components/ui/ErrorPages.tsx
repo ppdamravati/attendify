@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { AlertTriangle, ArrowLeft, Lock, RefreshCw, SearchX, WifiOff } from 'lucide-react';
 import { CHUNK_RELOAD_GUARD_KEY, clearCachesAndReloadApp, isChunkLoadFailure } from '../../utils/security';
 import { captureClientException } from '../../lib/sentry';
+import { rollbackUnconfirmedOtaOnCrash } from '../../lib/otaUpdater';
 import { BrandLogo } from './BrandLogo';
 
 export function NotFoundPage() {
@@ -95,6 +96,7 @@ export class AppErrorBoundary extends React.Component<{ children: React.ReactNod
 
   componentDidCatch(error: Error): void {
     const msg = error?.message || '';
+    void rollbackUnconfirmedOtaOnCrash(msg);
     if (typeof window !== 'undefined' && isChunkLoadFailure(msg) && !sessionStorage.getItem(CHUNK_RELOAD_GUARD_KEY)) {
       sessionStorage.setItem(CHUNK_RELOAD_GUARD_KEY, '1');
       clearCachesAndReloadApp();

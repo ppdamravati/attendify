@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { WifiOff, Download, DatabaseZap, RefreshCw, Share, X } from 'lucide-react';
 import { useConnectivity } from '../../contexts/ConnectivityContext';
+import { isNativeApp } from '../../lib/native';
 import { Modal } from './Modal';
 
 interface BeforeInstallPromptEvent extends Event {
@@ -9,11 +10,16 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 export function usePwaInstall() {
+  const nativeApp = isNativeApp();
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState(false);
+  const [isInstalled, setIsInstalled] = useState(nativeApp);
   const [isIosSafari, setIsIosSafari] = useState(false);
 
   useEffect(() => {
+    if (nativeApp) {
+      setIsInstalled(true);
+      return;
+    }
     const ua = window.navigator.userAgent;
     const isIos = /iPad|iPhone|iPod/.test(ua);
     const isSafari = /Safari/.test(ua) && !/CriOS|FxiOS|EdgiOS/.test(ua);
@@ -39,10 +45,10 @@ export function usePwaInstall() {
       window.removeEventListener('beforeinstallprompt', onBeforeInstall);
       window.removeEventListener('appinstalled', onAppInstalled);
     };
-  }, []);
+  }, [nativeApp]);
 
   const triggerInstall = async () => {
-    if (!installPrompt) return false;
+    if (nativeApp || !installPrompt) return false;
     await installPrompt.prompt();
     const { outcome } = await installPrompt.userChoice;
     if (outcome === 'accepted') {
@@ -53,10 +59,10 @@ export function usePwaInstall() {
   };
 
   return {
-    canInstall: (Boolean(installPrompt) || isIosSafari) && !isInstalled,
-    hasNativePrompt: Boolean(installPrompt),
-    isIosSafari,
-    isInstalled,
+    canInstall: !nativeApp && (Boolean(installPrompt) || isIosSafari) && !isInstalled,
+    hasNativePrompt: !nativeApp && Boolean(installPrompt),
+    isIosSafari: !nativeApp && isIosSafari,
+    isInstalled: nativeApp || isInstalled,
     triggerInstall,
   };
 }
@@ -65,7 +71,7 @@ const INSTALL_DISMISS_STORAGE_KEY = 'attendify.pwa.install_dismissed_until';
 const INSTALL_DISMISS_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
 
 export function ConnectivityBanner() {
-  const { isOnline, isConfigured, isDatabaseReachable } = useConnectivity();
+  const { isOnline, isConfigured, isDatabaseReachable, verifyConnection } = useConnectivity();
   const { canInstall, hasNativePrompt, isIosSafari, triggerInstall } = usePwaInstall();
   const [iosGuideOpen, setIosGuideOpen] = useState(false);
   const [updateReady, setUpdateReady] = useState(false);
@@ -88,7 +94,7 @@ export function ConnectivityBanner() {
   };
 
   useEffect(() => {
-    if (!('serviceWorker' in navigator)) return;
+    if (isNativeApp() || !('serviceWorker' in navigator)) return;
     navigator.serviceWorker.ready
       .then((reg) => {
         reg.addEventListener('updatefound', () => {
@@ -104,14 +110,14 @@ export function ConnectivityBanner() {
       .catch(() => {});
   }, []);
 
-  const showInstallBanner = canInstall && !installDismissed;
+  const showInstallBanner = !isNativeApp() && canInstall && !installDismissed;
 
   if (isOnline && isConfigured && isDatabaseReachable && !showInstallBanner && !updateReady) {
     return null;
   }
 
   return (
-    <div className="no-print space-y-1">
+    <div className="no-print pt-safe space-y-1">
       {!isConfigured && (
         <div className="bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-800 px-4 py-2 text-xs text-[#D97706] dark:text-amber-200 flex items-center justify-center gap-2 text-center">
           <DatabaseZap className="w-4 h-4 shrink-0" />
@@ -122,9 +128,16 @@ export function ConnectivityBanner() {
         </div>
       )}
       {!isOnline && (
-        <div className="bg-[#DC2626] text-white px-4 py-2 text-xs flex items-center justify-center gap-2">
+        <div className="bg-[#DC2626] text-white px-4 py-2 text-xs flex flex-wrap items-center justify-center gap-2.5">
           <WifiOff className="w-4 h-4 shrink-0" />
-          <span>Offline mode: Attendance submission requires a live database connection.</span>
+          <span>Offline mode: Attendance submission requires a live internet connection.</span>
+          <button
+            type="button"
+            onClick={() => void verifyConnection()}
+            className="inline-flex items-center gap-1 rounded bg-white/20 hover:bg-white/30 px-2 py-0.5 font-semibold"
+          >
+            <RefreshCw className="w-3 h-3" /> Retry
+          </button>
         </div>
       )}
       {isOnline && isConfigured && !isDatabaseReachable && (

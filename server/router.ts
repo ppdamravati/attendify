@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { HttpError, sendJson } from './lib/http';
+import { applyCorsHeaders, HttpError, sendJson } from './lib/http';
 import { getServerConfig, getServerDb } from './lib/env';
 import { getApiPerformanceSummary, recordApiTiming } from './lib/perf';
 import { pingRedisHealth } from './lib/redis';
@@ -12,6 +12,7 @@ import { handleDataRoute } from './routes/dataRoutes';
 import { handleRestGateway } from './routes/dbGateway';
 import { handleNotificationRoute } from './routes/notificationRoutes';
 import { handlePresenceRoute } from './routes/presenceRoutes';
+import { handleAppReleaseRoute } from './routes/otaRoutes';
 import { handleQstashCallback } from './services/qstash';
 import { getSessionFromRequest, isAdminMfaSatisfied } from './services/sessions';
 
@@ -23,6 +24,13 @@ export async function dispatchApiRequest(
   const urlObj = new URL(rawUrl || '/', 'http://localhost');
   const pathOnly = urlObj.pathname.replace(/^\/api/, '') || '/';
   const startedAt = performance.now();
+
+  const corsAllowed = applyCorsHeaders(req, res);
+  if (req.method === 'OPTIONS') {
+    res.statusCode = corsAllowed ? 204 : 403;
+    res.end();
+    return;
+  }
   const correlationId =
     typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()
       ? req.headers['x-request-id'].trim().slice(0, 64)
@@ -96,6 +104,11 @@ export async function dispatchApiRequest(
   }
 
   try {
+    if (pathOnly.startsWith('/app/')) {
+      const handled = await handleAppReleaseRoute(pathOnly.slice('/app'.length), req, res);
+      if (handled) return;
+    }
+
     if (pathOnly === '/jobs/qstash') {
       const handled = await handleQstashCallback(req, res);
       if (handled) return;

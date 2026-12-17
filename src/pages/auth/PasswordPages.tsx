@@ -7,6 +7,7 @@ import { evaluatePasswordStrength, maskEmailAddress } from '../../utils/security
 import { BrandLogo } from '../../components/ui/BrandLogo';
 import { TurnstileWidget } from '../../components/ui/TurnstileWidget';
 import { OtpSixDigitInput, PasswordStrengthField } from '../../components/auth/OtpAndPasswordWidgets';
+import { isNativeAndroid, startNativePkceBrowserFlow } from '../../lib/native';
 
 export function ForgotPasswordPage() {
   const { sendPasswordReset, verifyRecoveryOtp, completeRecoveryReset, settings } = useAuth();
@@ -84,6 +85,58 @@ export function ForgotPasswordPage() {
     showToast('Password updated and active sessions revoked', { variant: 'success' });
     setStep('done');
   };
+
+  if (isNativeAndroid()) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4 bg-[#F8FAFC] dark:bg-[#09090B]">
+        <div className="w-full max-w-md space-y-6">
+          <div className="flex items-center justify-between">
+            <Link to="/login" className="inline-flex items-center gap-1.5 text-sm text-[#64748B] hover:text-[#0F172A] dark:hover:text-white">
+              <ArrowLeft className="w-4 h-4" />
+              Back to Login
+            </Link>
+            <BrandLogo />
+          </div>
+          <div className="card-surface p-7 shadow-card space-y-4">
+            <div className="flex items-center gap-2.5">
+              <div className="w-10 h-10 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-[#4F46E5] dark:text-[#818CF8] flex items-center justify-center">
+                <KeyRound className="w-5 h-5" />
+              </div>
+              <div>
+                <h1 className="font-display text-lg font-bold">Password Recovery</h1>
+                <p className="text-xs text-[#64748B] dark:text-[#A1A1AA]">
+                  Opens securely in your system browser for Cloudflare Turnstile verification and OTP reset.
+                </p>
+              </div>
+            </div>
+            {errorMsg && (
+              <div role="alert" className="p-3 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 text-xs text-[#DC2626] dark:text-red-300">
+                {errorMsg}
+              </div>
+            )}
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={async () => {
+                setErrorMsg(null);
+                setSubmitting(true);
+                try {
+                  await startNativePkceBrowserFlow('/forgot-password');
+                } catch (err) {
+                  setErrorMsg(err instanceof Error ? err.message : 'Unable to launch system browser.');
+                } finally {
+                  setSubmitting(false);
+                }
+              }}
+              className="w-full py-3 rounded-xl bg-[#4F46E5] hover:bg-[#4338CA] text-white font-semibold text-sm transition-colors disabled:opacity-60"
+            >
+              {submitting ? 'Opening Browser...' : 'Reset Password in Browser'}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen flex items-center justify-center p-4 bg-[#F8FAFC] dark:bg-[#09090B]">

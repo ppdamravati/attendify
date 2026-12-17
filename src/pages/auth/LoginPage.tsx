@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, CheckCircle2, Eye, EyeOff, Lock, Mail, MailCheck, ShieldCheck } from 'lucide-react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { ArrowLeft, CheckCircle2, ExternalLink, Eye, EyeOff, Lock, Mail, MailCheck, ShieldCheck, Smartphone } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
+import { isNativeAndroid, isNativeApp, startNativePkceBrowserFlow } from '../../lib/native';
 import { BrandLogo } from '../../components/ui/BrandLogo';
 import { ConnectivityBanner } from '../../components/ui/ConnectivityBanner';
 import { isTurnstileConfigured, TurnstileWidget } from '../../components/ui/TurnstileWidget';
@@ -14,9 +15,12 @@ export function LoginPage() {
     signIn,
     verifyMfaLogin,
     verifyLoginEmailOtp,
+    signInWithNativeBrowser,
+    signOut,
     mfaFactorIdRequired,
     emailChallengeRequired,
     loginCaptchaRequired,
+    restricted = false,
     user,
     profile,
     sessionExpired,
@@ -24,6 +28,10 @@ export function LoginPage() {
   } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const nativeNext = searchParams.get('native_next');
+  const safeNativeNext = nativeNext && nativeNext.startsWith('/auth/native-bridge?') ? nativeNext : null;
+  const nativeApp = isNativeApp();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -51,10 +59,14 @@ export function LoginPage() {
   );
 
   useEffect(() => {
-    if (user && profile && !mfaFactorIdRequired && !emailChallengeRequired) {
+    if (user && profile && !restricted && !mfaFactorIdRequired && !emailChallengeRequired) {
+      if (safeNativeNext && !nativeApp) {
+        navigate(safeNativeNext, { replace: true });
+        return;
+      }
       navigate(routeByStatusAndRole(profile.role, profile.status), { replace: true });
     }
-  }, [user, profile, mfaFactorIdRequired, emailChallengeRequired, navigate, routeByStatusAndRole]);
+  }, [user, profile, restricted, mfaFactorIdRequired, emailChallengeRequired, navigate, routeByStatusAndRole, safeNativeNext, nativeApp]);
 
   const handleTurnstileVerify = useCallback((token: string) => setTurnstileToken(token), []);
   const handleTurnstileExpire = useCallback(() => setTurnstileToken(undefined), []);
@@ -94,6 +106,10 @@ export function LoginPage() {
     }
 
     showToast('Welcome back', { variant: 'success' });
+    if (safeNativeNext && !nativeApp) {
+      navigate(safeNativeNext, { replace: true });
+      return;
+    }
     navigate(routeByStatusAndRole(res.role, res.accountStatus), { replace: true });
   };
 
@@ -112,6 +128,10 @@ export function LoginPage() {
       return;
     }
     showToast('Two-factor verification passed', { variant: 'success' });
+    if (safeNativeNext && !nativeApp) {
+      navigate(safeNativeNext, { replace: true });
+      return;
+    }
     navigate(getDashboardPathForRole(res.role), { replace: true });
   };
 
@@ -126,11 +146,25 @@ export function LoginPage() {
       return;
     }
     showToast('Device verified', { variant: 'success' });
+    if (safeNativeNext && !nativeApp) {
+      navigate(safeNativeNext, { replace: true });
+      return;
+    }
     navigate(getDashboardPathForRole(res.role), { replace: true });
   };
 
+  const handleLaunchNativeAuth = async () => {
+    setErrorMsg(null);
+    setSubmitting(true);
+    const res = await signInWithNativeBrowser();
+    setSubmitting(false);
+    if (res.error) {
+      setErrorMsg(res.error);
+    }
+  };
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-[#09090B]">
+    <div className="min-h-screen pt-safe pb-safe flex flex-col bg-[#F8FAFC] dark:bg-[#09090B]">
       <ConnectivityBanner />
 
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-2">
@@ -195,7 +229,7 @@ export function LoginPage() {
           </p>
         </div>
 
-        <div className="flex flex-col justify-center items-center p-5 sm:p-10">
+        <div className="flex flex-col justify-center items-center p-5 pt-[max(1.25rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:p-10">
           <div className="w-full max-w-md space-y-6">
             <div className="flex lg:hidden items-center justify-between">
               <Link
@@ -245,7 +279,46 @@ export function LoginPage() {
                 </div>
               )}
 
-              {mfaFactorIdRequired ? (
+              {nativeApp && isNativeAndroid() ? (
+                <div className="space-y-4">
+                  <div className="rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/30 p-4 space-y-2">
+                    <div className="flex items-center gap-2 text-xs font-bold text-[#4F46E5] dark:text-[#818CF8]">
+                      <Smartphone className="w-4 h-4 shrink-0" />
+                      Secure Browser Verification (PKCE + Keystore)
+                    </div>
+                    <p className="text-xs text-[#64748B] dark:text-[#A1A1AA] leading-relaxed">
+                      Attendify opens an encrypted Chrome tab to complete Cloudflare Turnstile, Argon2id sign-in, student trusted-device verification, or admin TOTP MFA, then returns you safely to the app.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleLaunchNativeAuth()}
+                    disabled={submitting}
+                    className="btn-primary w-full"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                    {submitting ? 'Opening Secure Sign-In...' : 'Continue with Attendify Sign-In'}
+                  </button>
+
+                  <div className="grid grid-cols-2 gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void startNativePkceBrowserFlow('/register')}
+                      className="btn-secondary text-xs py-2.5"
+                    >
+                      Register Student
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void startNativePkceBrowserFlow('/forgot-password')}
+                      className="btn-secondary text-xs py-2.5"
+                    >
+                      Forgot Password
+                    </button>
+                  </div>
+                </div>
+              ) : mfaFactorIdRequired ? (
                 <form onSubmit={handleMfaSubmit} className="space-y-4">
                   <div className="flex items-center gap-2 text-xs font-semibold text-[#4F46E5]">
                     <ShieldCheck className="w-4 h-4" />
@@ -262,6 +335,18 @@ export function LoginPage() {
                   <button type="submit" disabled={submitting || !mfaCode.trim()} className="btn-primary w-full">
                     {submitting ? 'Verifying...' : 'Verify & Sign In'}
                   </button>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={async () => {
+                      setErrorMsg(null);
+                      setInfoMsg(null);
+                      await signOut().catch(() => undefined);
+                    }}
+                    className="btn-secondary w-full text-xs"
+                  >
+                    Use a different account
+                  </button>
                 </form>
               ) : emailChallengeRequired ? (
                 <form onSubmit={handleEmailChallengeSubmit} className="space-y-4">
@@ -275,6 +360,19 @@ export function LoginPage() {
                   <OtpSixDigitInput value={emailOtpCode} onChange={setEmailOtpCode} disabled={submitting} autoFocus />
                   <button type="submit" disabled={submitting || emailOtpCode.length < 6} className="btn-primary w-full">
                     {submitting ? 'Verifying Device...' : 'Verify Device & Continue'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={async () => {
+                      setErrorMsg(null);
+                      setInfoMsg(null);
+                      setEmailOtpCode('');
+                      await signOut().catch(() => undefined);
+                    }}
+                    className="btn-secondary w-full text-xs"
+                  >
+                    Start fresh / Sign in again
                   </button>
                 </form>
               ) : (
@@ -359,22 +457,24 @@ export function LoginPage() {
                 </form>
               )}
 
-              <div className="pt-4 border-t border-[#E2E8F0] dark:border-[#3F3F46] space-y-3 text-center">
-                <p className="text-xs text-[#64748B] dark:text-[#A1A1AA]">
-                  New student?{' '}
-                  <Link
-                    to="/register"
-                    className="font-semibold text-[#4F46E5] dark:text-[#818CF8] hover:underline"
-                  >
-                    Create Student Account
-                  </Link>
-                </p>
-                <div className="flex items-center justify-center gap-4 text-[11px] text-[#64748B] dark:text-[#A1A1AA]">
-                  <Link to="/privacy" className="hover:underline">
+              <div className="pt-4 border-t border-[#E2E8F0] dark:border-[#3F3F46] space-y-2 text-center">
+                {!(nativeApp && isNativeAndroid()) && (
+                  <p className="text-xs text-[#64748B] dark:text-[#A1A1AA]">
+                    New student?{' '}
+                    <Link
+                      to="/register"
+                      className="font-semibold text-[#4F46E5] dark:text-[#818CF8] hover:underline"
+                    >
+                      Create Student Account
+                    </Link>
+                  </p>
+                )}
+                <div className="flex items-center justify-center gap-3 text-[11px] text-[#64748B] dark:text-[#A1A1AA]">
+                  <Link to="/privacy" className="inline-flex items-center py-2 px-2 hover:underline">
                     Privacy Policy
                   </Link>
                   <span>&middot;</span>
-                  <Link to="/terms" className="hover:underline">
+                  <Link to="/terms" className="inline-flex items-center py-2 px-2 hover:underline">
                     Terms of Use
                   </Link>
                 </div>

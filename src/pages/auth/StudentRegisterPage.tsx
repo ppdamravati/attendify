@@ -20,6 +20,7 @@ import { BrandLogo } from '../../components/ui/BrandLogo';
 import { ConnectivityBanner } from '../../components/ui/ConnectivityBanner';
 import { isTurnstileConfigured, TurnstileWidget } from '../../components/ui/TurnstileWidget';
 import { OtpSixDigitInput, PasswordStrengthField } from '../../components/auth/OtpAndPasswordWidgets';
+import { isNativeAndroid, startNativePkceBrowserFlow } from '../../lib/native';
 
 type RegistrationStep = 'info' | 'otp' | 'password';
 type OtpUiState = 'idle' | 'verifying' | 'verified' | 'incorrect' | 'expired' | 'locked' | 'delivery_error';
@@ -241,6 +242,68 @@ export function StudentRegisterPage() {
   const activeIndex = steps.findIndex((s) => s.key === step);
   const minsLeft = Math.floor(otpExpirySec / 60);
   const secsLeft = String(otpExpirySec % 60).padStart(2, '0');
+
+  if (isNativeAndroid()) {
+    return (
+      <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-[#09090B]">
+        <ConnectivityBanner />
+        <div className="flex-1 flex items-center justify-center p-4 sm:p-6">
+          <div className="w-full max-w-md space-y-5">
+            <div className="flex items-center justify-between">
+              <Link
+                to="/login"
+                className="inline-flex items-center gap-1.5 text-sm text-[#64748B] dark:text-[#A1A1AA] hover:text-[#0F172A] dark:hover:text-white"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Back to Sign In
+              </Link>
+              <BrandLogo />
+            </div>
+            <div className="card-surface p-6 sm:p-8 shadow-card space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-[#4F46E5] dark:text-[#818CF8] flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-5 h-5" />
+                </div>
+                <div>
+                  <h1 className="font-display text-xl font-bold">Student Registration</h1>
+                  <p className="text-xs text-[#64748B] dark:text-[#A1A1AA]">
+                    Opens in your secure system browser so Cloudflare Turnstile and email verification run on the verified Attendify domain.
+                  </p>
+                </div>
+              </div>
+              {errorMsg && (
+                <div role="alert" className="p-3 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 text-xs text-[#DC2626] dark:text-red-300">
+                  {errorMsg}
+                </div>
+              )}
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={async () => {
+                  setErrorMsg(null);
+                  setSubmitting(true);
+                  try {
+                    await startNativePkceBrowserFlow('/register');
+                  } catch (err) {
+                    setErrorMsg(err instanceof Error ? err.message : 'Unable to launch system browser.');
+                  } finally {
+                    setSubmitting(false);
+                  }
+                }}
+                className="w-full py-3 rounded-xl bg-[#4F46E5] hover:bg-[#4338CA] text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+              >
+                {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
+                Continue Registration in Browser
+              </button>
+              <p className="text-xs text-center text-[#64748B] dark:text-[#A1A1AA]">
+                After submitting and receiving approval, return to Attendify and sign in.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-[#09090B]">

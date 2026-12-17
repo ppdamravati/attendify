@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
+import { syncNativeStatusBar } from '../lib/native';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 
@@ -43,6 +44,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       root.classList.remove('dark');
     }
     localStorage.setItem('attendify-theme', theme);
+    void syncNativeStatusBar(resolvedTheme);
   }, [theme, resolvedTheme]);
 
   const toggleTheme = () =>

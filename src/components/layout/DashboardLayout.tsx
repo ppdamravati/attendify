@@ -33,6 +33,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Smartphone,
   Sun,
   TrendingUp,
   User,
@@ -43,6 +44,7 @@ import {
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { prefetchRouteChunk } from '../../lib/prefetch';
+import { triggerNativeHaptic } from '../../lib/native';
 import { apiRequest } from '../../utils/apiClient';
 import { BrandLogo } from '../ui/BrandLogo';
 import { ConnectivityBanner, usePwaInstall } from '../ui/ConnectivityBanner';
@@ -93,6 +95,7 @@ const STUDENT_NAV: NavItem[] = [
 const ADMIN_NAV: NavItem[] = [
   { label: 'Overview', to: '/admin/dashboard', icon: LayoutDashboard, end: true },
   { label: 'System Health', to: '/admin/system-health', icon: Activity },
+  { label: 'Android Releases', to: '/admin/releases', icon: Smartphone },
   { label: 'Security Center', to: '/admin/security-center', icon: ShieldCheck },
   { label: 'Email Studio & Quota', to: '/admin/email-center', icon: Megaphone },
   { label: 'Pending Registrations', to: '/admin/registrations', icon: UserCheck },
@@ -442,15 +445,16 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
         )}
 
         <div className={`flex-1 flex flex-col min-w-0 transition-all duration-200 ${collapsed ? 'lg:pl-20' : 'lg:pl-64'}`}>
-          <header className="no-print sticky top-0 z-20 h-16 bg-white/90 dark:bg-[#18181B]/90 backdrop-blur border-b border-[#E2E8F0] dark:border-[#3F3F46] px-4 sm:px-6 flex items-center justify-between gap-3">
+          <header className="no-print pt-safe sticky top-0 z-20 min-h-[4rem] bg-white/90 dark:bg-[#18181B]/90 backdrop-blur-md border-b border-[#E2E8F0] dark:border-[#3F3F46] px-4 sm:px-6 flex items-center justify-between gap-3 relative">
+            <div className="absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-[#4F46E5] via-[#6366F1] to-[#10B981]" />
             <div className="flex items-center gap-2.5 min-w-0">
-              <button type="button" onClick={() => setSidebarOpen(true)} aria-label="Open menu" className="lg:hidden p-2 rounded-lg text-[#0F172A] dark:text-[#FAFAFA] hover:bg-slate-100 dark:hover:bg-[#27272A]">
+              <button type="button" onClick={() => setSidebarOpen(true)} aria-label="Open menu" className="lg:hidden p-2 rounded-xl text-[#0F172A] dark:text-[#FAFAFA] hover:bg-slate-100 dark:hover:bg-[#27272A] transition-colors">
                 <Menu className="w-5 h-5" />
               </button>
               <button
                 type="button"
                 onClick={() => setPaletteOpen(true)}
-                className="flex items-center gap-2 px-3 py-2 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] bg-[#F8FAFC] dark:bg-[#09090B] text-xs text-[#64748B] dark:text-[#A1A1AA] hover:border-[#818CF8]"
+                className="flex items-center gap-2 px-3.5 py-2 rounded-xl border border-[#E2E8F0] dark:border-[#3F3F46] bg-[#F8FAFC] dark:bg-[#09090B] text-xs text-[#64748B] dark:text-[#A1A1AA] hover:border-[#818CF8] transition-colors"
               >
                 <Search className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">Search pages, subjects...</span>
@@ -462,7 +466,7 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
             </div>
 
             <div className="flex items-center gap-2">
-              <button type="button" onClick={toggleTheme} aria-label="Toggle theme" className="p-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B] dark:text-[#A1A1AA] hover:bg-slate-100 dark:hover:bg-[#27272A]">
+              <button type="button" onClick={toggleTheme} aria-label="Toggle theme" className="p-2.5 rounded-xl border border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B] dark:text-[#A1A1AA] hover:bg-slate-100 dark:hover:bg-[#27272A] transition-colors">
                 {resolvedTheme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
               <div className="relative">
@@ -471,11 +475,11 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
                   onClick={() => setNotifPopoverOpen((o) => !o)}
                   aria-label="Notifications"
                   aria-expanded={notifPopoverOpen}
-                  className="relative p-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B] dark:text-[#A1A1AA] hover:bg-slate-100 dark:hover:bg-[#27272A]"
+                  className="relative p-2.5 rounded-xl border border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B] dark:text-[#A1A1AA] hover:bg-slate-100 dark:hover:bg-[#27272A] transition-colors"
                 >
                   <Bell className="w-4 h-4" />
                   {unreadCount > 0 && (
-                    <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#DC2626] text-white text-[10px] font-bold flex items-center justify-center">
+                    <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#DC2626] text-white text-[10px] font-bold flex items-center justify-center ring-2 ring-white dark:ring-[#18181B]">
                       {unreadCount > 9 ? '9+' : unreadCount}
                     </span>
                   )}
@@ -519,6 +523,13 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
                   </>
                 )}
               </div>
+              <Link
+                to={`/${role}/profile`}
+                aria-label="Account profile"
+                className="sm:hidden w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-100 to-indigo-50 dark:from-indigo-950/80 dark:to-indigo-900/50 border border-indigo-200/70 dark:border-indigo-800/60 text-[#4F46E5] dark:text-[#818CF8] font-bold text-xs flex items-center justify-center"
+              >
+                {(profile?.full_name ?? 'U').slice(0, 2).toUpperCase()}
+              </Link>
               <Link to={`/${role}/profile`} className="hidden sm:flex items-center gap-2.5 pl-2 border-l border-[#E2E8F0] dark:border-[#3F3F46]">
                 <div className="w-8 h-8 rounded-full bg-indigo-100 dark:bg-indigo-950/70 text-[#4F46E5] dark:text-[#818CF8] font-bold text-xs flex items-center justify-center">
                   {(profile?.full_name ?? 'U').slice(0, 2).toUpperCase()}
@@ -531,11 +542,11 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
             </div>
           </header>
 
-          <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-24 lg:pb-8 max-w-7xl w-full mx-auto min-w-0">
+          <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-[calc(6rem+env(safe-area-inset-bottom))] lg:pb-8 max-w-7xl w-full mx-auto min-w-0">
             {children}
           </main>
 
-          <nav aria-label="Mobile navigation" className="no-print lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#18181B]/95 backdrop-blur border-t border-[#E2E8F0] dark:border-[#3F3F46] grid grid-cols-5 px-1 pt-1.5 pb-safe">
+          <nav aria-label="Mobile navigation" className="no-print lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#18181B]/95 backdrop-blur-md border-t border-[#E2E8F0] dark:border-[#3F3F46] shadow-[0_-6px_28px_rgba(15,23,42,0.08)] dark:shadow-[0_-6px_28px_rgba(0,0,0,0.45)] grid grid-cols-5 px-1.5 pt-1.5 pb-safe">
             {bottomNavItems.map((item) => {
               const Icon = item.icon;
               const isProminent = 'prominent' in item && item.prominent;
@@ -544,20 +555,28 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
                   key={item.to}
                   to={item.to}
                   end={item.end}
+                  onClick={() => void triggerNativeHaptic('light')}
                   className={({ isActive }) =>
-                    `flex flex-col items-center justify-center py-1 rounded-lg text-[11px] font-medium min-h-[44px] ${
+                    `relative flex flex-col items-center justify-center py-1.5 rounded-xl text-[11px] font-medium min-h-[48px] transition-all duration-150 active:scale-95 ${
                       isProminent
                         ? isActive
-                          ? 'text-white bg-[#4F46E5] mx-1 shadow-sm'
-                          : 'text-[#4F46E5] dark:text-[#818CF8] bg-indigo-50 dark:bg-indigo-950/60 mx-1'
+                          ? 'text-white bg-gradient-to-br from-[#4F46E5] to-[#6366F1] mx-1 shadow-md shadow-indigo-500/30'
+                          : 'text-[#4F46E5] dark:text-[#818CF8] bg-indigo-50/90 dark:bg-indigo-950/60 border border-indigo-200/70 dark:border-indigo-800/50 mx-1'
                         : isActive
-                        ? 'text-[#4F46E5] dark:text-[#818CF8]'
+                        ? 'text-[#4F46E5] dark:text-[#818CF8] bg-indigo-50/60 dark:bg-indigo-950/30'
                         : 'text-[#64748B] dark:text-[#A1A1AA]'
                     }`
                   }
                 >
-                  <Icon className="w-5 h-5 mb-0.5" />
-                  <span className="truncate max-w-[64px]">{item.label}</span>
+                  {({ isActive }) => (
+                    <>
+                      {!isProminent && isActive && (
+                        <span className="absolute top-0 w-6 h-0.5 rounded-full bg-[#4F46E5] dark:bg-[#818CF8]" />
+                      )}
+                      <Icon className="w-5 h-5 mb-0.5" />
+                      <span className="truncate max-w-[64px]">{item.label}</span>
+                    </>
+                  )}
                 </NavLink>
               );
             })}

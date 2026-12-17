@@ -3,13 +3,32 @@ import type { Session, User } from '@supabase/supabase-js';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { clearPrivateQueryCache, invalidateAttendanceQueries } from '../lib/queryClient';
 import { registerFcmDeviceToken, subscribeForegroundFcmMessages, unregisterFcmDeviceToken } from '../lib/fcmClient';
-import { apiRequest, invalidateInflightGetRequests, setCsrfToken } from '../utils/apiClient';
+import {
+  clearActiveNativeFcmToken,
+  clearNativeRefreshVault,
+  consumeMatchingNativePkceCallback,
+  getActiveNativeFcmToken,
+  getNativeDeviceKeyInfo,
+  isNativeAndroid,
+  loadNativeRefreshVault,
+  NATIVE_REDIRECT_URI,
+  startNativePkceBrowserFlow,
+  storeNativeRefreshVault,
+} from '../lib/native';
+import {
+  apiRequest,
+  invalidateInflightGetRequests,
+  setCsrfToken,
+  setNativeAccessToken,
+  setNativeRefreshHandler,
+} from '../utils/apiClient';
 import {
   CHUNK_RELOAD_GUARD_KEY,
   clearApplicationRuntimeCaches,
   clearSensitiveBrowserState,
   evaluatePasswordStrength,
   getDeviceFingerprint,
+  maskEmailAddress,
   PERSIST_SESSION_STORAGE_KEY,
   TAB_SESSION_STORAGE_KEY,
 } from '../utils/security';
@@ -29,6 +48,10 @@ export function hasCompleteRoleContext(payload: {
 
 const TAB_LIFECYCLE_CHANNEL = 'attendify-tab-lifecycle';
 const LOGOUT_SYNC_STORAGE_KEY = 'attendify-logout-broadcast';
+const TAB_INSTANCE_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `tab_${Math.random().toString(36).slice(2)}`;
 
 function markCurrentTabSessionActive(): void {
   if (typeof window === 'undefined') return;
@@ -128,6 +151,8 @@ interface SessionPayload {
   authenticated: boolean;
   restricted?: boolean;
   pendingChallengeId?: string | null;
+  accessToken?: string;
+  refreshToken?: string;
   csrfToken?: string;
   aalLevel?: 'aal1' | 'aal2';
   hasVerifiedMfa?: boolean;
@@ -151,6 +176,7 @@ interface AuthContextValue {
   parentLinks: ParentStudentLink[];
   settings: InstitutionSettings | null;
   loading: boolean;
+  restricted: boolean;
   authError: string | null;
   sessionExpired: boolean;
   mfaFactorIdRequired: string | null;
@@ -177,6 +203,9 @@ interface AuthContextValue {
     emailChallengeRequired?: EmailChallengeState;
   }>;
   verifyLoginEmailOtp: (code: string) => Promise<{ error: string | null; role?: UserRole }>;
+  signInWithNativeBrowser: () => Promise<{ error: string | null }>;
+  completeNativeBrowserLogin: (callbackUrl: string) => Promise<{ error: string | null; role?: UserRole }>;
+  nativeKeystoreKeyId: string | null;
   startStudentOtpSignup: (
     payload: StudentInfoPayload,
     turnstileToken?: string
@@ -218,6 +247,10 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
+// Single-flight mutex prevents concurrent 401 responses on Android from sending
+// duplicate refresh tokens and triggering reuse-revocation on /api/auth/native/token.
+let inflightNativeRefreshPromise: Promise<boolean> | null = null;
+
 function syntheticUserFromProfile(profile: Profile): User {
   return {
     id: profile.id,
@@ -241,6 +274,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [parentLinks, setParentLinks] = useState<ParentStudentLink[]>([]);
   const [settings, setSettings] = useState<InstitutionSettings | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [restricted, setRestricted] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState<boolean>(false);
   const [mfaFactorIdRequired, setMfaFactorIdRequired] = useState<string | null>(null);
@@ -248,10 +282,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [aalLevel, setAalLevel] = useState<'aal1' | 'aal2'>('aal1');
   const [hasVerifiedMfa, setHasVerifiedMfa] = useState<boolean>(false);
   const [loginCaptchaRequired, setLoginCaptchaRequired] = useState<boolean>(false);
+  const [nativeKeystoreKeyId, setNativeKeystoreKeyId] = useState<string | null>(null);
 
   const clearLocalAuthState = useCallback(() => {
     invalidateInflightGetRequests();
+    setNativeAccessToken(null);
     setCsrfToken(null);
+    void clearNativeRefreshVault();
     clearSensitiveBrowserState();
     clearPrivateQueryCache();
     clearApplicationRuntimeCaches();
@@ -265,6 +302,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setParentLinks([]);
     setMfaFactorIdRequired(null);
     setEmailChallengeRequired(null);
+    setRestricted(false);
     setAalLevel('aal1');
     setHasVerifiedMfa(false);
   }, []);
@@ -274,6 +312,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return false;
     }
     markCurrentTabSessionActive();
+    if (payload.accessToken) {
+      setNativeAccessToken(payload.accessToken);
+    }
     if (payload.csrfToken) {
       setCsrfToken(payload.csrfToken);
     }
@@ -282,6 +323,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     const prof = payload.profile;
+    const isRestricted = Boolean(payload.restricted) || payload.authenticated === false;
+    setRestricted(isRestricted);
     setProfile(prof);
     setUser(syntheticUserFromProfile(prof));
     setTeacher(payload.teacher ?? null);
@@ -291,6 +334,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setParentLinks(payload.parentLinks ?? []);
     setAalLevel(payload.aalLevel ?? 'aal1');
     setHasVerifiedMfa(Boolean(payload.hasVerifiedMfa));
+    if (isRestricted) {
+      if (payload.pendingChallengeId) {
+        setEmailChallengeRequired({
+          challengeId: payload.pendingChallengeId,
+          maskedEmail: maskEmailAddress(prof.email),
+        });
+      } else if (prof.role === 'admin' && payload.hasVerifiedMfa && payload.aalLevel !== 'aal2') {
+        setMfaFactorIdRequired('totp-server');
+      }
+    } else {
+      setEmailChallengeRequired(null);
+      setMfaFactorIdRequired(null);
+    }
     return true;
   }, []);
 
@@ -338,11 +394,75 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const rotateNativeSessionFromVault = useCallback(async (): Promise<boolean> => {
+    if (!isNativeAndroid()) return false;
+    if (inflightNativeRefreshPromise) {
+      return inflightNativeRefreshPromise;
+    }
+    const run = (async (): Promise<boolean> => {
+      const stored = await loadNativeRefreshVault();
+      if (!stored?.refreshToken) return false;
+      const keyInfo = await getNativeDeviceKeyInfo();
+      if (keyInfo?.keystoreKeyId) {
+        setNativeKeystoreKeyId(keyInfo.keystoreKeyId);
+      }
+      const res = await apiRequest<SessionPayload>('/api/auth/native/token', {
+        method: 'POST',
+        body: {
+          grantType: 'refresh_token',
+          refreshToken: stored.refreshToken,
+          keystoreKeyId: keyInfo?.keystoreKeyId ?? stored.keystoreKeyId ?? undefined,
+        },
+      });
+      if (!res.ok || !res.data?.accessToken || !res.data?.profile) {
+        if (res.status === 401 || res.status === 403) {
+          await clearNativeRefreshVault();
+          setNativeAccessToken(null);
+          setCsrfToken(null);
+          setSessionExpired(true);
+        }
+        return false;
+      }
+      if (res.data.refreshToken) {
+        await storeNativeRefreshVault({
+          refreshToken: res.data.refreshToken,
+          userId: res.data.profile.id,
+          keystoreKeyId: keyInfo?.keystoreKeyId ?? stored.keystoreKeyId ?? null,
+        });
+      }
+      applyServerSession({ ...res.data, authenticated: true });
+      return true;
+    })().finally(() => {
+      inflightNativeRefreshPromise = null;
+    });
+    inflightNativeRefreshPromise = run;
+    return run;
+  }, [applyServerSession]);
+
   const refreshAuthData = useCallback(async () => {
     setLoading(true);
     setAuthError(null);
     try {
-      // 1. Primary Attendify 5.0 Independent HttpOnly Cookie Session
+      if (isNativeAndroid()) {
+        const keyInfo = await getNativeDeviceKeyInfo();
+        if (keyInfo?.keystoreKeyId) {
+          setNativeKeystoreKeyId(keyInfo.keystoreKeyId);
+        }
+        const refreshed = await rotateNativeSessionFromVault();
+        if (refreshed) {
+          setLoading(false);
+          return;
+        }
+        setUser(null);
+        setProfile(null);
+        setTeacher(null);
+        setStudent(null);
+        setApplication(null);
+        setLoading(false);
+        return;
+      }
+
+      // 1. Primary Attendify 5.0 Independent HttpOnly Cookie Session (Web / PWA)
       const res = await apiRequest<SessionPayload>('/api/auth/session', { method: 'GET' });
       if (!res.ok) {
         setAuthError(res.error ?? 'Unable to verify your session.');
@@ -399,12 +519,107 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setTeacher(null);
       setStudent(null);
       setApplication(null);
+      setRestricted(false);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Unable to reach Attendify authentication service.');
     } finally {
       setLoading(false);
     }
-  }, [applyServerSession, loadLegacySupabaseContext]);
+  }, [applyServerSession, loadLegacySupabaseContext, rotateNativeSessionFromVault]);
+
+  const completeNativeBrowserLogin = useCallback(
+    async (callbackUrl: string): Promise<{ error: string | null; role?: UserRole }> => {
+      const parsed = await consumeMatchingNativePkceCallback(callbackUrl);
+      if (!parsed.ok) {
+        if (parsed.ignored) return { error: null };
+        const msg = parsed.error ?? 'Mobile authorization failed.';
+        setAuthError(msg);
+        return { error: msg };
+      }
+
+      const keyInfo = await getNativeDeviceKeyInfo();
+      if (keyInfo?.keystoreKeyId) {
+        setNativeKeystoreKeyId(keyInfo.keystoreKeyId);
+      }
+
+      const res = await apiRequest<SessionPayload>('/api/auth/native/token', {
+        method: 'POST',
+        body: {
+          grantType: 'authorization_code',
+          code: parsed.code,
+          codeVerifier: parsed.codeVerifier,
+          redirectUri: parsed.redirectUri,
+          clientId: parsed.clientId,
+          keystoreKeyId: keyInfo?.keystoreKeyId,
+        },
+      });
+
+      if (!res.ok || !res.data?.accessToken || !res.data?.profile) {
+        const msg = res.error ?? 'Unable to complete native authorization exchange.';
+        setAuthError(msg);
+        return { error: msg };
+      }
+
+      if (res.data.refreshToken) {
+        await storeNativeRefreshVault({
+          refreshToken: res.data.refreshToken,
+          userId: res.data.profile.id,
+          keystoreKeyId: keyInfo?.keystoreKeyId ?? null,
+        });
+      }
+
+      clearPrivateQueryCache();
+      setAuthError(null);
+      setSessionExpired(false);
+      applyServerSession({ ...res.data, authenticated: true });
+      return { error: null, role: res.data.profile.role };
+    },
+    [applyServerSession]
+  );
+
+  const signInWithNativeBrowser = useCallback(async (): Promise<{ error: string | null }> => {
+    try {
+      await startNativePkceBrowserFlow('/auth/native-bridge');
+      return { error: null };
+    } catch (err) {
+      return { error: err instanceof Error ? err.message : 'Unable to launch secure browser login.' };
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isNativeAndroid()) {
+      setNativeRefreshHandler(null);
+      return;
+    }
+    setNativeRefreshHandler(rotateNativeSessionFromVault);
+    let removed = false;
+    let urlHandle: { remove: () => Promise<void> } | null = null;
+    void import('@capacitor/app')
+      .then(async ({ App }) => {
+        if (removed) return;
+        const launch = await App.getLaunchUrl().catch(() => null);
+        if (!removed && launch?.url?.startsWith(NATIVE_REDIRECT_URI)) {
+          void completeNativeBrowserLogin(launch.url);
+        }
+        const handle = await App.addListener('appUrlOpen', ({ url }) => {
+          if (!removed && url?.startsWith(NATIVE_REDIRECT_URI)) {
+            void completeNativeBrowserLogin(url);
+          }
+        });
+        if (removed) {
+          void handle.remove();
+        } else {
+          urlHandle = handle;
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      removed = true;
+      setNativeRefreshHandler(null);
+      if (urlHandle) void urlHandle.remove().catch(() => undefined);
+    };
+  }, [completeNativeBrowserLogin, rotateNativeSessionFromVault]);
 
   useEffect(() => {
     void refreshAuthData();
@@ -427,9 +642,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (typeof BroadcastChannel !== 'undefined') {
       try {
         channel = new BroadcastChannel(TAB_LIFECYCLE_CHANNEL);
-        channel.onmessage = (event: MessageEvent<{ type?: string }>) => {
+        channel.onmessage = (event: MessageEvent<{ type?: string; senderId?: string }>) => {
+          if (event.data?.senderId === TAB_INSTANCE_ID) return;
           if (event.data?.type === 'ping') {
-            channel?.postMessage({ type: 'pong' });
+            channel?.postMessage({ type: 'pong', senderId: TAB_INSTANCE_ID });
           } else if (event.data?.type === 'logout') {
             clearLocalAuthState();
           }
@@ -567,11 +783,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     markCurrentTabSessionActive();
 
     if (res.data?.mfaRequired) {
+      if (res.data.csrfToken) setCsrfToken(res.data.csrfToken);
+      setRestricted(true);
       setMfaFactorIdRequired('totp-server');
       return { error: null, mfaRequired: true };
     }
 
     if (res.data?.emailChallengeRequired && res.data.challengeId) {
+      if (res.data.csrfToken) setCsrfToken(res.data.csrfToken);
+      setRestricted(true);
       const ch = {
         challengeId: res.data.challengeId,
         maskedEmail: res.data.maskedEmail ?? 'your email',
@@ -752,25 +972,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     invalidateInflightGetRequests();
     clearPrivateQueryCache();
     localStorage.setItem('attendify-manual-signout', '1');
+
+    // Revoke server credentials and push registrations BEFORE clearing in-memory tokens,
+    // Keystore vault, or broadcasting logout to tabs (prevents self-clearing mid-request).
+    await unregisterFcmDeviceToken();
+    const nativeFcmToken = isNativeAndroid() ? getActiveNativeFcmToken() : null;
+    if (nativeFcmToken) {
+      await apiRequest('/api/notifications/devices/unregister', {
+        method: 'POST',
+        body: { token: nativeFcmToken },
+      }).catch(() => undefined);
+      clearActiveNativeFcmToken();
+    }
+    const vaultRecord = isNativeAndroid() ? await loadNativeRefreshVault() : null;
+    if (isNativeAndroid()) {
+      await apiRequest('/api/auth/native/revoke', {
+        method: 'POST',
+        body: { refreshToken: vaultRecord?.refreshToken },
+      }).catch(() => undefined);
+      await clearNativeRefreshVault();
+    } else {
+      await apiRequest('/api/auth/logout', {
+        method: 'POST',
+        body: { forgetDevice: Boolean(options?.forgetDevice) },
+      });
+    }
+    if (isSupabaseConfigured) {
+      await supabase.auth.signOut().catch(() => undefined);
+    }
+
+    clearLocalAuthState();
     try {
       if (typeof BroadcastChannel !== 'undefined') {
         const ch = new BroadcastChannel(TAB_LIFECYCLE_CHANNEL);
-        ch.postMessage({ type: 'logout', ts: Date.now() });
+        ch.postMessage({ type: 'logout', ts: Date.now(), senderId: TAB_INSTANCE_ID });
         ch.close();
       }
       localStorage.setItem(LOGOUT_SYNC_STORAGE_KEY, String(Date.now()));
     } catch {
       // Ignore storage or channel errors during sign-out broadcast
     }
-    await unregisterFcmDeviceToken();
-    await apiRequest('/api/auth/logout', {
-      method: 'POST',
-      body: { forgetDevice: Boolean(options?.forgetDevice) },
-    });
-    if (isSupabaseConfigured) {
-      await supabase.auth.signOut().catch(() => undefined);
-    }
-    clearLocalAuthState();
   };
 
   const revokeOtherSessions = async () => {
@@ -848,6 +1089,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         parentLinks,
         settings,
         loading,
+        restricted,
         authError,
         sessionExpired,
         mfaFactorIdRequired,
@@ -858,6 +1100,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         signIn,
         verifyMfaLogin,
         verifyLoginEmailOtp,
+        signInWithNativeBrowser,
+        completeNativeBrowserLogin,
+        nativeKeystoreKeyId,
         startStudentOtpSignup,
         verifyStudentSignupOtp,
         completeStudentSignupPassword,

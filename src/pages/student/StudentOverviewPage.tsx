@@ -230,14 +230,14 @@ export function StudentOverviewPage() {
           </p>
         </div>
 
-        <div className="flex flex-wrap gap-2">
-          <Link to="/student/qr-checkin" className="btn-secondary">QR Check-In</Link>
-          <Link to="/student/eligibility" className="btn-secondary">Eligibility</Link>
-          <Link to="/student/fines" className="btn-secondary">Fines</Link>
-          <Link to="/student/calculator" className="btn-secondary">
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1 sm:pb-0 sm:flex-wrap w-full sm:w-auto">
+          <Link to="/student/qr-checkin" className="btn-secondary shrink-0 rounded-xl px-3.5 py-2 min-h-[40px] text-xs sm:text-sm">QR Check-In</Link>
+          <Link to="/student/eligibility" className="btn-secondary shrink-0 rounded-xl px-3.5 py-2 min-h-[40px] text-xs sm:text-sm">Eligibility</Link>
+          <Link to="/student/fines" className="btn-secondary shrink-0 rounded-xl px-3.5 py-2 min-h-[40px] text-xs sm:text-sm">Fines</Link>
+          <Link to="/student/calculator" className="btn-secondary shrink-0 rounded-xl px-3.5 py-2 min-h-[40px] text-xs sm:text-sm">
             <Calculator className="w-4 h-4" /> Predictor
           </Link>
-          <Link to="/student/recovery" className="btn-primary">
+          <Link to="/student/recovery" className="btn-primary shrink-0 rounded-xl px-3.5 py-2 min-h-[40px] text-xs sm:text-sm shadow-sm shadow-indigo-500/20">
             <TrendingUp className="w-4 h-4" /> Recovery Plan
           </Link>
         </div>
@@ -311,7 +311,7 @@ export function StudentOverviewPage() {
 
       {/* Primary Attendance Hero Card + Next Lecture Countdown */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-        <div className="lg:col-span-2 card-surface p-6 flex flex-col sm:flex-row items-center gap-6">
+        <div className="lg:col-span-2 hero-card-surface p-6 flex flex-col sm:flex-row items-center gap-6">
           {/* Animated SVG Circular Progress Ring */}
           <div className="relative w-36 h-36 shrink-0 flex items-center justify-center">
             <svg className="w-36 h-36 -rotate-90" viewBox="0 0 128 128" aria-label={`Overall attendance ${totals.pct}%`}>
@@ -395,29 +395,41 @@ export function StudentOverviewPage() {
 
       {/* Compact KPI Row */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="card-surface p-4">
-          <p className="text-xs font-semibold text-[#64748B] dark:text-[#A1A1AA] flex items-center gap-1.5">
-            <CheckCircle2 className="w-3.5 h-3.5 text-[#059669]" /> Lectures Attended
-          </p>
-          <p className="mt-1.5 text-2xl font-bold tabular-metrics text-[#059669]">{totals.effective}</p>
+        <div className="card-surface p-4 hover:border-emerald-300/80 dark:hover:border-emerald-800/70">
+          <div className="flex items-center gap-2">
+            <span className="w-7 h-7 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 text-[#059669] flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-4 h-4" />
+            </span>
+            <p className="text-xs font-semibold text-[#64748B] dark:text-[#A1A1AA]">Lectures Attended</p>
+          </div>
+          <p className="mt-2.5 text-2xl font-bold tabular-metrics text-[#059669]">{totals.effective}</p>
         </div>
-        <div className="card-surface p-4">
-          <p className="text-xs font-semibold text-[#64748B] dark:text-[#A1A1AA] flex items-center gap-1.5">
-            <XCircle className="w-3.5 h-3.5 text-[#DC2626]" /> Lectures Missed
-          </p>
-          <p className="mt-1.5 text-2xl font-bold tabular-metrics text-[#DC2626]">{totals.absent}</p>
+        <div className="card-surface p-4 hover:border-red-300/80 dark:hover:border-red-800/70">
+          <div className="flex items-center gap-2">
+            <span className="w-7 h-7 rounded-lg bg-red-50 dark:bg-red-950/50 text-[#DC2626] flex items-center justify-center shrink-0">
+              <XCircle className="w-4 h-4" />
+            </span>
+            <p className="text-xs font-semibold text-[#64748B] dark:text-[#A1A1AA]">Lectures Missed</p>
+          </div>
+          <p className="mt-2.5 text-2xl font-bold tabular-metrics text-[#DC2626]">{totals.absent}</p>
         </div>
-        <div className="card-surface p-4">
-          <p className="text-xs font-semibold text-[#64748B] dark:text-[#A1A1AA] flex items-center gap-1.5">
-            <Clock className="w-3.5 h-3.5 text-[#4F46E5]" /> Today&apos;s Lectures
-          </p>
-          <p className="mt-1.5 text-2xl font-bold tabular-metrics">{todayLectures.length}</p>
+        <div className="card-surface p-4 hover:border-indigo-300/80 dark:hover:border-indigo-800/70">
+          <div className="flex items-center gap-2">
+            <span className="w-7 h-7 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 text-[#4F46E5] dark:text-[#818CF8] flex items-center justify-center shrink-0">
+              <Clock className="w-4 h-4" />
+            </span>
+            <p className="text-xs font-semibold text-[#64748B] dark:text-[#A1A1AA]">Today&apos;s Lectures</p>
+          </div>
+          <p className="mt-2.5 text-2xl font-bold tabular-metrics">{todayLectures.length}</p>
         </div>
-        <div className="card-surface p-4">
-          <p className="text-xs font-semibold text-[#64748B] dark:text-[#A1A1AA] flex items-center gap-1.5">
-            <AlertTriangle className="w-3.5 h-3.5 text-[#D97706]" /> Below Target
-          </p>
-          <p className="mt-1.5 text-2xl font-bold tabular-metrics">{totals.belowMin.length}</p>
+        <div className="card-surface p-4 hover:border-amber-300/80 dark:hover:border-amber-800/70">
+          <div className="flex items-center gap-2">
+            <span className="w-7 h-7 rounded-lg bg-amber-50 dark:bg-amber-950/50 text-[#D97706] flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-4 h-4" />
+            </span>
+            <p className="text-xs font-semibold text-[#64748B] dark:text-[#A1A1AA]">Below Target</p>
+          </div>
+          <p className="mt-2.5 text-2xl font-bold tabular-metrics">{totals.belowMin.length}</p>
         </div>
       </div>
 

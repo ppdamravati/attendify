@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, Navigate } from 'react-router-dom';
 import {
   Activity,
   ArrowRight,
@@ -23,11 +23,13 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
-import { BrandLogo } from '../components/ui/BrandLogo';
+import { BrandLogo, BrandedLoader } from '../components/ui/BrandLogo';
+import { AndroidAppDownloadSection } from '../components/shared/AndroidAppDownloadSection';
 import { ConnectivityBanner } from '../components/ui/ConnectivityBanner';
 import { useTheme } from '../contexts/ThemeContext';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
+import { isNativeApp } from '../lib/native';
 import { supabase } from '../lib/supabase';
 import { getDashboardPathForRole } from '../components/routes/ProtectedRoute';
 
@@ -104,8 +106,9 @@ const FAQS = [
 
 export function LandingPage() {
   const { resolvedTheme, toggleTheme } = useTheme();
-  const { user, profile } = useAuth();
+  const { user, profile, loading, restricted = false } = useAuth();
   const { showToast } = useToast();
+  const nativeApp = isNativeApp();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [showcaseTab, setShowcaseTab] = useState<'overview' | 'subjects' | 'calculator' | 'recording'>('overview');
   const [openFaq, setOpenFaq] = useState<number | null>(0);
@@ -145,12 +148,27 @@ export function LandingPage() {
     showToast('Demo inquiry submitted successfully', { variant: 'success' });
   };
 
+  if (nativeApp) {
+    if (loading) {
+      return <BrandedLoader message="Restoring Attendify session..." />;
+    }
+    if (user && profile && !restricted) {
+      if (profile.status !== 'active') {
+        const path = ['suspended', 'inactive', 'disabled', 'rejected'].includes(profile.status)
+          ? '/account/restricted'
+          : '/account/pending';
+        return <Navigate to={path} replace />;
+      }
+      return <Navigate to={getDashboardPathForRole(profile.role)} replace />;
+    }
+  }
+
   return (
     <div id="home" className="min-h-screen bg-[#F8FAFC] dark:bg-[#09090B] text-[#0F172A] dark:text-[#FAFAFA]">
       <ConnectivityBanner />
 
       {/* Sticky Responsive Header */}
-      <header className="sticky top-0 z-30 bg-white/90 dark:bg-[#09090B]/90 backdrop-blur border-b border-[#E2E8F0] dark:border-[#3F3F46]">
+      <header className="pt-safe sticky top-0 z-30 bg-white/90 dark:bg-[#09090B]/90 backdrop-blur border-b border-[#E2E8F0] dark:border-[#3F3F46]">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
           <Link to="/" aria-label="Attendify Home">
             <BrandLogo showTagline />
@@ -169,6 +187,11 @@ export function LandingPage() {
             <a href="#about" className="hover:text-[#4F46E5] dark:hover:text-[#818CF8] transition-colors">
               About
             </a>
+            {!nativeApp && (
+              <a href="#android-app" className="hover:text-[#4F46E5] dark:hover:text-[#818CF8] transition-colors">
+                Android App
+              </a>
+            )}
             <a href="#faq" className="hover:text-[#4F46E5] dark:hover:text-[#818CF8] transition-colors">
               FAQ
             </a>
@@ -221,6 +244,7 @@ export function LandingPage() {
                 { label: 'Features', href: '#features' },
                 { label: 'How It Works', href: '#how-it-works' },
                 { label: 'About', href: '#about' },
+                ...(!nativeApp ? [{ label: 'Android App', href: '#android-app' }] : []),
                 { label: 'FAQ', href: '#faq' },
               ].map((link) => (
                 <a
@@ -278,6 +302,12 @@ export function LandingPage() {
             <a href="#features" className="btn-secondary px-6 py-3 text-base">
               Explore Features
             </a>
+            {!nativeApp && (
+              <a href="#android-app" className="btn-secondary px-6 py-3 text-base">
+                <Smartphone className="w-4 h-4" />
+                Android APK
+              </a>
+            )}
           </div>
 
           {/* Interactive Product Showcase */}
@@ -550,6 +580,9 @@ export function LandingPage() {
           </div>
         </div>
       </section>
+
+      {/* Android App Download Section */}
+      {!nativeApp && <AndroidAppDownloadSection />}
 
       {/* FAQ Section */}
       <section id="faq" className="py-16 sm:py-20">

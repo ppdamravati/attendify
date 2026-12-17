@@ -4,7 +4,7 @@ import { sha256Hex } from '../lib/crypto';
 import { getUserAgentLabel, readJsonBody, sendJson } from '../lib/http';
 import { getSessionFromRequest, verifyCsrfHeader } from '../services/sessions';
 
-const ALLOWED_PLATFORMS = new Set(['web', 'android_pwa', 'ios_pwa', 'desktop_pwa']);
+const ALLOWED_PLATFORMS = new Set(['web', 'android_pwa', 'ios_pwa', 'desktop_pwa', 'android_native']);
 
 export async function handleNotificationRoute(
   subPath: string,

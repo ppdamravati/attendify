@@ -1,4 +1,8 @@
+import { isNativeAndroid, isNativeApp, resolveApiUrl } from '../lib/native';
+
 let inMemoryCsrfToken: string | null = null;
+let inMemoryNativeAccessToken: string | null = null;
+let nativeRefreshHandler: (() => Promise<boolean>) | null = null;
 let authRequestEpoch = 0;
 
 interface InflightGetEntry {
@@ -36,6 +40,18 @@ export function setCsrfToken(token: string | null): void {
     invalidateInflightGetRequests();
   }
   inMemoryCsrfToken = token;
+}
+
+export function setNativeAccessToken(token: string | null): void {
+  inMemoryNativeAccessToken = token;
+}
+
+export function getNativeAccessToken(): string | null {
+  return inMemoryNativeAccessToken;
+}
+
+export function setNativeRefreshHandler(handler: (() => Promise<boolean>) | null): void {
+  nativeRefreshHandler = handler;
 }
 
 export function getCsrfToken(): string | null {
@@ -89,12 +105,19 @@ async function executeApiFetch<T>(
   if (inMemoryCsrfToken && method !== 'GET') {
     headers['X-Attendify-CSRF'] = inMemoryCsrfToken;
   }
+  if (isNativeApp() && inMemoryNativeAccessToken && !urlPath.startsWith('/api/auth/native/token')) {
+    headers['Authorization'] = `Bearer ${inMemoryNativeAccessToken}`;
+  }
+  if (isNativeAndroid()) {
+    headers['X-Attendify-Client'] = 'android-capacitor';
+  }
 
+  const requestUrl = resolveApiUrl(urlPath);
   const isEpochStale = (): boolean =>
     (typeof expectedEpoch === 'number' && expectedEpoch !== authRequestEpoch) || Boolean(entryRef?.invalidated);
 
   try {
-    const response = await fetch(urlPath, {
+    const response = await fetch(requestUrl, {
       method,
       headers,
       credentials: 'include',
@@ -137,6 +160,20 @@ async function executeApiFetch<T>(
     if (parsed && typeof parsed.csrfToken === 'string') {
       if (parsed.csrfToken !== inMemoryCsrfToken) {
         inMemoryCsrfToken = parsed.csrfToken;
+      }
+    }
+
+    if (
+      response.status === 401 &&
+      isNativeApp() &&
+      nativeRefreshHandler &&
+      !urlPath.startsWith('/api/auth/native/') &&
+      urlPath !== '/api/auth/logout' &&
+      retryTransientGet
+    ) {
+      const refreshed = await nativeRefreshHandler().catch(() => false);
+      if (refreshed && !isEpochStale()) {
+        return executeApiFetch<T>(urlPath, method, body, timeoutMs, false, controller, expectedEpoch, entryRef);
       }
     }
 

@@ -486,6 +486,9 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
     await page.route('**/api/db/rest', async (route) => {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([]) });
     });
+    await page.route('**/api/app/android-release', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({}) });
+    });
     const viewports = [
       { width: 320, height: 640 },
       { width: 360, height: 740 },
@@ -1124,7 +1127,7 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
     await expect(page.getByLabel('Interactive Campus Geofence Map')).toBeVisible();
     await expect(page.getByLabel('Visual Campus Geofence Boundary Preview')).toBeVisible();
     await page.getByRole('button', { name: /Test Current Location vs Boundary/i }).click();
-    await expect(page.getByText('INSIDE BOUNDARY')).toBeVisible();
+    await expect(page.getByText('INSIDE BOUNDARY', { exact: true })).toBeVisible();
 
     // Teacher Live Command Centre: progress bar & student roster search filter
     await page.unrouteAll();

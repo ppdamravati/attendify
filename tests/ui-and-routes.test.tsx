@@ -9,6 +9,7 @@ import { LoginPage } from '../src/pages/auth/LoginPage';
 import { ProtectedRoute, getDashboardPathForRole } from '../src/components/routes/ProtectedRoute';
 import { StudentCalculatorPage } from '../src/pages/student/StudentCalculatorPage';
 import { StudentRegisterPage } from '../src/pages/auth/StudentRegisterPage';
+import { NativeBridgePage } from '../src/pages/auth/NativeBridgePage';
 import { StatusBadge } from '../src/components/ui/StatusBadge';
 
 const mockUseAuth = vi.fn();
@@ -160,5 +161,103 @@ describe('Attendify 2.0 Homepage, Universal Login, RBAC & Calculator', () => {
       </>
     );
     expect(screen.getAllByText('system').length).toBe(2);
+  });
+
+  it('redirects restricted OTP/MFA sessions on NativeBridgePage back to /login instead of calling /native/authorize', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    mockUseAuth.mockReturnValue({
+      user: { id: 'stu-1' },
+      profile: { id: 'stu-1', role: 'student', full_name: 'Student A', email: 's@example.edu', status: 'active' },
+      loading: false,
+      restricted: true,
+      emailChallengeRequired: { challengeId: 'ch-1', maskedEmail: 's***@example.edu' },
+      mfaFactorIdRequired: null,
+      aalLevel: 'aal1',
+      hasVerifiedMfa: false,
+      settings: { require_admin_mfa: true },
+      signOut: vi.fn().mockResolvedValue(undefined),
+    });
+
+    const bridgeUrl =
+      '/auth/native-bridge?client_id=attendify_android&redirect_uri=com.attendify.app%3A%2F%2Fauth%2Fcallback&code_challenge=' +
+      'a'.repeat(43) +
+      '&code_challenge_method=S256&state=state_token_1234567890';
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/auth/native-bridge" element={<NativeBridgePage />} />
+        <Route path="/login" element={<div>Login Verification Screen</div>} />
+      </Routes>,
+      [bridgeUrl]
+    );
+
+    expect(screen.getByText('Login Verification Screen')).toBeInTheDocument();
+    expect(
+      fetchSpy.mock.calls.some(([u]) => String(u).includes('/api/auth/native/authorize'))
+    ).toBe(false);
+    fetchSpy.mockRestore();
+  });
+
+  it('syncs session CSRF before POST /api/auth/native/authorize and avoids duplicate calls', async () => {
+    const calls: Array<{ url: string; csrf?: string | null }> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : (input as Request).url;
+      const headers = init?.headers as Record<string, string> | undefined;
+      calls.push({ url, csrf: headers?.['X-Attendify-CSRF'] ?? null });
+      if (url.endsWith('/api/auth/session')) {
+        return new Response(
+          JSON.stringify({
+            authenticated: true,
+            restricted: false,
+            csrfToken: 'fresh_csrf_token_abc',
+            aalLevel: 'aal1',
+            hasVerifiedMfa: false,
+            profile: { id: 'stu-1', role: 'student', status: 'active', full_name: 'Student A' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/api/auth/native/authorize')) {
+        return new Response(
+          JSON.stringify({ ok: true, redirectUrl: 'com.attendify.app://auth/callback?code=c1&state=state_token_1234567890' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    mockUseAuth.mockReturnValue({
+      user: { id: 'stu-1' },
+      profile: { id: 'stu-1', role: 'student', full_name: 'Student A', email: 's@example.edu', status: 'active' },
+      loading: false,
+      restricted: false,
+      emailChallengeRequired: null,
+      mfaFactorIdRequired: null,
+      aalLevel: 'aal1',
+      hasVerifiedMfa: false,
+      settings: { require_admin_mfa: true },
+      signOut: vi.fn().mockResolvedValue(undefined),
+    });
+
+    const bridgeUrl =
+      '/auth/native-bridge?client_id=attendify_android&redirect_uri=com.attendify.app%3A%2F%2Fauth%2Fcallback&code_challenge=' +
+      'b'.repeat(43) +
+      '&code_challenge_method=S256&state=state_token_1234567890';
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/auth/native-bridge" element={<NativeBridgePage />} />
+        <Route path="/login" element={<div>Login Screen</div>} />
+      </Routes>,
+      [bridgeUrl]
+    );
+
+    await vi.waitFor(() => {
+      expect(calls.some((c) => c.url.endsWith('/api/auth/native/authorize'))).toBe(true);
+    });
+    const authCalls = calls.filter((c) => c.url.endsWith('/api/auth/native/authorize'));
+    expect(authCalls).toHaveLength(1);
+    expect(authCalls[0].csrf).toBe('fresh_csrf_token_abc');
+    fetchSpy.mockRestore();
   });
 });

@@ -1,5 +1,6 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { getCsrfToken } from '../utils/apiClient';
+import { isNativeAndroid, isNativeApp, resolveApiUrl } from './native';
+import { getCsrfToken, getNativeAccessToken } from '../utils/apiClient';
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string | undefined;
 const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
@@ -43,8 +44,15 @@ const attendifySupabaseFetch: typeof fetch = async (input, init) => {
     if (csrf) {
       reqHeaders['X-Attendify-CSRF'] = csrf;
     }
+    const bearer = isNativeApp() ? getNativeAccessToken() : null;
+    if (bearer) {
+      reqHeaders['Authorization'] = `Bearer ${bearer}`;
+    }
+    if (isNativeAndroid()) {
+      reqHeaders['X-Attendify-Client'] = 'android-capacitor';
+    }
 
-    return fetch('/api/db/rest', {
+    return fetch(resolveApiUrl('/api/db/rest'), {
       method: 'POST',
       credentials: 'include',
       headers: reqHeaders,

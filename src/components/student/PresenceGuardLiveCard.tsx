@@ -16,6 +16,13 @@ import {
 } from 'lucide-react';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import { apiRequest } from '../../utils/apiClient';
+import {
+  acquireFreshNativeLocation,
+  getNativeDeviceKeyInfo,
+  isNativeAndroid,
+  signNativeKeystoreChallenge,
+  triggerNativeHaptic,
+} from '../../lib/native';
 import { extractPresenceTokenClient } from '../../utils/presence';
 import { getDeviceFingerprint } from '../../utils/security';
 import { useAuth } from '../../contexts/AuthContext';
@@ -79,6 +86,8 @@ interface ActivePresenceResponse {
   deviceStatus: {
     state: 'approved' | 'unregistered_eligible' | 'limit_reached_needs_approval' | 'untrusted_login_required';
     deviceId: string | null;
+    mode?: 'android_keystore' | 'web_cookie';
+    deviceBindChallenge?: string;
   };
   campusPolicy: CampusPolicyInfo;
 }
@@ -86,7 +95,7 @@ interface ActivePresenceResponse {
 type GpsState =
   | { status: 'idle' }
   | { status: 'acquiring' }
-  | { status: 'ready'; lat: number; lng: number; accuracyMeters: number }
+  | { status: 'ready'; lat: number; lng: number; accuracyMeters: number; isMockLocation?: boolean }
   | { status: 'error'; code: string; message: string };
 
 const DISABLE_PRESENCE_GUARD_ENV = import.meta.env.VITE_DISABLE_PRESENCE_GUARD === 'true';
@@ -100,7 +109,7 @@ export function PresenceGuardLiveCard({
   showWhenIdle?: boolean;
   onVerifiedSuccess?: (info: { session_date: string; subject_code?: string | null; subject_name?: string | null }) => void;
 }) {
-  const { student } = useAuth();
+  const { student, nativeKeystoreKeyId } = useAuth();
   const { isOnline } = useConnectivity();
   const { showToast } = useToast();
   const queryClient = useQueryClient();
@@ -121,6 +130,7 @@ export function PresenceGuardLiveCard({
   const [scannerOpen, setScannerOpen] = useState(false);
   const [preparing, setPreparing] = useState(false);
   const [attemptChallenge, setAttemptChallenge] = useState<string | null>(null);
+  const [deviceAssertionSig, setDeviceAssertionSig] = useState<{ keystoreKeyId: string; signatureBase64: string } | null>(null);
   const [gps, setGps] = useState<GpsState>({ status: 'idle' });
   const [manualQr, setManualQr] = useState(() => (initialQrFromUrl ? extractPresenceTokenClient(initialQrFromUrl) : ''));
   const [scanBanner, setScanBanner] = useState<string | null>(null);
@@ -144,8 +154,8 @@ export function PresenceGuardLiveCard({
   const manualSyncLockRef = useRef(false);
 
   const queryKey = useMemo(
-    () => ['presence', 'student', 'active', student?.id ?? 'anon'] as const,
-    [student?.id]
+    () => ['presence', 'student', 'active', student?.id ?? 'anon', nativeKeystoreKeyId ?? 'web'] as const,
+    [student?.id, nativeKeystoreKeyId]
   );
 
   const { data, isLoading, isFetching, isError, error, refetch } = useQuery<ActivePresenceResponse>({
@@ -161,7 +171,8 @@ export function PresenceGuardLiveCard({
       return showWhenIdle || hasLive ? 6_000 : 15_000;
     },
     queryFn: async () => {
-      const res = await apiRequest<ActivePresenceResponse>('/api/presence/student/active', {
+      const qs = nativeKeystoreKeyId ? `?keystoreKeyId=${encodeURIComponent(nativeKeystoreKeyId)}` : '';
+      const res = await apiRequest<ActivePresenceResponse>(`/api/presence/student/active${qs}`, {
         method: 'GET',
         bypassDedupe: true,
       });
@@ -194,7 +205,15 @@ export function PresenceGuardLiveCard({
           void navigator.serviceWorker.getRegistration().then((reg) => reg?.update()).catch(() => {});
         }
 
-        const qs = opts?.forceBypassCache === false ? '' : `?sync=1&_t=${Date.now()}`;
+        const params = new URLSearchParams();
+        if (opts?.forceBypassCache !== false) {
+          params.set('sync', '1');
+          params.set('_t', String(Date.now()));
+        }
+        if (nativeKeystoreKeyId) {
+          params.set('keystoreKeyId', nativeKeystoreKeyId);
+        }
+        const qs = params.toString() ? `?${params.toString()}` : '';
         await queryClient.cancelQueries({ queryKey });
         const res = await apiRequest<ActivePresenceResponse>(`/api/presence/student/active${qs}`, {
           method: 'GET',
@@ -221,7 +240,7 @@ export function PresenceGuardLiveCard({
         manualSyncLockRef.current = false;
       }
     },
-    [queryClient, queryKey, showToast, student?.id]
+    [queryClient, queryKey, showToast, student?.id, nativeKeystoreKeyId]
   );
 
   // Foreground resume, PWA focus, and network reconnect auto-synchronization
@@ -309,8 +328,18 @@ export function PresenceGuardLiveCard({
   }, [isExpired, scannerOpen]);
 
   const submitScannedQr = useCallback(
-    async (rawQr: string, challengeOverride?: string, gpsOverride?: { lat: number; lng: number; accuracyMeters: number }) => {
+    async (
+      rawQr: string,
+      challengeOverride?: string,
+      gpsOverride?: { lat: number; lng: number; accuracyMeters: number; isMockLocation?: boolean },
+      sigOverride?: { keystoreKeyId: string; signatureBase64: string } | null
+    ) => {
       if (!activeSession || submittingLockRef.current) return;
+      if (!isOnline) {
+        setScanBanner('Offline attendance submission is disabled. Reconnect to internet.');
+        void triggerNativeHaptic('error');
+        return;
+      }
       const cleanToken = extractPresenceTokenClient(rawQr);
       if (!cleanToken || cleanToken === lastSubmittedQrRef.current) return;
 
@@ -325,6 +354,8 @@ export function PresenceGuardLiveCard({
         setScanBanner('Fresh GPS verification is required before submitting.');
         return;
       }
+
+      const activeSig = sigOverride !== undefined ? sigOverride : deviceAssertionSig;
 
       submittingLockRef.current = true;
       lastSubmittedQrRef.current = cleanToken;
@@ -347,9 +378,12 @@ export function PresenceGuardLiveCard({
           sessionId: activeSession.id,
           qrToken: cleanToken,
           attemptChallenge: activeChallenge,
+          keystoreKeyId: activeSig?.keystoreKeyId ?? nativeKeystoreKeyId ?? undefined,
+          deviceSignature: activeSig?.signatureBase64 ?? undefined,
           latitude: activeGps?.lat ?? null,
           longitude: activeGps?.lng ?? null,
           accuracyMeters: activeGps?.accuracyMeters ?? null,
+          isMockLocation: Boolean(activeGps?.isMockLocation),
           clientTimestampMs: Date.now(),
         },
       });
@@ -361,28 +395,24 @@ export function PresenceGuardLiveCard({
         const code = (res.data as { code?: string } | null)?.code;
         if (code === 'QR_EXPIRED') {
           lastSubmittedQrRef.current = '';
+          void triggerNativeHaptic('warning');
           setScanBanner('QR rotated just before verification. Hold steady — scanning the next 5s QR automatically.');
           return;
         }
-        if (code === 'OUTSIDE_CAMPUS' || code === 'LOW_ACCURACY') {
+        if (code === 'OUTSIDE_CAMPUS' || code === 'LOW_ACCURACY' || code === 'MOCK_LOCATION_SUSPECTED') {
           setScannerOpen(false);
+          void triggerNativeHaptic('error');
           setScanBanner(res.error ?? 'Location verification failed.');
           showToast('Campus verification failed', { message: res.error ?? undefined, variant: 'error' });
           return;
         }
+        void triggerNativeHaptic('error');
         setScanBanner(res.error ?? 'Verification failed. Check code or ask teacher for assistance.');
         showToast('Check-in rejected', { message: res.error ?? undefined, variant: 'error' });
         return;
       }
 
-      // Trigger short haptic pulse ONLY after confirmed 200 OK database commit
-      try {
-        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-          navigator.vibrate([40, 30, 80]);
-        }
-      } catch {
-        // Ignore browsers blocking vibration API
-      }
+      void triggerNativeHaptic('success');
 
       setScannerOpen(false);
       setVerifiedNotice({
@@ -404,31 +434,80 @@ export function PresenceGuardLiveCard({
         queryClient.invalidateQueries({ queryKey: ['dashboard', 'student', 'overview'] }),
       ]);
     },
-    [activeSession, attemptChallenge, campusPolicy?.geofencingEnabled, gps, onVerifiedSuccess, queryClient, refetch, showToast]
+    [
+      activeSession,
+      attemptChallenge,
+      campusPolicy?.geofencingEnabled,
+      deviceAssertionSig,
+      gps,
+      isOnline,
+      nativeKeystoreKeyId,
+      onVerifiedSuccess,
+      queryClient,
+      refetch,
+      showToast,
+    ]
   );
 
   const handleRegisterInitialDevice = async () => {
     setRegisteringDevice(true);
+    let body: Record<string, unknown> = { deviceFingerprint: getDeviceFingerprint().fingerprint };
+    if (isNativeAndroid()) {
+      const bindChallenge = data?.deviceStatus?.deviceBindChallenge;
+      if (!bindChallenge) {
+        setRegisteringDevice(false);
+        showToast('Sync required', { message: 'Tap Sync first to obtain a fresh device registration challenge.', variant: 'error' });
+        return;
+      }
+      const signed = await signNativeKeystoreChallenge(bindChallenge).catch(() => null);
+      if (!signed) {
+        setRegisteringDevice(false);
+        showToast('Android Keystore error', { message: 'Unable to sign device proof using Android Keystore.', variant: 'error' });
+        return;
+      }
+      body = {
+        deviceBindChallenge: bindChallenge,
+        keystoreKeyId: signed.keystoreKeyId,
+        publicKeySpkiBase64: signed.publicKeySpkiBase64,
+        signatureBase64: signed.signatureBase64,
+        hardwareBacked: signed.hardwareBacked,
+        securityLevel: signed.securityLevel,
+        deviceLabel: signed.deviceLabel,
+      };
+    }
+
     const res = await apiRequest<{ ok: boolean; code: string }>('/api/presence/student/devices/register-initial', {
       method: 'POST',
-      body: { deviceFingerprint: getDeviceFingerprint().fingerprint },
+      body,
     });
     setRegisteringDevice(false);
     if (!res.ok) {
+      void triggerNativeHaptic('error');
       showToast('Device registration blocked', { message: res.error ?? undefined, variant: 'error' });
       void refetch();
       return;
     }
-    showToast('Attendance device approved', { message: 'This browser is now bound as your verified attendance device.', variant: 'success' });
+    void triggerNativeHaptic('success');
+    showToast('Attendance device approved', {
+      message: isNativeAndroid()
+        ? 'This Android device is cryptographically bound via Android Keystore.'
+        : 'This browser is now bound as your verified attendance device.',
+      variant: 'success',
+    });
     void refetch();
   };
 
   const handleRequestReplacement = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmittingReplace(true);
+    const keyInfo = isNativeAndroid() ? await getNativeDeviceKeyInfo() : null;
     const res = await apiRequest('/api/presence/student/devices/request-replacement', {
       method: 'POST',
-      body: { reason: replaceReason.trim() },
+      body: {
+        reason: replaceReason.trim(),
+        keystoreKeyId: keyInfo?.keystoreKeyId ?? nativeKeystoreKeyId ?? undefined,
+        deviceLabel: keyInfo?.deviceLabel,
+      },
     });
     setSubmittingReplace(false);
     if (!res.ok) {
@@ -437,16 +516,25 @@ export function PresenceGuardLiveCard({
     }
     setShowReplaceForm(false);
     setReplaceReason('');
+    void triggerNativeHaptic('success');
     showToast('Device replacement request submitted', { message: 'Your class teacher or administrator can approve it shortly.', variant: 'success' });
     void refetch();
   };
 
-  // Step 1-2: Request short-lived server challenge & fresh GPS reading BEFORE opening the 5-second QR scanner
+  // Step 1-2: Request short-lived server challenge, Keystore ECDSA signature, & fresh GPS BEFORE scanner
   const handleStartLiveCheckin = async () => {
     if (!activeSession) return;
+    if (!isOnline) {
+      showToast('You are offline', { message: 'Offline attendance submission is disabled.', variant: 'error' });
+      void triggerNativeHaptic('error');
+      return;
+    }
     setScanBanner(null);
     setPreparing(true);
     lastSubmittedQrRef.current = '';
+
+    const keyInfo = isNativeAndroid() ? await getNativeDeviceKeyInfo() : null;
+    const activeKeyId = keyInfo?.keystoreKeyId ?? nativeKeystoreKeyId ?? undefined;
 
     const prep = await apiRequest<{
       attemptChallenge: string;
@@ -454,14 +542,31 @@ export function PresenceGuardLiveCard({
       serverNowMs: number;
     }>('/api/presence/student/prepare', {
       method: 'POST',
-      body: { sessionId: activeSession.id },
+      body: {
+        sessionId: activeSession.id,
+        keystoreKeyId: activeKeyId,
+      },
     });
 
     if (!prep.ok || !prep.data?.attemptChallenge) {
       setPreparing(false);
+      void triggerNativeHaptic('error');
       setScanBanner(prep.error ?? 'Device verification failed before scanning.');
       showToast('Cannot start check-in', { message: prep.error ?? undefined, variant: 'error' });
       return;
+    }
+
+    let nextSig: { keystoreKeyId: string; signatureBase64: string } | null = null;
+    if (isNativeAndroid()) {
+      const signed = await signNativeKeystoreChallenge(prep.data.attemptChallenge).catch(() => null);
+      if (!signed) {
+        setPreparing(false);
+        void triggerNativeHaptic('error');
+        setScanBanner('Unable to verify hardware Android Keystore signature.');
+        return;
+      }
+      nextSig = { keystoreKeyId: signed.keystoreKeyId, signatureBase64: signed.signatureBase64 };
+      setDeviceAssertionSig(nextSig);
     }
 
     setServerOffsetMs(prep.data.serverNowMs - Date.now());
@@ -470,88 +575,88 @@ export function PresenceGuardLiveCard({
     if (!prep.data.campusPolicy.geofencingEnabled) {
       setPreparing(false);
       setGps({ status: 'idle' });
+      void triggerNativeHaptic('light');
       setScannerOpen(true);
       if (manualQr) {
-        void submitScannedQr(manualQr, prep.data.attemptChallenge);
+        void submitScannedQr(manualQr, prep.data.attemptChallenge, undefined, nextSig);
       }
       return;
     }
 
-    if (!navigator.geolocation) {
-      setPreparing(false);
-      setGps({ status: 'error', code: 'UNAVAILABLE', message: 'Geolocation is unsupported on this device/browser.' });
-      setAssistOpen(true);
-      return;
-    }
-
     setGps({ status: 'acquiring' });
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setPreparing(false);
-        const acc = Math.round(pos.coords.accuracy || 999);
-        setGps({
-          status: 'ready',
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracyMeters: acc,
-        });
-        setScannerOpen(true);
-        if (manualQr) {
-          void submitScannedQr(manualQr, prep.data!.attemptChallenge, {
-            lat: pos.coords.latitude,
-            lng: pos.coords.longitude,
-            accuracyMeters: acc,
-          });
-        }
-      },
-      (geoErr) => {
-        setPreparing(false);
-        const code =
-          geoErr.code === 1
-            ? 'PERMISSION_DENIED'
-            : geoErr.code === 3
-            ? 'TIMEOUT'
-            : 'UNAVAILABLE';
-        const message =
+    try {
+      const loc = await acquireFreshNativeLocation();
+      setPreparing(false);
+      const acc = Math.round(loc.accuracyMeters || 999);
+      const readyGps = {
+        status: 'ready' as const,
+        lat: loc.latitude,
+        lng: loc.longitude,
+        accuracyMeters: acc,
+        isMockLocation: Boolean(loc.isMockLocation),
+      };
+      setGps(readyGps);
+
+      if (loc.isMockLocation) {
+        void triggerNativeHaptic('error');
+        setScanBanner('Mock location provider detected. Disable mock GPS apps or ask your teacher for assisted check-in.');
+        showToast('Mock location detected', { variant: 'error' });
+        return;
+      }
+
+      if (acc > prep.data.campusPolicy.maxAccuracyMeters) {
+        void triggerNativeHaptic('warning');
+        setScanBanner(
+          `GPS accuracy (±${acc}m) is looser than campus threshold (${prep.data.campusPolicy.maxAccuracyMeters}m). Move near a window and retry or request assistance.`
+        );
+      } else {
+        void triggerNativeHaptic('light');
+      }
+
+      setScannerOpen(true);
+      if (manualQr) {
+        void submitScannedQr(manualQr, prep.data.attemptChallenge, readyGps, nextSig);
+      }
+    } catch (geoErr) {
+      setPreparing(false);
+      void triggerNativeHaptic('error');
+      const errMsg = geoErr instanceof Error ? geoErr.message : String(geoErr);
+      const code = /denied/i.test(errMsg) ? 'PERMISSION_DENIED' : /timeout/i.test(errMsg) ? 'TIMEOUT' : 'UNAVAILABLE';
+      setGps({
+        status: 'error',
+        code,
+        message:
           code === 'PERMISSION_DENIED'
-            ? 'Location permission was denied. Enable browser location access or request Teacher-Assisted Verification below.'
-            : 'Unable to lock accurate campus GPS signal. Move near a window and retry or request Teacher-Assisted Verification.';
-        setGps({ status: 'error', code, message });
-        setAssistOpen(true);
-      },
-      { enableHighAccuracy: true, timeout: 12_000, maximumAge: 0 }
-    );
+            ? 'Location permission denied. Enable precise location access or request Teacher-Assisted Verification below.'
+            : 'Unable to lock accurate campus GPS signal. Move near a window and retry or request Teacher-Assisted Verification.',
+      });
+      setAssistOpen(true);
+    }
   };
 
-  const handleLocatePreview = () => {
-    if (!navigator.geolocation) {
-      setGps({ status: 'error', code: 'UNAVAILABLE', message: 'Geolocation is unsupported on this device/browser.' });
-      return;
-    }
+  const handleLocatePreview = async () => {
     setGps({ status: 'acquiring' });
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setGps({
-          status: 'ready',
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracyMeters: Math.round(pos.coords.accuracy || 999),
-        });
-      },
-      (geoErr) => {
-        const code =
-          geoErr.code === 1 ? 'PERMISSION_DENIED' : geoErr.code === 3 ? 'TIMEOUT' : 'UNAVAILABLE';
-        setGps({
-          status: 'error',
-          code,
-          message:
-            code === 'PERMISSION_DENIED'
-              ? 'Location permission was denied. Enable browser location access or request Teacher-Assisted Verification below.'
-              : 'Unable to lock accurate campus GPS signal. Move near a window and retry.',
-        });
-      },
-      { enableHighAccuracy: true, timeout: 12_000, maximumAge: 0 }
-    );
+    try {
+      const loc = await acquireFreshNativeLocation();
+      setGps({
+        status: 'ready',
+        lat: loc.latitude,
+        lng: loc.longitude,
+        accuracyMeters: Math.round(loc.accuracyMeters || 999),
+        isMockLocation: Boolean(loc.isMockLocation),
+      });
+    } catch (geoErr) {
+      const errMsg = geoErr instanceof Error ? geoErr.message : String(geoErr);
+      const code = /denied/i.test(errMsg) ? 'PERMISSION_DENIED' : /timeout/i.test(errMsg) ? 'TIMEOUT' : 'UNAVAILABLE';
+      setGps({
+        status: 'error',
+        code,
+        message:
+          code === 'PERMISSION_DENIED'
+            ? 'Location permission denied. Enable precise location access or request Teacher-Assisted Verification below.'
+            : 'Unable to lock accurate campus GPS signal. Move near a window and retry.',
+      });
+    }
   };
 
   const handleSubmitAssistRequest = async (e: React.FormEvent) => {
@@ -633,6 +738,33 @@ export function PresenceGuardLiveCard({
 
   const displayRefId = verifiedNotice?.checkinId ?? myCheckin?.id ?? null;
   const displayCheckedAt = verifiedNotice?.checkedInAt ?? myCheckin?.checked_in_at ?? null;
+
+  let gpsDistanceMeters: number | null = null;
+  if (
+    gps.status === 'ready' &&
+    campusPolicy?.geofencingEnabled &&
+    typeof campusPolicy.campusLatitude === 'number' &&
+    typeof campusPolicy.campusLongitude === 'number'
+  ) {
+    const toRad = (deg: number) => (deg * Math.PI) / 180;
+    const dLat = toRad(campusPolicy.campusLatitude - gps.lat);
+    const dLng = toRad(campusPolicy.campusLongitude - gps.lng);
+    const a =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(toRad(gps.lat)) *
+        Math.cos(toRad(campusPolicy.campusLatitude)) *
+        Math.sin(dLng / 2) *
+        Math.sin(dLng / 2);
+    gpsDistanceMeters = Math.round(6_371_000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+  }
+  const gpsAccuracyOk =
+    gps.status !== 'ready' ||
+    !campusPolicy?.geofencingEnabled ||
+    gps.accuracyMeters <= (campusPolicy.maxAccuracyMeters ?? 100);
+  const gpsInsideCampus =
+    gpsDistanceMeters === null || !campusPolicy?.geofencingEnabled
+      ? null
+      : gpsDistanceMeters <= (campusPolicy.radiusMeters ?? 100);
 
   return (
     <div className="card-surface p-5 border-l-4 border-l-[#4F46E5] space-y-4">
@@ -872,6 +1004,36 @@ export function PresenceGuardLiveCard({
           </div>
 
           {/* Geofence GPS status feedback & clear recovery */}
+          {gps.status === 'ready' && campusPolicy?.geofencingEnabled && (
+            <div
+              className={`p-3 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                gps.isMockLocation || gpsInsideCampus === false
+                  ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900 text-[#DC2626] dark:text-red-300'
+                  : !gpsAccuracyOk
+                  ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900 text-[#D97706] dark:text-amber-300'
+                  : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-[#059669] dark:text-emerald-300'
+              }`}
+            >
+              <div className="flex items-center gap-2 font-semibold">
+                <MapPin className="w-4 h-4 shrink-0" />
+                <span>
+                  {gps.isMockLocation
+                    ? 'Mock GPS provider risk detected — disable simulated GPS apps'
+                    : !gpsAccuracyOk
+                    ? `Insufficient GPS accuracy (±${gps.accuracyMeters}m > ${campusPolicy.maxAccuracyMeters}m limit)`
+                    : gpsInsideCampus === false
+                    ? `Outside Campus (${gpsDistanceMeters}m away · ${campusPolicy.radiusMeters}m allowed)`
+                    : `Inside Campus Boundary${gpsDistanceMeters !== null ? ` (${gpsDistanceMeters}m · ±${gps.accuracyMeters}m)` : ''}`}
+                </span>
+              </div>
+              {(!gpsAccuracyOk || gpsInsideCampus === false || gps.isMockLocation) && (
+                <button type="button" onClick={() => setAssistOpen(true)} className="btn-secondary text-xs py-1 px-2.5">
+                  Request Teacher Assistance
+                </button>
+              )}
+            </div>
+          )}
+
           {gps.status === 'error' && (
             <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs space-y-2">
               <div className="flex items-start gap-2 text-[#DC2626] dark:text-red-300">
@@ -975,6 +1137,7 @@ export function PresenceGuardLiveCard({
                 open={scannerOpen && !isExpired}
                 subjectLabel={`${activeSession.subject?.code ?? ''} — ${activeSession.subject?.name ?? 'Live Lecture'}`}
                 remainingSec={remainingSec}
+                progressRatio={progressRatio}
                 gpsAccuracyMeters={gps.status === 'ready' ? gps.accuracyMeters : null}
                 geofencingEnabled={Boolean(campusPolicy?.geofencingEnabled)}
                 submittingScan={submittingScan}

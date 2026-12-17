@@ -1,4 +1,5 @@
 import { apiRequest } from '../utils/apiClient';
+import { isNativeApp } from './native';
 
 const FCM_TOKEN_STORAGE_KEY = 'attendify-fcm-device-token';
 
@@ -16,7 +17,7 @@ const VAPID_KEY = (import.meta.env.VITE_FIREBASE_VAPID_KEY as string | undefined
 const FCM_DISABLED = (import.meta.env.VITE_DISABLE_FCM_PUSH as string | undefined)?.trim().toLowerCase() === 'true';
 
 export function isFcmClientConfigured(): boolean {
-  if (FCM_DISABLED) return false;
+  if (FCM_DISABLED || isNativeApp()) return false;
   return Boolean(
     FIREBASE_CONFIG.apiKey &&
       FIREBASE_CONFIG.projectId &&
