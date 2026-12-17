@@ -856,12 +856,18 @@ export async function handleGatewayRpc(
           credits: Number(payload.p_credits ?? 4),
           lecture_type: String(payload.p_lecture_type ?? 'Theory'),
           total_planned_lectures: Number(payload.p_total_planned_lectures ?? 40),
-          is_active: true,
+          created_by_teacher_id: tRow.id,
         })
         .select('id')
         .single();
       if (subErr || !createdSub) {
-        return sendRpcError(res, 400, subErr?.message ?? 'Failed to create subject');
+        return sendRpcError(
+          res,
+          subErr?.code === '23505' ? 409 : 400,
+          subErr?.code === '23505'
+            ? `Subject code ${code} already exists. Switch to "Claim Existing Subject" to assign it.`
+            : (subErr?.message ?? 'Failed to create subject')
+        );
       }
       subjectId = createdSub.id;
     }

@@ -414,4 +414,65 @@ describe('RPC Bridge & Concurrency Coalescing Integration', () => {
     await handleGatewayRpc('student_qr_checkin', { p_token_or_pin: '482910' }, studentSession, res);
     expect(getResult().status).toBe(409);
   });
+
+  it('creates subject without nonexistent is_active column and assigns it to the teacher', async () => {
+    const insertedSubjects: Array<Record<string, unknown>> = [];
+    const insertedAssignments: Array<Record<string, unknown>> = [];
+
+    mockDb.from.mockImplementation((table: string) => {
+      if (table === 'teachers') {
+        return makeQueryBuilder({ data: { id: 'teach-1', department_id: 'dept-1', approval_status: 'approved', is_active: true }, error: null });
+      }
+      if (table === 'subjects') {
+        return {
+          insert: (row: Record<string, unknown>) => {
+            insertedSubjects.push(row);
+            return makeQueryBuilder({ data: { id: 'sub-new-102' }, error: null });
+          },
+        };
+      }
+      if (table === 'teacher_subject_assignments') {
+        return {
+          insert: (row: Record<string, unknown>) => {
+            insertedAssignments.push(row);
+            return Promise.resolve({ data: null, error: null });
+          },
+        };
+      }
+      return makeQueryBuilder({ data: null, error: null });
+    });
+
+    const { res, getResult } = createMockRes();
+    const handled = await handleGatewayRpc(
+      'teacher_add_own_subject_allocation',
+      {
+        p_division_id: 'div-1',
+        p_academic_year_id: 'ay-1',
+        p_semester_id: 'sem-1',
+        p_course_id: 'course-1',
+        p_code: '102',
+        p_name: 'Python',
+        p_credits: 4,
+        p_lecture_type: 'Theory',
+        p_total_planned_lectures: 40,
+      },
+      teacherSession,
+      res
+    );
+
+    expect(handled).toBe(true);
+    expect(getResult().status).toBe(204);
+    expect(insertedSubjects).toHaveLength(1);
+    expect('is_active' in insertedSubjects[0]).toBe(false);
+    expect(insertedSubjects[0].created_by_teacher_id).toBe('teach-1');
+    expect(insertedSubjects[0].code).toBe('102');
+    expect(insertedSubjects[0].name).toBe('Python');
+    expect(insertedAssignments[0]).toEqual({
+      teacher_id: 'teach-1',
+      subject_id: 'sub-new-102',
+      division_id: 'div-1',
+      academic_year_id: 'ay-1',
+      semester_id: 'sem-1',
+    });
+  });
 });
