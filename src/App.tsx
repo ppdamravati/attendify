@@ -99,21 +99,10 @@ function NativeRuntimeBridge() {
           }
         }
       });
-    }, 2000);
+    }, 1500);
 
     const otaTimer = window.setTimeout(() => {
       if (cancelled) return;
-      let runCheck = true;
-      try {
-        const lastRaw = localStorage.getItem(UPDATE_CHECK_STORAGE_KEY);
-        const lastMs = lastRaw ? Number.parseInt(lastRaw, 10) : 0;
-        if (lastMs && Date.now() - lastMs < UPDATE_CHECK_INTERVAL_MS) {
-          runCheck = false;
-        }
-      } catch {
-        // Ignore storage restriction
-      }
-      if (!runCheck) return;
 
       void syncNativeOtaLifecycle({
         onStaged: ({ bundleVersion }) => {
@@ -133,20 +122,21 @@ function NativeRuntimeBridge() {
           }
         },
         onApkUpdateAvailable: ({ installed, latest }) => {
-          if (!cancelled && isAndroidUpdateAvailable(installed, latest)) {
-            setUpdatePrompt({ installed, latest });
-          }
-        },
-      }).then((res) => {
-        if (res && !cancelled) {
+          if (cancelled || !isAndroidUpdateAvailable(installed, latest)) return;
           try {
+            const lastRaw = localStorage.getItem(UPDATE_CHECK_STORAGE_KEY);
+            const lastMs = lastRaw ? Number.parseInt(lastRaw, 10) : 0;
+            if (lastMs && Date.now() - lastMs < UPDATE_CHECK_INTERVAL_MS && !latest.mandatory) {
+              return;
+            }
             localStorage.setItem(UPDATE_CHECK_STORAGE_KEY, String(Date.now()));
           } catch {
             // Ignore storage restriction
           }
-        }
+          setUpdatePrompt({ installed, latest });
+        },
       });
-    }, 3500);
+    }, 2500);
 
     return () => {
       cancelled = true;

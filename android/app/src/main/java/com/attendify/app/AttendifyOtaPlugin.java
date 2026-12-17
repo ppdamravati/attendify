@@ -153,6 +153,15 @@ public class AttendifyOtaPlugin extends Plugin {
     }
 
     private static void cleanupUnusedBundles(Context ctx, JSONObject state) {
+        File stagingDir = new File(getOtaRootDir(ctx), "staging");
+        if (stagingDir.isDirectory()) {
+            File[] tempFiles = stagingDir.listFiles();
+            if (tempFiles != null) {
+                for (File f : tempFiles) {
+                    deleteRecursive(f);
+                }
+            }
+        }
         File bundlesDir = new File(getOtaRootDir(ctx), "bundles");
         if (!bundlesDir.isDirectory()) return;
         String activePath = state.optString("activePath", "");
