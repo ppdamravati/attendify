@@ -29,6 +29,7 @@ function lazyWithRetry<T extends ComponentType<any>>(
 // Route-level code splitting for fast mobile loads
 const LandingPage = lazyWithRetry(() => import('../pages/LandingPage').then((m) => ({ default: m.LandingPage })));
 const LoginPage = lazyWithRetry(() => import('../pages/auth/LoginPage').then((m) => ({ default: m.LoginPage })));
+const NativeBridgePage = lazyWithRetry(() => import('../pages/auth/NativeBridgePage').then((m) => ({ default: m.NativeBridgePage })));
 const StudentRegisterPage = lazyWithRetry(() => import('../pages/auth/StudentRegisterPage').then((m) => ({ default: m.StudentRegisterPage })));
 const TeacherInvitePage = lazyWithRetry(() => import('../pages/auth/TeacherInvitePage').then((m) => ({ default: m.TeacherInvitePage })));
 const AccountPendingPage = lazyWithRetry(() => import('../pages/auth/AccountStatusPages').then((m) => ({ default: m.AccountPendingPage })));
@@ -108,6 +109,7 @@ export function AppRoutes() {
         {/* Public Pages */}
         <Route path="/" element={<LandingPage />} />
         <Route path="/login" element={<LoginPage />} />
+        <Route path="/auth/native-bridge" element={<NativeBridgePage />} />
         {/* Legacy login URLs redirect silently to universal login */}
         <Route path="/login/student" element={<Navigate to="/login" replace />} />
         <Route path="/login/teacher" element={<Navigate to="/login" replace />} />

@@ -30,9 +30,11 @@ import {
   invalidateLiveSessionDivisionCache,
   isPresenceGuardFeatureEnabled,
   issueAttemptChallenge,
+  issueDeviceBindChallenge,
   recordPresenceAttempt,
   validateCoordinates,
   verifyAttemptChallenge,
+  verifyDeviceBindChallenge,
   verifyQrSlotToken,
   type CampusSecuritySnapshot,
 } from '../services/presenceGuard';
@@ -40,9 +42,12 @@ import { executeSubmitAttendanceAtomic } from '../services/rpcBridge';
 import { getSessionFromRequest, isAdminMfaSatisfied, verifyCsrfHeader, type ActiveSessionContext } from '../services/sessions';
 import {
   inspectAndRegisterAttendanceDevice,
+  inspectNativeKeystoreDeviceStatus,
   listTrustedDevicesForUser,
+  registerOrInspectNativeKeystoreDevice,
   trustedDeviceCacheKey,
   verifyApprovedAttendanceDevice,
+  verifyNativeKeystoreAttendanceDevice,
   verifyStudentTrustedDevice,
 } from '../services/trustedDevices';
 
@@ -1046,8 +1051,15 @@ export async function handlePresenceRoute(
       }
     }
 
-    const [deviceCheck, myCheckinRes] = await Promise.all([
-      verifyStudentTrustedDevice({ req, userId: session.userId, ua }),
+    const isNativeChannel = session.authChannel === 'native_bearer';
+    const keystoreKeyId = reqUrl.searchParams.get('keystoreKeyId');
+    const limit = Math.min(5, Math.max(1, Number(settings?.approved_attendance_devices_limit ?? DEFAULT_APPROVED_DEVICES_LIMIT)));
+
+    const [deviceCheck, nativeCheck, myCheckinRes] = await Promise.all([
+      isNativeChannel ? Promise.resolve(null) : verifyStudentTrustedDevice({ req, userId: session.userId, ua }),
+      isNativeChannel
+        ? inspectNativeKeystoreDeviceStatus({ userId: session.userId, keystoreKeyId, maxApprovedDevices: limit })
+        : Promise.resolve(null),
       activeSession
         ? db
             .from('qr_checkins')
@@ -1063,12 +1075,16 @@ export async function handlePresenceRoute(
       | 'unregistered_eligible'
       | 'limit_reached_needs_approval'
       | 'untrusted_login_required' = 'untrusted_login_required';
+    let resolvedDeviceId: string | null = null;
 
-    if (deviceCheck.trusted) {
+    if (isNativeChannel && nativeCheck) {
+      deviceState = nativeCheck.state === 'key_required' ? 'unregistered_eligible' : nativeCheck.state;
+      resolvedDeviceId = nativeCheck.deviceId;
+    } else if (deviceCheck?.trusted) {
+      resolvedDeviceId = deviceCheck.deviceId;
       if (deviceCheck.isAttendanceApproved) {
         deviceState = 'approved';
       } else {
-        const limit = Math.min(5, Math.max(1, Number(settings?.approved_attendance_devices_limit ?? DEFAULT_APPROVED_DEVICES_LIMIT)));
         const nowIso = new Date().toISOString();
         const { count } = await db
           .from('trusted_devices')
@@ -1101,7 +1117,9 @@ export async function handlePresenceRoute(
       myCheckin: myCheckinRes.data ?? null,
       deviceStatus: {
         state: deviceState,
-        deviceId: deviceCheck.trusted ? deviceCheck.deviceId : null,
+        deviceId: resolvedDeviceId,
+        mode: isNativeChannel ? 'android_keystore' : 'web_cookie',
+        deviceBindChallenge: isNativeChannel ? issueDeviceBindChallenge(session.userId) : undefined,
       },
       campusPolicy: getSafeStudentPolicy(
         (activeSession?.campus_snapshot as Record<string, unknown> | undefined) ?? settings
@@ -1112,7 +1130,10 @@ export async function handlePresenceRoute(
 
   // 2. GET /api/presence/student/devices
   if (subPath === '/student/devices' && req.method === 'GET') {
-    const [devices, reqsRes, devCheck] = await Promise.all([
+    const reqUrl = new URL(req.url || '/', 'http://localhost');
+    const isNativeChannel = session.authChannel === 'native_bearer';
+    const keystoreKeyId = reqUrl.searchParams.get('keystoreKeyId');
+    const [devices, reqsRes, devCheck, nativeDevCheck] = await Promise.all([
       listTrustedDevicesForUser(req, session.userId),
       db
         .from('attendance_device_requests')
@@ -1120,16 +1141,25 @@ export async function handlePresenceRoute(
         .eq('user_id', session.userId)
         .order('created_at', { ascending: false })
         .limit(10),
-      verifyApprovedAttendanceDevice({ req, userId: session.userId, ua }),
+      isNativeChannel ? Promise.resolve(null) : verifyApprovedAttendanceDevice({ req, userId: session.userId, ua }),
+      isNativeChannel
+        ? verifyNativeKeystoreAttendanceDevice({ userId: session.userId, keystoreKeyId, requireSignature: false })
+        : Promise.resolve(null),
     ]);
+
+    const currentApproved = isNativeChannel ? Boolean(nativeDevCheck?.approved) : Boolean(devCheck?.approved);
+    const currentErrCode = isNativeChannel
+      ? (nativeDevCheck?.approved ? null : nativeDevCheck?.code ?? 'ATTENDANCE_NOT_APPROVED')
+      : (devCheck?.approved ? null : devCheck?.code ?? 'DEVICE_NOT_TRUSTED');
 
     sendJson(res, 200, {
       ok: true,
       devices,
       requests: reqsRes.data ?? [],
       approvedDevicesLimit: Number(settings?.approved_attendance_devices_limit ?? DEFAULT_APPROVED_DEVICES_LIMIT),
-      currentDeviceApproved: devCheck.approved,
-      currentDeviceErrorCode: devCheck.approved ? null : devCheck.code,
+      currentDeviceApproved: currentApproved,
+      currentDeviceErrorCode: currentErrCode,
+      deviceBindChallenge: isNativeChannel ? issueDeviceBindChallenge(session.userId) : undefined,
     });
     return true;
   }
@@ -1138,19 +1168,41 @@ export async function handlePresenceRoute(
   if (subPath === '/student/devices/register-initial' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const limit = Math.min(5, Math.max(1, Number(settings?.approved_attendance_devices_limit ?? DEFAULT_APPROVED_DEVICES_LIMIT)));
-    const reg = await inspectAndRegisterAttendanceDevice({
-      req,
-      userId: session.userId,
-      ua,
-      deviceFingerprint: typeof body.deviceFingerprint === 'string' ? body.deviceFingerprint : undefined,
-      maxApprovedDevices: limit,
-    });
+
+    let reg: { ok: boolean; code: string; deviceId?: string; error?: string };
+    if (session.authChannel === 'native_bearer') {
+      const challengeToken = String(body.deviceBindChallenge ?? '').trim();
+      const challengeCheck = verifyDeviceBindChallenge(session.userId, challengeToken);
+      if (!challengeCheck.ok) {
+        return sendJson(res, 400, { error: challengeCheck.error, code: 'INVALID_KEY_PROOF' }), true;
+      }
+      reg = await registerOrInspectNativeKeystoreDevice({
+        userId: session.userId,
+        ua,
+        keystoreKeyId: String(body.keystoreKeyId ?? '').trim(),
+        publicKeySpkiBase64: String(body.publicKeySpkiBase64 ?? '').trim(),
+        proofChallenge: challengeToken,
+        signatureBase64: String(body.signatureBase64 ?? '').trim(),
+        hardwareBacked: Boolean(body.hardwareBacked),
+        securityLevel: typeof body.securityLevel === 'string' ? body.securityLevel : undefined,
+        deviceLabel: typeof body.deviceLabel === 'string' ? body.deviceLabel : undefined,
+        maxApprovedDevices: limit,
+      });
+    } else {
+      reg = await inspectAndRegisterAttendanceDevice({
+        req,
+        userId: session.userId,
+        ua,
+        deviceFingerprint: typeof body.deviceFingerprint === 'string' ? body.deviceFingerprint : undefined,
+        maxApprovedDevices: limit,
+      });
+    }
 
     if (!reg.ok) {
       return sendJson(
         res,
         reg.code === 'BOUND_TO_OTHER_STUDENT' || reg.code === 'APPROVAL_REQUIRED' ? 409 : 403,
-        { error: reg.error, code: reg.code }
+        { error: reg.error, code: reg.code, deviceId: reg.deviceId ?? null }
       ), true;
     }
 
@@ -1158,12 +1210,16 @@ export async function handlePresenceRoute(
       actorId: session.userId,
       actorEmail: session.email,
       actorRole: session.role,
-      eventType: 'ATTENDANCE_DEVICE_REGISTERED',
+      eventType: session.authChannel === 'native_bearer' ? 'ANDROID_KEYSTORE_DEVICE_REGISTERED' : 'ATTENDANCE_DEVICE_REGISTERED',
       severity: 'info',
       targetUserId: session.userId,
       targetResource: reg.deviceId ?? null,
       ipHash,
       userAgent: ua,
+      metadata: {
+        platform: session.authChannel === 'native_bearer' ? 'android_native' : 'web',
+        hardwareBacked: Boolean(body.hardwareBacked),
+      },
     });
 
     sendJson(res, 200, { ok: true, code: reg.code, deviceId: reg.deviceId });
@@ -1178,21 +1234,40 @@ export async function handlePresenceRoute(
       return sendJson(res, 400, { error: 'Please explain why you need an approved attendance device replacement (min 6 chars).' }), true;
     }
 
-    const trusted = await verifyStudentTrustedDevice({ req, userId: session.userId, ua });
-    if (!trusted.trusted) {
-      return sendJson(res, 403, { error: 'Verify this browser via Email OTP login before requesting device approval.' }), true;
+    let requestedDeviceId: string | null = null;
+    if (session.authChannel === 'native_bearer') {
+      const cleanKeyId = String(body.keystoreKeyId ?? '').trim();
+      if (!cleanKeyId) {
+        return sendJson(res, 400, { error: 'Register your Android device key first before submitting a replacement request.' }), true;
+      }
+      const { data: natRow } = await db
+        .from('trusted_devices')
+        .select('id')
+        .eq('user_id', session.userId)
+        .eq('keystore_key_id', cleanKeyId)
+        .maybeSingle();
+      if (!natRow) {
+        return sendJson(res, 403, { error: 'Bind this Android device key first before requesting teacher/admin approval.' }), true;
+      }
+      requestedDeviceId = natRow.id;
+    } else {
+      const trusted = await verifyStudentTrustedDevice({ req, userId: session.userId, ua });
+      if (!trusted.trusted) {
+        return sendJson(res, 403, { error: 'Verify this browser via Email OTP login before requesting device approval.' }), true;
+      }
+      requestedDeviceId = trusted.deviceId;
     }
 
     const { data: pendingExist } = await db
       .from('attendance_device_requests')
       .select('id')
       .eq('user_id', session.userId)
-      .eq('requested_device_id', trusted.deviceId)
+      .eq('requested_device_id', requestedDeviceId)
       .eq('status', 'pending')
       .maybeSingle();
 
     if (pendingExist) {
-      return sendJson(res, 409, { error: 'A pending approval request for this browser is already awaiting review.' }), true;
+      return sendJson(res, 409, { error: 'A pending approval request for this device is already awaiting review.' }), true;
     }
 
     const { data: insReq, error: reqErr } = await db
@@ -1200,8 +1275,12 @@ export async function handlePresenceRoute(
       .insert({
         student_id: student.id,
         user_id: session.userId,
-        requested_device_id: trusted.deviceId,
-        requested_device_label: ua.slice(0, 120),
+        requested_device_id: requestedDeviceId,
+        requested_device_label: (
+          typeof body.deviceLabel === 'string' && body.deviceLabel.trim()
+            ? body.deviceLabel.trim()
+            : ua
+        ).slice(0, 120),
         requested_ua_summary: ua.slice(0, 180),
         reason: reason.slice(0, 300),
         status: 'pending',
@@ -1228,7 +1307,15 @@ export async function handlePresenceRoute(
       return sendJson(res, 400, { error: 'Live session ID is required.' }), true;
     }
 
-    const devCheck = await verifyApprovedAttendanceDevice({ req, userId: session.userId, ua });
+    const devCheck =
+      session.authChannel === 'native_bearer'
+        ? await verifyNativeKeystoreAttendanceDevice({
+            userId: session.userId,
+            keystoreKeyId: typeof body.keystoreKeyId === 'string' ? body.keystoreKeyId : null,
+            requireSignature: false,
+          })
+        : await verifyApprovedAttendanceDevice({ req, userId: session.userId, ua });
+
     if (!devCheck.approved) {
       return sendJson(res, 403, { error: devCheck.error, code: devCheck.code }), true;
     }
@@ -1291,8 +1378,19 @@ export async function handlePresenceRoute(
       return sendJson(res, 400, { error: 'Live session ID and scanned QR challenge are required.' }), true;
     }
 
-    // Layer 1: Approved Attendance Device verification via HttpOnly cookie
-    const devCheck = await verifyApprovedAttendanceDevice({ req, userId: session.userId, ua });
+    // Layer 1: Approved Attendance Device verification
+    //  - Web/PWA: HttpOnly trusted device cookie
+    //  - Native Android: Hardware-backed Android Keystore ECDSA signature over `attemptChallenge`
+    const devCheck =
+      session.authChannel === 'native_bearer'
+        ? await verifyNativeKeystoreAttendanceDevice({
+            userId: session.userId,
+            keystoreKeyId: typeof body.keystoreKeyId === 'string' ? body.keystoreKeyId : null,
+            challenge: attemptChallenge,
+            signatureBase64: typeof body.deviceSignature === 'string' ? body.deviceSignature : '',
+            requireSignature: true,
+          })
+        : await verifyApprovedAttendanceDevice({ req, userId: session.userId, ua });
     if (!devCheck.approved) {
       return sendJson(res, 403, { error: devCheck.error, code: devCheck.code }), true;
     }
@@ -1351,6 +1449,23 @@ export async function handlePresenceRoute(
     let withinGeofence: boolean | null = null;
 
     if (snapshot.geofencing_enabled) {
+      if (body.isMockLocation === true) {
+        const msg =
+          'Mock or simulated GPS provider detected on this Android device. Disable mock location apps and ask your teacher to assist if needed.';
+        await recordPresenceAttempt({
+          qrTokenId: sessionId,
+          studentId: student.id,
+          trustedDeviceId: devCheck.deviceId,
+          outcome: 'rejected',
+          failureCode: 'MOCK_LOCATION_SUSPECTED',
+          failureReason: msg,
+          reportedAccuracyMeters: Number.isFinite(accuracyMeters) ? Math.round(accuracyMeters) : null,
+          withinGeofence: false,
+          deviceVerified: true,
+        });
+        return sendJson(res, 403, { error: msg, code: 'MOCK_LOCATION_SUSPECTED' }), true;
+      }
+
       if (typeof snapshot.latitude !== 'number' || typeof snapshot.longitude !== 'number') {
         return sendJson(res, 503, { error: 'Campus geofencing coordinates missing for this session.', code: 'CAMPUS_NOT_CONFIGURED' }), true;
       }

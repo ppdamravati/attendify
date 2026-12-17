@@ -64,7 +64,7 @@ export function applyCorsHeaders(req: IncomingMessage, res: ServerResponse): boo
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Accept, X-Attendify-CSRF, X-Request-Id, X-Attendify-Client'
+    'Content-Type, Accept, Authorization, X-Attendify-CSRF, X-Request-Id, X-Attendify-Client'
   );
   res.setHeader('Vary', 'Origin');
   return true;
@@ -477,6 +477,8 @@ export async function logSecurityEvent(params: {
 const FORBIDDEN_EMBEDDED_RESOURCES = [
   'auth_credentials',
   'auth_sessions',
+  'native_auth_codes',
+  'native_refresh_tokens',
   'otp_challenges',
   'mfa_totp_factors',
   'mfa_recovery_codes',
@@ -512,7 +514,7 @@ export function hasForbiddenSelectEmbedding(selectExpr: string | null | undefine
   if (!selectExpr) return false;
   const normalized = selectExpr.toLowerCase();
   if (FORBIDDEN_EMBEDDED_RESOURCES.some((tbl) => normalized.includes(tbl))) {
-    return scope !== 'admin' || ['auth_credentials', 'auth_sessions', 'otp_challenges', 'mfa_totp_factors', 'mfa_recovery_codes', 'auth_rate_limits'].some((tbl) => normalized.includes(tbl));
+    return scope !== 'admin' || ['auth_credentials', 'auth_sessions', 'native_auth_codes', 'native_refresh_tokens', 'otp_challenges', 'mfa_totp_factors', 'mfa_recovery_codes', 'auth_rate_limits'].some((tbl) => normalized.includes(tbl));
   }
   if (scope === 'public') {
     if (/[():]/.test(normalized) || PUBLIC_DISALLOWED_EMBEDS.some((tbl) => normalized.includes(tbl))) {

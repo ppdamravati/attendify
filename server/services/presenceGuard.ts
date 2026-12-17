@@ -285,6 +285,53 @@ export function issueAttemptChallenge(params: {
   return `${body}.${sig}`;
 }
 
+export function issueDeviceBindChallenge(userId: string, nowMs = Date.now()): string {
+  const { qrSigningSecret } = getServerConfig();
+  const exp = nowMs + 120_000;
+  const nonce = crypto.randomBytes(12).toString('hex');
+  const body = Buffer.from(JSON.stringify({ v: 1, uid: userId, nonce, exp }), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', qrSigningSecret)
+    .update(`pg_devbind:v1:${body}`)
+    .digest('base64url');
+  return `${body}.${sig}`;
+}
+
+export function verifyDeviceBindChallenge(
+  userId: string,
+  token: string,
+  nowMs = Date.now()
+): { ok: true } | { ok: false; error: string } {
+  const raw = String(token ?? '').trim();
+  const dot = raw.indexOf('.');
+  if (dot <= 10) {
+    return { ok: false, error: 'Missing or invalid device registration challenge.' };
+  }
+  const body = raw.slice(0, dot);
+  const sig = raw.slice(dot + 1);
+  const { qrSigningSecret } = getServerConfig();
+  const expected = crypto
+    .createHmac('sha256', qrSigningSecret)
+    .update(`pg_devbind:v1:${body}`)
+    .digest('base64url');
+  if (!constantTimeStrEqual(sig, expected)) {
+    return { ok: false, error: 'Invalid device registration challenge signature.' };
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as {
+      v?: number;
+      uid?: string;
+      exp?: number;
+    };
+    if (parsed.v !== 1 || parsed.uid !== userId || !parsed.exp || nowMs > parsed.exp) {
+      return { ok: false, error: 'Device registration challenge expired. Tap Sync and try again.' };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'Malformed device registration challenge.' };
+  }
+}
+
 export function verifyAttemptChallenge(params: {
   token: string;
   userId: string;

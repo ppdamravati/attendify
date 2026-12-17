@@ -71,7 +71,7 @@ const INSTALL_DISMISS_STORAGE_KEY = 'attendify.pwa.install_dismissed_until';
 const INSTALL_DISMISS_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
 
 export function ConnectivityBanner() {
-  const { isOnline, isConfigured, isDatabaseReachable } = useConnectivity();
+  const { isOnline, isConfigured, isDatabaseReachable, verifyConnection } = useConnectivity();
   const { canInstall, hasNativePrompt, isIosSafari, triggerInstall } = usePwaInstall();
   const [iosGuideOpen, setIosGuideOpen] = useState(false);
   const [updateReady, setUpdateReady] = useState(false);
@@ -128,9 +128,16 @@ export function ConnectivityBanner() {
         </div>
       )}
       {!isOnline && (
-        <div className="bg-[#DC2626] text-white px-4 py-2 text-xs flex items-center justify-center gap-2">
+        <div className="bg-[#DC2626] text-white px-4 py-2 text-xs flex flex-wrap items-center justify-center gap-2.5">
           <WifiOff className="w-4 h-4 shrink-0" />
-          <span>Offline mode: Attendance submission requires a live database connection.</span>
+          <span>Offline mode: Attendance submission requires a live internet connection.</span>
+          <button
+            type="button"
+            onClick={() => void verifyConnection()}
+            className="inline-flex items-center gap-1 rounded bg-white/20 hover:bg-white/30 px-2 py-0.5 font-semibold"
+          >
+            <RefreshCw className="w-3 h-3" /> Retry
+          </button>
         </div>
       )}
       {isOnline && isConfigured && !isDatabaseReachable && (

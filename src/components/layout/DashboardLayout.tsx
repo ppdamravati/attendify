@@ -43,6 +43,7 @@ import {
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { prefetchRouteChunk } from '../../lib/prefetch';
+import { triggerNativeHaptic } from '../../lib/native';
 import { apiRequest } from '../../utils/apiClient';
 import { BrandLogo } from '../ui/BrandLogo';
 import { ConnectivityBanner, usePwaInstall } from '../ui/ConnectivityBanner';
@@ -544,8 +545,9 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
                   key={item.to}
                   to={item.to}
                   end={item.end}
+                  onClick={() => void triggerNativeHaptic('light')}
                   className={({ isActive }) =>
-                    `flex flex-col items-center justify-center py-1 rounded-lg text-[11px] font-medium min-h-[44px] ${
+                    `relative flex flex-col items-center justify-center py-1.5 rounded-xl text-[11px] font-medium min-h-[48px] transition-all active:scale-95 ${
                       isProminent
                         ? isActive
                           ? 'text-white bg-[#4F46E5] mx-1 shadow-sm'
@@ -556,8 +558,15 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
                     }`
                   }
                 >
-                  <Icon className="w-5 h-5 mb-0.5" />
-                  <span className="truncate max-w-[64px]">{item.label}</span>
+                  {({ isActive }) => (
+                    <>
+                      {!isProminent && isActive && (
+                        <span className="absolute top-0 w-6 h-0.5 rounded-full bg-[#4F46E5] dark:bg-[#818CF8]" />
+                      )}
+                      <Icon className="w-5 h-5 mb-0.5" />
+                      <span className="truncate max-w-[64px]">{item.label}</span>
+                    </>
+                  )}
                 </NavLink>
               );
             })}

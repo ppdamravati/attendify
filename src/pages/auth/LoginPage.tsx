@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, CheckCircle2, Eye, EyeOff, Lock, Mail, MailCheck, ShieldCheck } from 'lucide-react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { ArrowLeft, CheckCircle2, ExternalLink, Eye, EyeOff, Lock, Mail, MailCheck, ShieldCheck, Smartphone } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
+import { isNativeAndroid, isNativeApp, startNativePkceBrowserFlow } from '../../lib/native';
 import { BrandLogo } from '../../components/ui/BrandLogo';
 import { ConnectivityBanner } from '../../components/ui/ConnectivityBanner';
 import { isTurnstileConfigured, TurnstileWidget } from '../../components/ui/TurnstileWidget';
@@ -14,6 +15,7 @@ export function LoginPage() {
     signIn,
     verifyMfaLogin,
     verifyLoginEmailOtp,
+    signInWithNativeBrowser,
     mfaFactorIdRequired,
     emailChallengeRequired,
     loginCaptchaRequired,
@@ -24,6 +26,10 @@ export function LoginPage() {
   } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const nativeNext = searchParams.get('native_next');
+  const safeNativeNext = nativeNext && nativeNext.startsWith('/auth/native-bridge?') ? nativeNext : null;
+  const nativeApp = isNativeApp();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -52,9 +58,13 @@ export function LoginPage() {
 
   useEffect(() => {
     if (user && profile && !mfaFactorIdRequired && !emailChallengeRequired) {
+      if (safeNativeNext && !nativeApp) {
+        navigate(safeNativeNext, { replace: true });
+        return;
+      }
       navigate(routeByStatusAndRole(profile.role, profile.status), { replace: true });
     }
-  }, [user, profile, mfaFactorIdRequired, emailChallengeRequired, navigate, routeByStatusAndRole]);
+  }, [user, profile, mfaFactorIdRequired, emailChallengeRequired, navigate, routeByStatusAndRole, safeNativeNext, nativeApp]);
 
   const handleTurnstileVerify = useCallback((token: string) => setTurnstileToken(token), []);
   const handleTurnstileExpire = useCallback(() => setTurnstileToken(undefined), []);
@@ -94,6 +104,10 @@ export function LoginPage() {
     }
 
     showToast('Welcome back', { variant: 'success' });
+    if (safeNativeNext && !nativeApp) {
+      navigate(safeNativeNext, { replace: true });
+      return;
+    }
     navigate(routeByStatusAndRole(res.role, res.accountStatus), { replace: true });
   };
 
@@ -112,6 +126,10 @@ export function LoginPage() {
       return;
     }
     showToast('Two-factor verification passed', { variant: 'success' });
+    if (safeNativeNext && !nativeApp) {
+      navigate(safeNativeNext, { replace: true });
+      return;
+    }
     navigate(getDashboardPathForRole(res.role), { replace: true });
   };
 
@@ -126,7 +144,21 @@ export function LoginPage() {
       return;
     }
     showToast('Device verified', { variant: 'success' });
+    if (safeNativeNext && !nativeApp) {
+      navigate(safeNativeNext, { replace: true });
+      return;
+    }
     navigate(getDashboardPathForRole(res.role), { replace: true });
+  };
+
+  const handleLaunchNativeAuth = async () => {
+    setErrorMsg(null);
+    setSubmitting(true);
+    const res = await signInWithNativeBrowser();
+    setSubmitting(false);
+    if (res.error) {
+      setErrorMsg(res.error);
+    }
   };
 
   return (
@@ -245,7 +277,46 @@ export function LoginPage() {
                 </div>
               )}
 
-              {mfaFactorIdRequired ? (
+              {nativeApp && isNativeAndroid() ? (
+                <div className="space-y-4">
+                  <div className="rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/30 p-4 space-y-2">
+                    <div className="flex items-center gap-2 text-xs font-bold text-[#4F46E5] dark:text-[#818CF8]">
+                      <Smartphone className="w-4 h-4 shrink-0" />
+                      Secure Browser Verification (PKCE + Keystore)
+                    </div>
+                    <p className="text-xs text-[#64748B] dark:text-[#A1A1AA] leading-relaxed">
+                      Attendify opens an encrypted Chrome tab to complete Cloudflare Turnstile, Argon2id sign-in, student trusted-device verification, or admin TOTP MFA, then returns you safely to the app.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleLaunchNativeAuth()}
+                    disabled={submitting}
+                    className="btn-primary w-full"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                    {submitting ? 'Opening Secure Sign-In...' : 'Continue with Attendify Sign-In'}
+                  </button>
+
+                  <div className="grid grid-cols-2 gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void startNativePkceBrowserFlow('/register')}
+                      className="btn-secondary text-xs py-2.5"
+                    >
+                      Register Student
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void startNativePkceBrowserFlow('/forgot-password')}
+                      className="btn-secondary text-xs py-2.5"
+                    >
+                      Forgot Password
+                    </button>
+                  </div>
+                </div>
+              ) : mfaFactorIdRequired ? (
                 <form onSubmit={handleMfaSubmit} className="space-y-4">
                   <div className="flex items-center gap-2 text-xs font-semibold text-[#4F46E5]">
                     <ShieldCheck className="w-4 h-4" />

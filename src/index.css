@@ -74,6 +74,16 @@
   }
 }
 
+html.barcode-scanner-active,
+html.barcode-scanner-active body {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+html.barcode-scanner-active #root {
+  display: none !important;
+}
+
 @keyframes attendifyFadeIn {
   from {
     opacity: 0;

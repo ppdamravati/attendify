@@ -1,0 +1,9 @@
+android
+resources
+*.apk
+*.aab
+.tmp-*
+playwright-report
+test-results
+coverage
+backups

@@ -3,7 +3,23 @@ import type { Session, User } from '@supabase/supabase-js';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { clearPrivateQueryCache, invalidateAttendanceQueries } from '../lib/queryClient';
 import { registerFcmDeviceToken, subscribeForegroundFcmMessages, unregisterFcmDeviceToken } from '../lib/fcmClient';
-import { apiRequest, invalidateInflightGetRequests, setCsrfToken } from '../utils/apiClient';
+import {
+  clearNativeRefreshVault,
+  consumeMatchingNativePkceCallback,
+  getNativeDeviceKeyInfo,
+  isNativeAndroid,
+  loadNativeRefreshVault,
+  NATIVE_REDIRECT_URI,
+  startNativePkceBrowserFlow,
+  storeNativeRefreshVault,
+} from '../lib/native';
+import {
+  apiRequest,
+  invalidateInflightGetRequests,
+  setCsrfToken,
+  setNativeAccessToken,
+  setNativeRefreshHandler,
+} from '../utils/apiClient';
 import {
   CHUNK_RELOAD_GUARD_KEY,
   clearApplicationRuntimeCaches,
@@ -128,6 +144,8 @@ interface SessionPayload {
   authenticated: boolean;
   restricted?: boolean;
   pendingChallengeId?: string | null;
+  accessToken?: string;
+  refreshToken?: string;
   csrfToken?: string;
   aalLevel?: 'aal1' | 'aal2';
   hasVerifiedMfa?: boolean;
@@ -177,6 +195,9 @@ interface AuthContextValue {
     emailChallengeRequired?: EmailChallengeState;
   }>;
   verifyLoginEmailOtp: (code: string) => Promise<{ error: string | null; role?: UserRole }>;
+  signInWithNativeBrowser: () => Promise<{ error: string | null }>;
+  completeNativeBrowserLogin: (callbackUrl: string) => Promise<{ error: string | null; role?: UserRole }>;
+  nativeKeystoreKeyId: string | null;
   startStudentOtpSignup: (
     payload: StudentInfoPayload,
     turnstileToken?: string
@@ -248,10 +269,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [aalLevel, setAalLevel] = useState<'aal1' | 'aal2'>('aal1');
   const [hasVerifiedMfa, setHasVerifiedMfa] = useState<boolean>(false);
   const [loginCaptchaRequired, setLoginCaptchaRequired] = useState<boolean>(false);
+  const [nativeKeystoreKeyId, setNativeKeystoreKeyId] = useState<string | null>(null);
 
   const clearLocalAuthState = useCallback(() => {
     invalidateInflightGetRequests();
+    setNativeAccessToken(null);
     setCsrfToken(null);
+    void clearNativeRefreshVault();
     clearSensitiveBrowserState();
     clearPrivateQueryCache();
     clearApplicationRuntimeCaches();
@@ -274,6 +298,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return false;
     }
     markCurrentTabSessionActive();
+    if (payload.accessToken) {
+      setNativeAccessToken(payload.accessToken);
+    }
     if (payload.csrfToken) {
       setCsrfToken(payload.csrfToken);
     }
@@ -338,11 +365,66 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const rotateNativeSessionFromVault = useCallback(async (): Promise<boolean> => {
+    if (!isNativeAndroid()) return false;
+    const stored = await loadNativeRefreshVault();
+    if (!stored?.refreshToken) return false;
+    const keyInfo = await getNativeDeviceKeyInfo();
+    if (keyInfo?.keystoreKeyId) {
+      setNativeKeystoreKeyId(keyInfo.keystoreKeyId);
+    }
+    const res = await apiRequest<SessionPayload>('/api/auth/native/token', {
+      method: 'POST',
+      body: {
+        grantType: 'refresh_token',
+        refreshToken: stored.refreshToken,
+        keystoreKeyId: keyInfo?.keystoreKeyId ?? stored.keystoreKeyId ?? undefined,
+      },
+    });
+    if (!res.ok || !res.data?.accessToken || !res.data?.profile) {
+      if (res.status === 401 || res.status === 403) {
+        await clearNativeRefreshVault();
+        setNativeAccessToken(null);
+        setCsrfToken(null);
+        setSessionExpired(true);
+      }
+      return false;
+    }
+    if (res.data.refreshToken) {
+      await storeNativeRefreshVault({
+        refreshToken: res.data.refreshToken,
+        userId: res.data.profile.id,
+        keystoreKeyId: keyInfo?.keystoreKeyId ?? stored.keystoreKeyId ?? null,
+      });
+    }
+    applyServerSession({ ...res.data, authenticated: true });
+    return true;
+  }, [applyServerSession]);
+
   const refreshAuthData = useCallback(async () => {
     setLoading(true);
     setAuthError(null);
     try {
-      // 1. Primary Attendify 5.0 Independent HttpOnly Cookie Session
+      if (isNativeAndroid()) {
+        const keyInfo = await getNativeDeviceKeyInfo();
+        if (keyInfo?.keystoreKeyId) {
+          setNativeKeystoreKeyId(keyInfo.keystoreKeyId);
+        }
+        const refreshed = await rotateNativeSessionFromVault();
+        if (refreshed) {
+          setLoading(false);
+          return;
+        }
+        setUser(null);
+        setProfile(null);
+        setTeacher(null);
+        setStudent(null);
+        setApplication(null);
+        setLoading(false);
+        return;
+      }
+
+      // 1. Primary Attendify 5.0 Independent HttpOnly Cookie Session (Web / PWA)
       const res = await apiRequest<SessionPayload>('/api/auth/session', { method: 'GET' });
       if (!res.ok) {
         setAuthError(res.error ?? 'Unable to verify your session.');
@@ -404,7 +486,101 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setLoading(false);
     }
-  }, [applyServerSession, loadLegacySupabaseContext]);
+  }, [applyServerSession, loadLegacySupabaseContext, rotateNativeSessionFromVault]);
+
+  const completeNativeBrowserLogin = useCallback(
+    async (callbackUrl: string): Promise<{ error: string | null; role?: UserRole }> => {
+      const parsed = await consumeMatchingNativePkceCallback(callbackUrl);
+      if (!parsed.ok) {
+        if (parsed.ignored) return { error: null };
+        const msg = parsed.error ?? 'Mobile authorization failed.';
+        setAuthError(msg);
+        return { error: msg };
+      }
+
+      const keyInfo = await getNativeDeviceKeyInfo();
+      if (keyInfo?.keystoreKeyId) {
+        setNativeKeystoreKeyId(keyInfo.keystoreKeyId);
+      }
+
+      const res = await apiRequest<SessionPayload>('/api/auth/native/token', {
+        method: 'POST',
+        body: {
+          grantType: 'authorization_code',
+          code: parsed.code,
+          codeVerifier: parsed.codeVerifier,
+          redirectUri: parsed.redirectUri,
+          clientId: parsed.clientId,
+          keystoreKeyId: keyInfo?.keystoreKeyId,
+        },
+      });
+
+      if (!res.ok || !res.data?.accessToken || !res.data?.profile) {
+        const msg = res.error ?? 'Unable to complete native authorization exchange.';
+        setAuthError(msg);
+        return { error: msg };
+      }
+
+      if (res.data.refreshToken) {
+        await storeNativeRefreshVault({
+          refreshToken: res.data.refreshToken,
+          userId: res.data.profile.id,
+          keystoreKeyId: keyInfo?.keystoreKeyId ?? null,
+        });
+      }
+
+      clearPrivateQueryCache();
+      setAuthError(null);
+      setSessionExpired(false);
+      applyServerSession({ ...res.data, authenticated: true });
+      return { error: null, role: res.data.profile.role };
+    },
+    [applyServerSession]
+  );
+
+  const signInWithNativeBrowser = useCallback(async (): Promise<{ error: string | null }> => {
+    try {
+      await startNativePkceBrowserFlow('/auth/native-bridge');
+      return { error: null };
+    } catch (err) {
+      return { error: err instanceof Error ? err.message : 'Unable to launch secure browser login.' };
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isNativeAndroid()) {
+      setNativeRefreshHandler(null);
+      return;
+    }
+    setNativeRefreshHandler(rotateNativeSessionFromVault);
+    let removed = false;
+    let urlHandle: { remove: () => Promise<void> } | null = null;
+    void import('@capacitor/app')
+      .then(async ({ App }) => {
+        if (removed) return;
+        const launch = await App.getLaunchUrl().catch(() => null);
+        if (!removed && launch?.url?.startsWith(NATIVE_REDIRECT_URI)) {
+          void completeNativeBrowserLogin(launch.url);
+        }
+        const handle = await App.addListener('appUrlOpen', ({ url }) => {
+          if (!removed && url?.startsWith(NATIVE_REDIRECT_URI)) {
+            void completeNativeBrowserLogin(url);
+          }
+        });
+        if (removed) {
+          void handle.remove();
+        } else {
+          urlHandle = handle;
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      removed = true;
+      setNativeRefreshHandler(null);
+      if (urlHandle) void urlHandle.remove().catch(() => undefined);
+    };
+  }, [completeNativeBrowserLogin, rotateNativeSessionFromVault]);
 
   useEffect(() => {
     void refreshAuthData();
@@ -763,10 +939,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // Ignore storage or channel errors during sign-out broadcast
     }
     await unregisterFcmDeviceToken();
-    await apiRequest('/api/auth/logout', {
-      method: 'POST',
-      body: { forgetDevice: Boolean(options?.forgetDevice) },
-    });
+    const vaultRecord = isNativeAndroid() ? await loadNativeRefreshVault() : null;
+    if (isNativeAndroid()) {
+      await apiRequest('/api/auth/native/revoke', {
+        method: 'POST',
+        body: { refreshToken: vaultRecord?.refreshToken },
+      }).catch(() => undefined);
+      await clearNativeRefreshVault();
+    } else {
+      await apiRequest('/api/auth/logout', {
+        method: 'POST',
+        body: { forgetDevice: Boolean(options?.forgetDevice) },
+      });
+    }
     if (isSupabaseConfigured) {
       await supabase.auth.signOut().catch(() => undefined);
     }
@@ -858,6 +1043,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         signIn,
         verifyMfaLogin,
         verifyLoginEmailOtp,
+        signInWithNativeBrowser,
+        completeNativeBrowserLogin,
+        nativeKeystoreKeyId,
         startStudentOtpSignup,
         verifyStudentSignupOtp,
         completeStudentSignupPassword,

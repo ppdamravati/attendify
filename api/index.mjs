@@ -755,7 +755,7 @@ function applyCorsHeaders(req, res) {
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
   res.setHeader(
     "Access-Control-Allow-Headers",
-    "Content-Type, Accept, X-Attendify-CSRF, X-Request-Id, X-Attendify-Client"
+    "Content-Type, Accept, Authorization, X-Attendify-CSRF, X-Request-Id, X-Attendify-Client"
   );
   res.setHeader("Vary", "Origin");
   return true;
@@ -1063,6 +1063,8 @@ async function logSecurityEvent(params) {
 var FORBIDDEN_EMBEDDED_RESOURCES = [
   "auth_credentials",
   "auth_sessions",
+  "native_auth_codes",
+  "native_refresh_tokens",
   "otp_challenges",
   "mfa_totp_factors",
   "mfa_recovery_codes",
@@ -1093,7 +1095,7 @@ function hasForbiddenSelectEmbedding(selectExpr, scope) {
   if (!selectExpr) return false;
   const normalized = selectExpr.toLowerCase();
   if (FORBIDDEN_EMBEDDED_RESOURCES.some((tbl) => normalized.includes(tbl))) {
-    return scope !== "admin" || ["auth_credentials", "auth_sessions", "otp_challenges", "mfa_totp_factors", "mfa_recovery_codes", "auth_rate_limits"].some((tbl) => normalized.includes(tbl));
+    return scope !== "admin" || ["auth_credentials", "auth_sessions", "native_auth_codes", "native_refresh_tokens", "otp_challenges", "mfa_totp_factors", "mfa_recovery_codes", "auth_rate_limits"].some((tbl) => normalized.includes(tbl));
   }
   if (scope === "public") {
     if (/[():]/.test(normalized) || PUBLIC_DISALLOWED_EMBEDS.some((tbl) => normalized.includes(tbl))) {
@@ -1110,7 +1112,7 @@ function hasForbiddenSelectEmbedding(selectExpr, scope) {
 }
 
 // server/router.ts
-import crypto9 from "node:crypto";
+import crypto10 from "node:crypto";
 
 // server/lib/perf.ts
 var MAX_SAMPLES = 250;
@@ -1252,8 +1254,549 @@ function captureServerException(err, context) {
 }
 
 // server/routes/authRoutes.ts
-import crypto4 from "node:crypto";
+import crypto5 from "node:crypto";
 import { z } from "zod";
+
+// server/services/nativeAuth.ts
+import crypto3 from "node:crypto";
+
+// server/services/sessions.ts
+var SESSION_CACHE_TTL_SEC = 60;
+var inflightSessionLookups = /* @__PURE__ */ new Map();
+function sessionCacheKey(tokenHash) {
+  return `${getRedisKeyPrefix()}:sess:${tokenHash}`;
+}
+async function createServerSession(params) {
+  const db = getServerDb();
+  let idleMinutes = params.idleMinutes;
+  let maxHours = params.maxHours;
+  if (idleMinutes === void 0 || params.rememberMe !== false && maxHours === void 0) {
+    const settings = await getCachedInstitutionSettings();
+    idleMinutes = idleMinutes ?? Number(settings?.auth_session_idle_minutes ?? 120);
+    maxHours = params.rememberMe === false ? 8 : maxHours ?? Number(settings?.auth_session_max_hours ?? 24);
+  } else if (params.rememberMe === false) {
+    maxHours = 8;
+  }
+  const effectiveIdle = idleMinutes ?? 120;
+  const effectiveMax = maxHours ?? 24;
+  const rawToken = generateOpaqueToken(32);
+  const tokenHash = hashToken(rawToken);
+  const csrfToken = generateOpaqueToken(24);
+  const ua = getUserAgentLabel(params.req);
+  const deviceHash = sha256Hex(`dev:${params.userId}:${params.deviceFingerprint || ua}`);
+  const ipHash = getIpHash(params.req);
+  const now = Date.now();
+  const idleExpiresAt = new Date(now + effectiveIdle * 6e4).toISOString();
+  const absoluteExpiresAt = new Date(now + effectiveMax * 36e5).toISOString();
+  const channel = params.channel ?? "web_cookie";
+  const { data, error } = await db.from("auth_sessions").insert({
+    user_id: params.userId,
+    token_hash: tokenHash,
+    csrf_token: csrfToken,
+    device_hash: deviceHash,
+    device_label: ua,
+    ip_hash: ipHash,
+    auth_channel: channel,
+    aal_level: params.aalLevel ?? "aal1",
+    is_restricted: Boolean(params.isRestricted),
+    pending_challenge_id: params.pendingChallengeId ?? null,
+    idle_expires_at: idleExpiresAt,
+    absolute_expires_at: absoluteExpiresAt
+  }).select("id").single();
+  if (error || !data) {
+    throw new Error("Failed to persist session");
+  }
+  if (channel === "native_bearer") {
+    return { sessionId: data.id, csrfToken, accessToken: rawToken };
+  }
+  const maxAgeSeconds = params.isRestricted ? 600 : params.rememberMe === true ? effectiveMax * 3600 : null;
+  appendSetCookieHeader(params.res, buildSessionCookie(rawToken, maxAgeSeconds, params.req));
+  return { sessionId: data.id, csrfToken };
+}
+function extractBearerToken(req) {
+  const raw = req.headers.authorization;
+  const header = Array.isArray(raw) ? raw[0] : raw;
+  if (!header) return null;
+  const m = header.match(/^Bearer\s+(\S+)$/i);
+  return m?.[1]?.trim() || null;
+}
+async function getSessionFromRequest(req, options) {
+  const bearerToken = extractBearerToken(req);
+  const cookies = bearerToken ? {} : parseCookies(req);
+  const rawToken = bearerToken ?? cookies[SESSION_COOKIE_NAME];
+  const expectedChannel = bearerToken ? "native_bearer" : "web_cookie";
+  if (!rawToken) return null;
+  const tokenHash = hashToken(rawToken);
+  const cacheKey = sessionCacheKey(tokenHash);
+  if (!options?.allowRestricted) {
+    const cached = await redisGetJson(cacheKey);
+    const nowMs = Date.now();
+    if (cached?.context && !cached.context.isRestricted && (cached.context.authChannel ?? "web_cookie") === expectedChannel && cached.idleExpiresAtMs > nowMs && cached.absoluteExpiresAtMs > nowMs && !["suspended", "inactive", "disabled"].includes(cached.context.profileStatus)) {
+      return cached.context;
+    }
+    const existing = inflightSessionLookups.get(tokenHash);
+    if (existing) {
+      return existing;
+    }
+  }
+  const resolveFromDb = async () => {
+    const db = getServerDb();
+    const { data: sessionRow } = await db.from("auth_sessions").select("*, profile:profiles(id, email, role, status, mfa_totp_factors(verified_at))").eq("token_hash", tokenHash).maybeSingle();
+    if (!sessionRow) return null;
+    if (sessionRow.revoked_at) return null;
+    const rowChannel = sessionRow.auth_channel === "native_bearer" ? "native_bearer" : "web_cookie";
+    if (rowChannel !== expectedChannel) return null;
+    const now = /* @__PURE__ */ new Date();
+    if (new Date(sessionRow.idle_expires_at) <= now || new Date(sessionRow.absolute_expires_at) <= now) {
+      await db.from("auth_sessions").update({ revoked_at: now.toISOString(), revoked_reason: "Expired" }).eq("id", sessionRow.id);
+      return null;
+    }
+    if (sessionRow.is_restricted && !options?.allowRestricted) {
+      return null;
+    }
+    const embedded = sessionRow.profile;
+    const profile = Array.isArray(embedded) ? embedded[0] : embedded;
+    if (!profile) return null;
+    if (["suspended", "inactive", "disabled"].includes(profile.status)) {
+      await db.from("auth_sessions").update({ revoked_at: now.toISOString(), revoked_reason: "Account suspended/disabled" }).eq("id", sessionRow.id);
+      return null;
+    }
+    const [roleEntityRes] = await Promise.all([
+      profile.role === "teacher" ? db.from("teachers").select("id").eq("profile_id", profile.id).eq("approval_status", "approved").eq("is_active", true).maybeSingle() : profile.role === "student" ? db.from("students").select("id, division_id, academic_year_id, semester_id, course_id").eq("profile_id", profile.id).eq("verification_status", "verified").eq("is_active", true).maybeSingle() : Promise.resolve({ data: null }),
+      options?.touchActivity !== false && now.getTime() - new Date(sessionRow.last_activity_at).getTime() > 5 * 6e4 ? (async () => {
+        const settings = await getCachedInstitutionSettings();
+        const idleMinutes = Number(settings?.auth_session_idle_minutes ?? 120);
+        await db.from("auth_sessions").update({
+          last_activity_at: now.toISOString(),
+          idle_expires_at: new Date(now.getTime() + idleMinutes * 6e4).toISOString()
+        }).eq("id", sessionRow.id);
+      })() : Promise.resolve()
+    ]);
+    const mfaNode = profile.mfa_totp_factors;
+    const hasVerifiedMfa = Array.isArray(mfaNode) ? mfaNode.some((f) => Boolean(f?.verified_at)) : Boolean(mfaNode?.verified_at);
+    const roleData = roleEntityRes?.data;
+    const context = {
+      sessionId: sessionRow.id,
+      userId: profile.id,
+      email: profile.email,
+      role: profile.role,
+      profileStatus: profile.status,
+      aalLevel: sessionRow.aal_level === "aal2" ? "aal2" : "aal1",
+      hasVerifiedMfa,
+      isRestricted: Boolean(sessionRow.is_restricted),
+      pendingChallengeId: sessionRow.pending_challenge_id ?? null,
+      csrfToken: sessionRow.csrf_token,
+      deviceHash: sessionRow.device_hash,
+      authChannel: rowChannel,
+      createdAt: sessionRow.created_at,
+      teacherId: profile.role === "teacher" ? roleData?.id ?? null : null,
+      studentId: profile.role === "student" ? roleData?.id ?? null : null,
+      studentDivisionId: profile.role === "student" ? roleData?.division_id ?? null : null,
+      studentAcademicYearId: profile.role === "student" ? roleData?.academic_year_id ?? null : null,
+      studentSemesterId: profile.role === "student" ? roleData?.semester_id ?? null : null,
+      studentCourseId: profile.role === "student" ? roleData?.course_id ?? null : null
+    };
+    if (!context.isRestricted) {
+      await redisSetJson(
+        cacheKey,
+        {
+          context,
+          idleExpiresAtMs: new Date(sessionRow.idle_expires_at).getTime(),
+          absoluteExpiresAtMs: new Date(sessionRow.absolute_expires_at).getTime()
+        },
+        SESSION_CACHE_TTL_SEC
+      );
+    }
+    return context;
+  };
+  if (options?.allowRestricted) {
+    return resolveFromDb();
+  }
+  const lookupPromise = resolveFromDb().finally(() => {
+    inflightSessionLookups.delete(tokenHash);
+  });
+  inflightSessionLookups.set(tokenHash, lookupPromise);
+  return lookupPromise;
+}
+function verifyCsrfHeader(req, session) {
+  const headerVal = req.headers["x-attendify-csrf"];
+  const provided = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+  if (!provided) return false;
+  return constantTimeEqualHex(provided, session.csrfToken);
+}
+async function promoteRestrictedSession(params) {
+  const db = getServerDb();
+  await db.from("auth_sessions").update({ revoked_at: (/* @__PURE__ */ new Date()).toISOString(), revoked_reason: "Rotated after challenge completion" }).eq("id", params.sessionId);
+  const created = await createServerSession({
+    req: params.req,
+    res: params.res,
+    userId: params.userId,
+    aalLevel: params.aalLevel,
+    isRestricted: false,
+    pendingChallengeId: null,
+    rememberMe: params.rememberMe
+  });
+  return { newSessionId: created.sessionId, csrfToken: created.csrfToken };
+}
+async function revokeCurrentSession(req, res) {
+  const bearerToken = extractBearerToken(req);
+  const cookies = parseCookies(req);
+  const rawToken = bearerToken ?? cookies[SESSION_COOKIE_NAME];
+  if (rawToken) {
+    const tokenHash = hashToken(rawToken);
+    const db = getServerDb();
+    await Promise.all([
+      db.from("auth_sessions").update({ revoked_at: (/* @__PURE__ */ new Date()).toISOString(), revoked_reason: "User sign-out" }).eq("token_hash", tokenHash),
+      redisDeleteKeys([sessionCacheKey(tokenHash)])
+    ]);
+  }
+  if (!bearerToken) {
+    appendSetCookieHeader(res, clearSessionCookie(req));
+  }
+}
+async function revokeUserSessions(userId, exceptSessionId, reason) {
+  const db = getServerDb();
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  let hashQuery = db.from("auth_sessions").select("id, token_hash").eq("user_id", userId).is("revoked_at", null);
+  if (exceptSessionId) {
+    hashQuery = hashQuery.neq("id", exceptSessionId);
+  }
+  const { data: activeRows } = await hashQuery;
+  const cacheKeys = (activeRows ?? []).map(
+    (row) => sessionCacheKey(row.token_hash)
+  );
+  const [{ data }] = await Promise.all([
+    db.rpc("revoke_user_auth_sessions", {
+      p_user_id: userId,
+      p_except_session_id: exceptSessionId,
+      p_reason: reason
+    }),
+    !exceptSessionId ? db.from("native_refresh_tokens").update({ revoked_at: nowIso, revoked_reason: reason }).eq("user_id", userId).is("revoked_at", null) : Promise.resolve(null),
+    cacheKeys.length > 0 ? redisDeleteKeys(cacheKeys) : Promise.resolve(0)
+  ]);
+  return Number(data ?? 0);
+}
+async function isAdminMfaSatisfied(session) {
+  if (session.role !== "admin") return true;
+  if (session.hasVerifiedMfa && session.aalLevel === "aal2") return true;
+  if (session.hasVerifiedMfa && session.aalLevel !== "aal2") return false;
+  const settings = await getCachedInstitutionSettings();
+  const requireAdminMfa = settings?.require_admin_mfa !== false;
+  if (requireAdminMfa) {
+    return false;
+  }
+  return true;
+}
+
+// server/services/nativeAuth.ts
+var NATIVE_CLIENT_ID = "attendify_android";
+var NATIVE_ALLOWED_REDIRECT_URIS = /* @__PURE__ */ new Set([
+  "com.attendify.app://auth/callback"
+]);
+var AUTH_CODE_TTL_MS = 6e4;
+var REFRESH_TOKEN_TTL_DAYS = 30;
+var NATIVE_ACCESS_IDLE_MINUTES = 30;
+var NATIVE_ACCESS_MAX_HOURS = 8;
+function isValidNativeRedirectUri(uri) {
+  return NATIVE_ALLOWED_REDIRECT_URIS.has(uri.trim());
+}
+function isValidPkceChallenge(challenge) {
+  return /^[A-Za-z0-9_-]{43,128}$/.test(challenge);
+}
+function isValidPkceVerifier(verifier) {
+  return /^[A-Za-z0-9._~-]{43,128}$/.test(verifier);
+}
+function computePkceS256Challenge(verifier) {
+  return crypto3.createHash("sha256").update(verifier, "ascii").digest("base64url");
+}
+function verifyKeystoreEcdsaSignature(params) {
+  try {
+    const spkiBuf = Buffer.from(params.publicKeySpkiBase64.trim(), "base64");
+    const sigBuf = Buffer.from(params.signatureBase64.trim(), "base64");
+    if (spkiBuf.length < 40 || spkiBuf.length > 512 || sigBuf.length < 32 || sigBuf.length > 256) {
+      return { ok: false, error: "Invalid hardware key or signature length." };
+    }
+    const pubKey = crypto3.createPublicKey({ key: spkiBuf, format: "der", type: "spki" });
+    if (pubKey.asymmetricKeyType !== "ec") {
+      return { ok: false, error: "Unsupported Keystore key algorithm (ECDSA P-256 required)." };
+    }
+    const valid = crypto3.verify("sha256", Buffer.from(params.challenge, "utf8"), pubKey, sigBuf);
+    if (!valid) {
+      return { ok: false, error: "Device cryptographic signature verification failed." };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: "Malformed Android Keystore public key or signature." };
+  }
+}
+async function createNativeAuthorizationCode(params) {
+  if (params.clientId !== NATIVE_CLIENT_ID) {
+    return { ok: false, status: 400, error: "Unknown native application client identifier." };
+  }
+  if (!isValidNativeRedirectUri(params.redirectUri)) {
+    return { ok: false, status: 400, error: "Unauthorized redirect URI." };
+  }
+  if (params.codeChallengeMethod !== "S256" || !isValidPkceChallenge(params.codeChallenge)) {
+    return { ok: false, status: 400, error: "Valid S256 PKCE code challenge is required." };
+  }
+  if (!params.state || params.state.length < 16 || params.state.length > 160) {
+    return { ok: false, status: 400, error: "Valid CSRF authorization state is required." };
+  }
+  if (params.session.isRestricted || params.session.profileStatus !== "active") {
+    return { ok: false, status: 403, error: "Complete account verification before authorizing mobile access." };
+  }
+  if (params.session.role === "admin" && !await isAdminMfaSatisfied(params.session)) {
+    return { ok: false, status: 403, error: "Administrator TOTP MFA (AAL2) verification is required first." };
+  }
+  const db = getServerDb();
+  const rawCode = generateOpaqueToken(48);
+  const codeHash = hashToken(`ncode:${rawCode}`);
+  const stateHash = sha256Hex(`nstate:${params.state}`);
+  const expiresAt = new Date(Date.now() + AUTH_CODE_TTL_MS).toISOString();
+  const { error } = await db.from("native_auth_codes").insert({
+    code_hash: codeHash,
+    user_id: params.session.userId,
+    session_id: params.session.sessionId,
+    client_id: params.clientId,
+    redirect_uri: params.redirectUri,
+    code_challenge: params.codeChallenge,
+    code_challenge_method: "S256",
+    state_hash: stateHash,
+    aal_level: params.session.aalLevel,
+    expires_at: expiresAt
+  });
+  if (error) {
+    return { ok: false, status: 500, error: "Unable to issue native authorization code." };
+  }
+  await logSecurityEvent({
+    actorId: params.session.userId,
+    actorEmail: params.session.email,
+    actorRole: params.session.role,
+    eventType: "NATIVE_AUTH_CODE_ISSUED",
+    severity: "info",
+    aalLevel: params.session.aalLevel,
+    ipHash: getIpHash(params.req),
+    userAgent: getUserAgentLabel(params.req)
+  });
+  const redirect = new URL(params.redirectUri);
+  redirect.searchParams.set("code", rawCode);
+  redirect.searchParams.set("state", params.state);
+  return { ok: true, redirectUrl: redirect.toString() };
+}
+async function exchangeNativeAuthorizationCode(params) {
+  if (params.clientId !== NATIVE_CLIENT_ID || !isValidNativeRedirectUri(params.redirectUri)) {
+    return { ok: false, status: 400, error: "Invalid native client or redirect URI." };
+  }
+  if (!params.code || params.code.length < 24 || !isValidPkceVerifier(params.codeVerifier)) {
+    return { ok: false, status: 400, error: "Invalid authorization code or PKCE code verifier." };
+  }
+  const db = getServerDb();
+  const codeHash = hashToken(`ncode:${params.code}`);
+  const now = /* @__PURE__ */ new Date();
+  const nowIso = now.toISOString();
+  const { data: consumedRow } = await db.from("native_auth_codes").update({ used_at: nowIso }).eq("code_hash", codeHash).is("used_at", null).is("revoked_at", null).select("*").maybeSingle();
+  if (!consumedRow) {
+    const { data: existingRow } = await db.from("native_auth_codes").select("id, user_id, used_at").eq("code_hash", codeHash).maybeSingle();
+    if (existingRow?.used_at) {
+      await revokeUserSessions(existingRow.user_id, null, "Native PKCE authorization code replay detected");
+      await logSecurityEvent({
+        actorId: existingRow.user_id,
+        eventType: "NATIVE_AUTH_CODE_REPLAY_DETECTED",
+        severity: "critical",
+        ipHash: getIpHash(params.req),
+        userAgent: getUserAgentLabel(params.req)
+      });
+    }
+    return { ok: false, status: 401, error: "Authorization code is invalid, expired, or already used." };
+  }
+  if (consumedRow.client_id !== params.clientId || consumedRow.redirect_uri !== params.redirectUri || new Date(consumedRow.expires_at) <= now) {
+    return { ok: false, status: 401, error: "Authorization code has expired or does not match client context." };
+  }
+  const computedChallenge = computePkceS256Challenge(params.codeVerifier);
+  const aBuf = Buffer.from(computedChallenge, "utf8");
+  const bBuf = Buffer.from(String(consumedRow.code_challenge), "utf8");
+  if (aBuf.length !== bBuf.length || !crypto3.timingSafeEqual(aBuf, bBuf)) {
+    await logSecurityEvent({
+      actorId: consumedRow.user_id,
+      eventType: "NATIVE_PKCE_VERIFICATION_FAILED",
+      severity: "high",
+      ipHash: getIpHash(params.req),
+      userAgent: getUserAgentLabel(params.req)
+    });
+    return { ok: false, status: 401, error: "PKCE code verifier validation failed." };
+  }
+  const [{ data: profile }, settings] = await Promise.all([
+    db.from("profiles").select("id, email, role, status").eq("id", consumedRow.user_id).maybeSingle(),
+    getCachedInstitutionSettings()
+  ]);
+  if (!profile || profile.status !== "active") {
+    return { ok: false, status: 403, error: "User account is no longer active." };
+  }
+  const aalLevel = consumedRow.aal_level === "aal2" ? "aal2" : "aal1";
+  const requireAdminMfa = settings?.require_admin_mfa !== false;
+  if (profile.role === "admin" && requireAdminMfa && aalLevel !== "aal2") {
+    return { ok: false, status: 403, error: "Administrator AAL2 MFA is required." };
+  }
+  const createdSess = await createServerSession({
+    req: params.req,
+    res: params.res,
+    userId: profile.id,
+    channel: "native_bearer",
+    aalLevel,
+    isRestricted: false,
+    rememberMe: true,
+    idleMinutes: NATIVE_ACCESS_IDLE_MINUTES,
+    maxHours: NATIVE_ACCESS_MAX_HOURS
+  });
+  if (!createdSess.accessToken) {
+    return { ok: false, status: 500, error: "Failed to issue native session token." };
+  }
+  const rawRefresh = generateOpaqueToken(48);
+  const refreshHash = hashToken(`nref:${rawRefresh}`);
+  const familyId = crypto3.randomUUID();
+  const refreshExpires = new Date(now.getTime() + REFRESH_TOKEN_TTL_DAYS * 864e5).toISOString();
+  const cleanKeyId = params.keystoreKeyId ? params.keystoreKeyId.trim().slice(0, 128) : null;
+  const { error: refErr } = await db.from("native_refresh_tokens").insert({
+    family_id: familyId,
+    user_id: profile.id,
+    session_id: createdSess.sessionId,
+    token_hash: refreshHash,
+    keystore_key_id: cleanKeyId,
+    device_label: getUserAgentLabel(params.req),
+    aal_level: aalLevel,
+    expires_at: refreshExpires,
+    last_used_at: nowIso
+  });
+  if (refErr) {
+    return { ok: false, status: 500, error: "Unable to persist native refresh credential." };
+  }
+  await logSecurityEvent({
+    actorId: profile.id,
+    actorEmail: profile.email,
+    actorRole: profile.role,
+    eventType: "NATIVE_TOKEN_ISSUED",
+    severity: "info",
+    aalLevel,
+    ipHash: getIpHash(params.req),
+    userAgent: getUserAgentLabel(params.req),
+    metadata: { familyId, hasKeystoreKey: Boolean(cleanKeyId) }
+  });
+  return {
+    ok: true,
+    accessToken: createdSess.accessToken,
+    refreshToken: rawRefresh,
+    csrfToken: createdSess.csrfToken,
+    expiresInSeconds: NATIVE_ACCESS_IDLE_MINUTES * 60,
+    userId: profile.id,
+    aalLevel
+  };
+}
+async function rotateNativeRefreshToken(params) {
+  if (!params.refreshToken || params.refreshToken.trim().length < 32) {
+    return { ok: false, status: 401, error: "Missing or invalid refresh credential." };
+  }
+  const db = getServerDb();
+  const tokenHash = hashToken(`nref:${params.refreshToken.trim()}`);
+  const now = /* @__PURE__ */ new Date();
+  const nowIso = now.toISOString();
+  const { data: existing } = await db.from("native_refresh_tokens").select("*").eq("token_hash", tokenHash).maybeSingle();
+  if (!existing) {
+    return { ok: false, status: 401, error: "Session refresh credential not recognized." };
+  }
+  if (existing.rotated_at || existing.revoked_at) {
+    await Promise.all([
+      db.from("native_refresh_tokens").update({ revoked_at: nowIso, revoked_reason: "Refresh token reuse detected" }).eq("family_id", existing.family_id).is("revoked_at", null),
+      revokeUserSessions(existing.user_id, null, "Native refresh token reuse detected"),
+      logSecurityEvent({
+        actorId: existing.user_id,
+        eventType: "NATIVE_REFRESH_REUSE_REVOKED",
+        severity: "critical",
+        ipHash: getIpHash(params.req),
+        userAgent: getUserAgentLabel(params.req),
+        metadata: { familyId: existing.family_id, tokenId: existing.id }
+      })
+    ]);
+    return { ok: false, status: 401, error: "Session security verification failed. Please sign in again." };
+  }
+  if (new Date(existing.expires_at) <= now) {
+    return { ok: false, status: 401, error: "Mobile session expired. Please sign in again." };
+  }
+  if (existing.keystore_key_id && params.keystoreKeyId && existing.keystore_key_id !== params.keystoreKeyId.trim()) {
+    return { ok: false, status: 403, error: "Hardware device key mismatch." };
+  }
+  const [{ data: profile }, settings] = await Promise.all([
+    db.from("profiles").select("id, email, role, status").eq("id", existing.user_id).maybeSingle(),
+    getCachedInstitutionSettings()
+  ]);
+  if (!profile || profile.status !== "active") {
+    await db.from("native_refresh_tokens").update({ revoked_at: nowIso, revoked_reason: "Account inactive or suspended" }).eq("family_id", existing.family_id);
+    return { ok: false, status: 403, error: "Account is suspended or inactive." };
+  }
+  const aalLevel = existing.aal_level === "aal2" ? "aal2" : "aal1";
+  const requireAdminMfa = settings?.require_admin_mfa !== false;
+  if (profile.role === "admin" && requireAdminMfa && aalLevel !== "aal2") {
+    return { ok: false, status: 403, error: "Administrator AAL2 MFA is required." };
+  }
+  const { data: lockedOld } = await db.from("native_refresh_tokens").update({ rotated_at: nowIso, last_used_at: nowIso }).eq("id", existing.id).is("rotated_at", null).is("revoked_at", null).select("id").maybeSingle();
+  if (!lockedOld) {
+    return { ok: false, status: 401, error: "Concurrent refresh conflict. Please sign in again." };
+  }
+  const nextSess = await createServerSession({
+    req: params.req,
+    res: params.res,
+    userId: profile.id,
+    channel: "native_bearer",
+    aalLevel,
+    isRestricted: false,
+    rememberMe: true,
+    idleMinutes: NATIVE_ACCESS_IDLE_MINUTES,
+    maxHours: NATIVE_ACCESS_MAX_HOURS
+  });
+  if (!nextSess.accessToken) {
+    return { ok: false, status: 500, error: "Failed to create rotated native session." };
+  }
+  if (existing.session_id) {
+    await db.from("auth_sessions").update({ revoked_at: nowIso, revoked_reason: "Rotated via native refresh" }).eq("id", existing.session_id).is("revoked_at", null);
+  }
+  const nextRawRefresh = generateOpaqueToken(48);
+  const nextRefreshHash = hashToken(`nref:${nextRawRefresh}`);
+  await db.from("native_refresh_tokens").insert({
+    family_id: existing.family_id,
+    user_id: profile.id,
+    session_id: nextSess.sessionId,
+    trusted_device_id: existing.trusted_device_id ?? null,
+    token_hash: nextRefreshHash,
+    parent_token_id: existing.id,
+    keystore_key_id: existing.keystore_key_id ?? null,
+    device_label: getUserAgentLabel(params.req),
+    aal_level: aalLevel,
+    expires_at: existing.expires_at,
+    last_used_at: nowIso
+  });
+  return {
+    ok: true,
+    accessToken: nextSess.accessToken,
+    refreshToken: nextRawRefresh,
+    csrfToken: nextSess.csrfToken,
+    expiresInSeconds: NATIVE_ACCESS_IDLE_MINUTES * 60,
+    userId: profile.id,
+    aalLevel
+  };
+}
+async function revokeNativeRefreshToken(params) {
+  const db = getServerDb();
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  if (params.refreshToken && params.refreshToken.trim().length >= 32) {
+    const tokenHash = hashToken(`nref:${params.refreshToken.trim()}`);
+    const { data: row } = await db.from("native_refresh_tokens").select("family_id").eq("token_hash", tokenHash).maybeSingle();
+    if (row?.family_id) {
+      await db.from("native_refresh_tokens").update({ revoked_at: nowIso, revoked_reason: params.reason }).eq("family_id", row.family_id).is("revoked_at", null);
+    }
+  }
+  if (params.userId) {
+    await db.from("native_refresh_tokens").update({ revoked_at: nowIso, revoked_reason: params.reason }).eq("user_id", params.userId).is("revoked_at", null);
+  }
+}
 
 // server/services/trustedDevices.ts
 var DEFAULT_TRUSTED_DEVICE_DAYS = 90;
@@ -1623,9 +2166,203 @@ async function inspectAndRegisterAttendanceDevice(params) {
   await redisDeleteKeys([trustedDeviceCacheKey(params.userId, verified.tokenHash)]);
   return { ok: true, code: "APPROVED", deviceId: verified.deviceId };
 }
+async function inspectNativeKeystoreDeviceStatus(params) {
+  const cleanKey = params.keystoreKeyId?.trim();
+  if (!cleanKey) {
+    return { state: "key_required", deviceId: null };
+  }
+  const db = getServerDb();
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const { data: ownRow } = await db.from("trusted_devices").select("id, is_trusted, is_attendance_approved, revoked_at, attendance_device_revoked_at, expires_at").eq("user_id", params.userId).eq("device_platform", "android_native").eq("keystore_key_id", cleanKey).maybeSingle();
+  if (ownRow && ownRow.is_trusted && !ownRow.revoked_at && !ownRow.attendance_device_revoked_at && (!ownRow.expires_at || new Date(ownRow.expires_at).toISOString() > nowIso)) {
+    if (ownRow.is_attendance_approved) {
+      return { state: "approved", deviceId: ownRow.id };
+    }
+  }
+  const { count } = await db.from("trusted_devices").select("id", { count: "exact", head: true }).eq("user_id", params.userId).eq("is_trusted", true).eq("is_attendance_approved", true).is("revoked_at", null).is("attendance_device_revoked_at", null);
+  const limit = Math.min(5, Math.max(1, params.maxApprovedDevices));
+  return {
+    state: (count ?? 0) < limit ? "unregistered_eligible" : "limit_reached_needs_approval",
+    deviceId: ownRow?.id ?? null
+  };
+}
+async function registerOrInspectNativeKeystoreDevice(params) {
+  const cleanKeyId = params.keystoreKeyId.trim();
+  const cleanSpki = params.publicKeySpkiBase64.trim();
+  if (!cleanKeyId || cleanKeyId.length > 128) {
+    return { ok: false, code: "INVALID_KEY_PROOF", error: "Invalid hardware device key identifier." };
+  }
+  const sigCheck = verifyKeystoreEcdsaSignature({
+    publicKeySpkiBase64: cleanSpki,
+    challenge: params.proofChallenge,
+    signatureBase64: params.signatureBase64
+  });
+  if (!sigCheck.ok) {
+    return { ok: false, code: "INVALID_KEY_PROOF", error: sigCheck.error ?? "Cryptographic key proof failed." };
+  }
+  const db = getServerDb();
+  const nowDt = /* @__PURE__ */ new Date();
+  const nowIso = nowDt.toISOString();
+  const expiresAtIso = new Date(nowDt.getTime() + DEFAULT_TRUSTED_DEVICE_DAYS * 864e5).toISOString();
+  const label = (params.deviceLabel?.trim() || `Attendify Android (${params.hardwareBacked ? "Hardware Keystore" : "Android Keystore"})`).slice(0, 120);
+  const { data: foreign } = await db.from("trusted_devices").select("id, user_id").eq("keystore_key_id", cleanKeyId).neq("user_id", params.userId).is("revoked_at", null).is("attendance_device_revoked_at", null).maybeSingle();
+  if (foreign) {
+    return {
+      ok: false,
+      code: "BOUND_TO_OTHER_STUDENT",
+      error: "This physical Android device key is already bound to another student account. Request teacher or administrator approval to transfer it."
+    };
+  }
+  const { data: existingOwn } = await db.from("trusted_devices").select("id, is_attendance_approved, revoked_at, attendance_device_revoked_at").eq("user_id", params.userId).eq("keystore_key_id", cleanKeyId).maybeSingle();
+  if (existingOwn && existingOwn.is_attendance_approved && !existingOwn.revoked_at && !existingOwn.attendance_device_revoked_at) {
+    return { ok: true, code: "ALREADY_APPROVED", deviceId: existingOwn.id };
+  }
+  const { count: currentApprovedCount } = await db.from("trusted_devices").select("id", { count: "exact", head: true }).eq("user_id", params.userId).eq("is_trusted", true).eq("is_attendance_approved", true).is("revoked_at", null).is("attendance_device_revoked_at", null);
+  const canAutoApprove = (currentApprovedCount ?? 0) < Math.max(1, params.maxApprovedDevices);
+  const deviceHash = sha256Hex(`android_ks:${params.userId}:${cleanKeyId}`);
+  if (existingOwn) {
+    await db.from("trusted_devices").update({
+      device_platform: "android_native",
+      device_public_key_spki: cleanSpki,
+      hardware_backed: Boolean(params.hardwareBacked),
+      security_level: params.securityLevel?.slice(0, 48) ?? null,
+      key_bound_at: nowIso,
+      device_label: label,
+      user_agent_summary: `Attendify Android APK (${params.hardwareBacked ? "Hardware Keystore" : "Keystore"})`,
+      is_trusted: true,
+      revoked_at: null,
+      revoked_reason: null,
+      expires_at: expiresAtIso,
+      is_attendance_approved: canAutoApprove,
+      attendance_approved_at: canAutoApprove ? nowIso : null,
+      attendance_approved_by: canAutoApprove ? params.userId : null,
+      attendance_device_revoked_at: null,
+      attendance_device_revoked_reason: null,
+      last_seen_at: nowIso
+    }).eq("id", existingOwn.id);
+    if (!canAutoApprove) {
+      return {
+        ok: false,
+        code: "APPROVAL_REQUIRED",
+        deviceId: existingOwn.id,
+        error: `Your account already has ${currentApprovedCount} approved attendance device(s) (limit: ${params.maxApprovedDevices}). Submit a replacement request for teacher or admin approval.`
+      };
+    }
+    return { ok: true, code: "APPROVED", deviceId: existingOwn.id };
+  }
+  const { data: inserted, error: insErr } = await db.from("trusted_devices").insert({
+    user_id: params.userId,
+    device_hash: deviceHash,
+    device_label: label,
+    user_agent_summary: `Attendify Android APK (${params.hardwareBacked ? "Hardware Keystore" : "Keystore"})`,
+    device_platform: "android_native",
+    keystore_key_id: cleanKeyId,
+    device_public_key_spki: cleanSpki,
+    hardware_backed: Boolean(params.hardwareBacked),
+    security_level: params.securityLevel?.slice(0, 48) ?? null,
+    key_bound_at: nowIso,
+    is_trusted: true,
+    expires_at: expiresAtIso,
+    is_attendance_approved: canAutoApprove,
+    attendance_approved_at: canAutoApprove ? nowIso : null,
+    attendance_approved_by: canAutoApprove ? params.userId : null,
+    last_seen_at: nowIso
+  }).select("id").single();
+  if (insErr || !inserted) {
+    return { ok: false, code: "INVALID_KEY_PROOF", error: "Unable to bind Android Keystore device." };
+  }
+  if (!canAutoApprove) {
+    return {
+      ok: false,
+      code: "APPROVAL_REQUIRED",
+      deviceId: inserted.id,
+      error: `Your account already has ${currentApprovedCount} approved attendance device(s) (limit: ${params.maxApprovedDevices}). Submit a replacement request for teacher or admin approval.`
+    };
+  }
+  return { ok: true, code: "APPROVED", deviceId: inserted.id };
+}
+async function verifyNativeKeystoreAttendanceDevice(params) {
+  const cleanKeyId = params.keystoreKeyId?.trim() || "";
+  if (!cleanKeyId) {
+    return {
+      approved: false,
+      code: "KEYSTORE_KEY_REQUIRED",
+      error: "Hardware-backed Android Keystore key ID is required for mobile attendance."
+    };
+  }
+  const db = getServerDb();
+  const { data: row } = await db.from("trusted_devices").select(
+    "id, user_id, keystore_key_id, device_public_key_spki, hardware_backed, is_trusted, is_attendance_approved, revoked_at, attendance_device_revoked_at, expires_at"
+  ).eq("keystore_key_id", cleanKeyId).maybeSingle();
+  if (!row) {
+    return {
+      approved: false,
+      code: "ATTENDANCE_NOT_APPROVED",
+      error: "This Android phone is not yet registered as an approved attendance device."
+    };
+  }
+  if (row.user_id !== params.userId) {
+    return {
+      approved: false,
+      code: "BOUND_TO_OTHER_STUDENT",
+      error: "This hardware device key is bound to another student account."
+    };
+  }
+  if (!row.is_trusted || row.revoked_at || row.attendance_device_revoked_at) {
+    return {
+      approved: false,
+      code: "DEVICE_REVOKED",
+      error: "This Android device approval has been revoked. Request re-approval from your teacher or admin."
+    };
+  }
+  if (row.expires_at && new Date(row.expires_at).getTime() <= Date.now()) {
+    return {
+      approved: false,
+      code: "DEVICE_REVOKED",
+      error: "This Android device authorization has expired. Re-register this device."
+    };
+  }
+  if (!row.is_attendance_approved) {
+    return {
+      approved: false,
+      code: "ATTENDANCE_NOT_APPROVED",
+      deviceId: row.id,
+      error: "This Android device is awaiting teacher or administrator approval."
+    };
+  }
+  if (params.requireSignature) {
+    if (!row.device_public_key_spki || !params.challenge || !params.signatureBase64) {
+      return {
+        approved: false,
+        code: "KEYSTORE_SIGNATURE_INVALID",
+        deviceId: row.id,
+        error: "Cryptographic Android Keystore assertion signature is required."
+      };
+    }
+    const sigRes = verifyKeystoreEcdsaSignature({
+      publicKeySpkiBase64: row.device_public_key_spki,
+      challenge: params.challenge,
+      signatureBase64: params.signatureBase64
+    });
+    if (!sigRes.ok) {
+      return {
+        approved: false,
+        code: "KEYSTORE_SIGNATURE_INVALID",
+        deviceId: row.id,
+        error: sigRes.error ?? "Android Keystore signature verification failed."
+      };
+    }
+  }
+  return {
+    approved: true,
+    deviceId: row.id,
+    keystoreKeyId: cleanKeyId,
+    hardwareBacked: Boolean(row.hardware_backed)
+  };
+}
 
 // server/services/otp.ts
-import crypto3 from "node:crypto";
+import crypto4 from "node:crypto";
 var OTP_VALIDITY_SECONDS = 300;
 var OTP_RESEND_COOLDOWN_SECONDS = 60;
 var OTP_MAX_ATTEMPTS = 5;
@@ -1655,7 +2392,7 @@ async function createOtpChallenge(params) {
       error: "Verification request limit reached. Please try again later."
     };
   }
-  const challengeId = crypto3.randomUUID();
+  const challengeId = crypto4.randomUUID();
   const otp = generateNumericOtp();
   const otpHmac = computeOtpHmac(params.purpose, email, challengeId, otp);
   const expiresAt = new Date(Date.now() + OTP_VALIDITY_SECONDS * 1e3).toISOString();
@@ -2799,212 +3536,6 @@ async function sendTransactionalEmail(params) {
   return { status: "failed", httpStatus: lastHttp, error: lastError };
 }
 
-// server/services/sessions.ts
-var SESSION_CACHE_TTL_SEC = 60;
-var inflightSessionLookups = /* @__PURE__ */ new Map();
-function sessionCacheKey(tokenHash) {
-  return `${getRedisKeyPrefix()}:sess:${tokenHash}`;
-}
-async function createServerSession(params) {
-  const db = getServerDb();
-  let idleMinutes = params.idleMinutes;
-  let maxHours = params.maxHours;
-  if (idleMinutes === void 0 || params.rememberMe !== false && maxHours === void 0) {
-    const settings = await getCachedInstitutionSettings();
-    idleMinutes = idleMinutes ?? Number(settings?.auth_session_idle_minutes ?? 120);
-    maxHours = params.rememberMe === false ? 8 : maxHours ?? Number(settings?.auth_session_max_hours ?? 24);
-  } else if (params.rememberMe === false) {
-    maxHours = 8;
-  }
-  const effectiveIdle = idleMinutes ?? 120;
-  const effectiveMax = maxHours ?? 24;
-  const rawToken = generateOpaqueToken(32);
-  const tokenHash = hashToken(rawToken);
-  const csrfToken = generateOpaqueToken(24);
-  const ua = getUserAgentLabel(params.req);
-  const deviceHash = sha256Hex(`dev:${params.userId}:${params.deviceFingerprint || ua}`);
-  const ipHash = getIpHash(params.req);
-  const now = Date.now();
-  const idleExpiresAt = new Date(now + effectiveIdle * 6e4).toISOString();
-  const absoluteExpiresAt = new Date(now + effectiveMax * 36e5).toISOString();
-  const { data, error } = await db.from("auth_sessions").insert({
-    user_id: params.userId,
-    token_hash: tokenHash,
-    csrf_token: csrfToken,
-    device_hash: deviceHash,
-    device_label: ua,
-    ip_hash: ipHash,
-    aal_level: params.aalLevel ?? "aal1",
-    is_restricted: Boolean(params.isRestricted),
-    pending_challenge_id: params.pendingChallengeId ?? null,
-    idle_expires_at: idleExpiresAt,
-    absolute_expires_at: absoluteExpiresAt
-  }).select("id").single();
-  if (error || !data) {
-    throw new Error("Failed to persist session");
-  }
-  const maxAgeSeconds = params.isRestricted ? 600 : params.rememberMe === true ? effectiveMax * 3600 : null;
-  appendSetCookieHeader(params.res, buildSessionCookie(rawToken, maxAgeSeconds, params.req));
-  return { sessionId: data.id, csrfToken };
-}
-async function getSessionFromRequest(req, options) {
-  const cookies = parseCookies(req);
-  const rawToken = cookies[SESSION_COOKIE_NAME];
-  if (!rawToken) return null;
-  const tokenHash = hashToken(rawToken);
-  const cacheKey = sessionCacheKey(tokenHash);
-  if (!options?.allowRestricted) {
-    const cached = await redisGetJson(cacheKey);
-    const nowMs = Date.now();
-    if (cached?.context && !cached.context.isRestricted && cached.idleExpiresAtMs > nowMs && cached.absoluteExpiresAtMs > nowMs && !["suspended", "inactive", "disabled"].includes(cached.context.profileStatus)) {
-      return cached.context;
-    }
-    const existing = inflightSessionLookups.get(tokenHash);
-    if (existing) {
-      return existing;
-    }
-  }
-  const resolveFromDb = async () => {
-    const db = getServerDb();
-    const { data: sessionRow } = await db.from("auth_sessions").select("*, profile:profiles(id, email, role, status, mfa_totp_factors(verified_at))").eq("token_hash", tokenHash).maybeSingle();
-    if (!sessionRow) return null;
-    if (sessionRow.revoked_at) return null;
-    const now = /* @__PURE__ */ new Date();
-    if (new Date(sessionRow.idle_expires_at) <= now || new Date(sessionRow.absolute_expires_at) <= now) {
-      await db.from("auth_sessions").update({ revoked_at: now.toISOString(), revoked_reason: "Expired" }).eq("id", sessionRow.id);
-      return null;
-    }
-    if (sessionRow.is_restricted && !options?.allowRestricted) {
-      return null;
-    }
-    const embedded = sessionRow.profile;
-    const profile = Array.isArray(embedded) ? embedded[0] : embedded;
-    if (!profile) return null;
-    if (["suspended", "inactive", "disabled"].includes(profile.status)) {
-      await db.from("auth_sessions").update({ revoked_at: now.toISOString(), revoked_reason: "Account suspended/disabled" }).eq("id", sessionRow.id);
-      return null;
-    }
-    const [roleEntityRes] = await Promise.all([
-      profile.role === "teacher" ? db.from("teachers").select("id").eq("profile_id", profile.id).eq("approval_status", "approved").eq("is_active", true).maybeSingle() : profile.role === "student" ? db.from("students").select("id, division_id, academic_year_id, semester_id, course_id").eq("profile_id", profile.id).eq("verification_status", "verified").eq("is_active", true).maybeSingle() : Promise.resolve({ data: null }),
-      options?.touchActivity !== false && now.getTime() - new Date(sessionRow.last_activity_at).getTime() > 5 * 6e4 ? (async () => {
-        const settings = await getCachedInstitutionSettings();
-        const idleMinutes = Number(settings?.auth_session_idle_minutes ?? 120);
-        await db.from("auth_sessions").update({
-          last_activity_at: now.toISOString(),
-          idle_expires_at: new Date(now.getTime() + idleMinutes * 6e4).toISOString()
-        }).eq("id", sessionRow.id);
-      })() : Promise.resolve()
-    ]);
-    const mfaNode = profile.mfa_totp_factors;
-    const hasVerifiedMfa = Array.isArray(mfaNode) ? mfaNode.some((f) => Boolean(f?.verified_at)) : Boolean(mfaNode?.verified_at);
-    const roleData = roleEntityRes?.data;
-    const context = {
-      sessionId: sessionRow.id,
-      userId: profile.id,
-      email: profile.email,
-      role: profile.role,
-      profileStatus: profile.status,
-      aalLevel: sessionRow.aal_level === "aal2" ? "aal2" : "aal1",
-      hasVerifiedMfa,
-      isRestricted: Boolean(sessionRow.is_restricted),
-      pendingChallengeId: sessionRow.pending_challenge_id ?? null,
-      csrfToken: sessionRow.csrf_token,
-      deviceHash: sessionRow.device_hash,
-      createdAt: sessionRow.created_at,
-      teacherId: profile.role === "teacher" ? roleData?.id ?? null : null,
-      studentId: profile.role === "student" ? roleData?.id ?? null : null,
-      studentDivisionId: profile.role === "student" ? roleData?.division_id ?? null : null,
-      studentAcademicYearId: profile.role === "student" ? roleData?.academic_year_id ?? null : null,
-      studentSemesterId: profile.role === "student" ? roleData?.semester_id ?? null : null,
-      studentCourseId: profile.role === "student" ? roleData?.course_id ?? null : null
-    };
-    if (!context.isRestricted) {
-      await redisSetJson(
-        cacheKey,
-        {
-          context,
-          idleExpiresAtMs: new Date(sessionRow.idle_expires_at).getTime(),
-          absoluteExpiresAtMs: new Date(sessionRow.absolute_expires_at).getTime()
-        },
-        SESSION_CACHE_TTL_SEC
-      );
-    }
-    return context;
-  };
-  if (options?.allowRestricted) {
-    return resolveFromDb();
-  }
-  const lookupPromise = resolveFromDb().finally(() => {
-    inflightSessionLookups.delete(tokenHash);
-  });
-  inflightSessionLookups.set(tokenHash, lookupPromise);
-  return lookupPromise;
-}
-function verifyCsrfHeader(req, session) {
-  const headerVal = req.headers["x-attendify-csrf"];
-  const provided = Array.isArray(headerVal) ? headerVal[0] : headerVal;
-  if (!provided) return false;
-  return constantTimeEqualHex(provided, session.csrfToken);
-}
-async function promoteRestrictedSession(params) {
-  const db = getServerDb();
-  await db.from("auth_sessions").update({ revoked_at: (/* @__PURE__ */ new Date()).toISOString(), revoked_reason: "Rotated after challenge completion" }).eq("id", params.sessionId);
-  const created = await createServerSession({
-    req: params.req,
-    res: params.res,
-    userId: params.userId,
-    aalLevel: params.aalLevel,
-    isRestricted: false,
-    pendingChallengeId: null,
-    rememberMe: params.rememberMe
-  });
-  return { newSessionId: created.sessionId, csrfToken: created.csrfToken };
-}
-async function revokeCurrentSession(req, res) {
-  const cookies = parseCookies(req);
-  const rawToken = cookies[SESSION_COOKIE_NAME];
-  if (rawToken) {
-    const tokenHash = hashToken(rawToken);
-    const db = getServerDb();
-    await Promise.all([
-      db.from("auth_sessions").update({ revoked_at: (/* @__PURE__ */ new Date()).toISOString(), revoked_reason: "User sign-out" }).eq("token_hash", tokenHash),
-      redisDeleteKeys([sessionCacheKey(tokenHash)])
-    ]);
-  }
-  appendSetCookieHeader(res, clearSessionCookie(req));
-}
-async function revokeUserSessions(userId, exceptSessionId, reason) {
-  const db = getServerDb();
-  let hashQuery = db.from("auth_sessions").select("id, token_hash").eq("user_id", userId).is("revoked_at", null);
-  if (exceptSessionId) {
-    hashQuery = hashQuery.neq("id", exceptSessionId);
-  }
-  const { data: activeRows } = await hashQuery;
-  const cacheKeys = (activeRows ?? []).map(
-    (row) => sessionCacheKey(row.token_hash)
-  );
-  const [{ data }] = await Promise.all([
-    db.rpc("revoke_user_auth_sessions", {
-      p_user_id: userId,
-      p_except_session_id: exceptSessionId,
-      p_reason: reason
-    }),
-    cacheKeys.length > 0 ? redisDeleteKeys(cacheKeys) : Promise.resolve(0)
-  ]);
-  return Number(data ?? 0);
-}
-async function isAdminMfaSatisfied(session) {
-  if (session.role !== "admin") return true;
-  if (session.hasVerifiedMfa && session.aalLevel === "aal2") return true;
-  if (session.hasVerifiedMfa && session.aalLevel !== "aal2") return false;
-  const settings = await getCachedInstitutionSettings();
-  const requireAdminMfa = settings?.require_admin_mfa !== false;
-  if (requireAdminMfa) {
-    return false;
-  }
-  return true;
-}
-
 // server/routes/authRoutes.ts
 var COMMON_PASSWORDS = /* @__PURE__ */ new Set([
   "123456789012",
@@ -3321,9 +3852,9 @@ async function handleAuthRoute(subPath, req, res) {
     if (dupEmail) {
       return sendJson(res, 409, { error: "An account already exists for this email address." }), true;
     }
-    const userId = crypto4.randomUUID();
+    const userId = crypto5.randomUUID();
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    const applicationRef = `APP-${crypto4.randomBytes(4).toString("hex").toUpperCase()}`;
+    const applicationRef = `APP-${crypto5.randomBytes(4).toString("hex").toUpperCase()}`;
     const argonHash = await hashPasswordArgon2id(parsed.data.password);
     let matchStatus = "new_record";
     let matchedStudentId = null;
@@ -4212,7 +4743,7 @@ async function handleAuthRoute(subPath, req, res) {
       return sendJson(res, 400, { error: "Enter a valid institutional email." }), true;
     }
     const { data: prof } = await db.from("profiles").select("id, full_name").eq("email", email).maybeSingle();
-    let challengeId = crypto4.randomUUID();
+    let challengeId = crypto5.randomUUID();
     if (prof) {
       const otpRes = await createOtpChallenge({
         purpose: "password_recovery",
@@ -4436,10 +4967,116 @@ async function handleAuthRoute(subPath, req, res) {
     sendJson(res, 200, { ok: true, wasCurrent: result.wasCurrent });
     return true;
   }
+  if (subPath === "/native/authorize" && req.method === "POST") {
+    const session = await getSessionFromRequest(req);
+    if (!session || !verifyCsrfHeader(req, session)) {
+      return sendJson(res, 403, { error: "Authenticated web session and valid CSRF header required." }), true;
+    }
+    if (session.authChannel === "native_bearer") {
+      return sendJson(res, 403, { error: "Native authorization codes must originate from a verified browser session." }), true;
+    }
+    const body = await readJsonBody(req);
+    const authRes = await createNativeAuthorizationCode({
+      req,
+      session,
+      clientId: String(body.clientId ?? "").trim(),
+      redirectUri: String(body.redirectUri ?? "").trim(),
+      codeChallenge: String(body.codeChallenge ?? "").trim(),
+      codeChallengeMethod: String(body.codeChallengeMethod ?? "S256").trim(),
+      state: String(body.state ?? "").trim()
+    });
+    if (!authRes.ok) {
+      return sendJson(res, authRes.status, { error: authRes.error }), true;
+    }
+    sendJson(res, 200, { ok: true, redirectUrl: authRes.redirectUrl });
+    return true;
+  }
+  if (subPath === "/native/token" && req.method === "POST") {
+    const rl = await consumeRateLimit(`native_tok:${ipHash}`, 60, 300, 120);
+    if (!rl.allowed) {
+      return sendJson(res, 429, { error: "Too many mobile token requests. Please retry shortly." }), true;
+    }
+    const body = await readJsonBody(req);
+    const grantType = String(body.grantType ?? body.grant_type ?? "").trim();
+    let tokenResult;
+    if (grantType === "authorization_code") {
+      tokenResult = await exchangeNativeAuthorizationCode({
+        req,
+        res,
+        code: String(body.code ?? "").trim(),
+        codeVerifier: String(body.codeVerifier ?? body.code_verifier ?? "").trim(),
+        redirectUri: String(body.redirectUri ?? body.redirect_uri ?? "").trim(),
+        clientId: String(body.clientId ?? body.client_id ?? "").trim(),
+        keystoreKeyId: typeof body.keystoreKeyId === "string" ? body.keystoreKeyId : void 0
+      });
+    } else if (grantType === "refresh_token") {
+      tokenResult = await rotateNativeRefreshToken({
+        req,
+        res,
+        refreshToken: String(body.refreshToken ?? body.refresh_token ?? "").trim(),
+        keystoreKeyId: typeof body.keystoreKeyId === "string" ? body.keystoreKeyId : void 0
+      });
+    } else {
+      return sendJson(res, 400, { error: "Unsupported native grant_type." }), true;
+    }
+    if (!tokenResult.ok) {
+      return sendJson(res, tokenResult.status, { error: tokenResult.error }), true;
+    }
+    const [{ data: prof }, settings] = await Promise.all([
+      db.from("profiles").select("id, email, full_name, role, avatar_url, phone, status, notification_preferences, must_change_password, email_verified_at, password_set_at, login_email_verification_enabled, mfa_enrolled_at, created_at, mfa_totp_factors(verified_at)").eq("id", tokenResult.userId).maybeSingle(),
+      getInstitutionSettingsWithRedis()
+    ]);
+    if (!prof || prof.status !== "active") {
+      return sendJson(res, 403, { error: "Account inactive or suspended." }), true;
+    }
+    const roleContext = await fetchRoleContextForUser(db, prof.role, prof.id, prof.status, false);
+    const profObj = prof;
+    const { mfa_totp_factors: mfaNodes, ...cleanProfile } = profObj;
+    const hasVerifiedMfa = Array.isArray(mfaNodes) ? mfaNodes.some((f) => Boolean(f?.verified_at)) : Boolean(mfaNodes?.verified_at);
+    sendJson(res, 200, {
+      ok: true,
+      accessToken: tokenResult.accessToken,
+      refreshToken: tokenResult.refreshToken,
+      csrfToken: tokenResult.csrfToken,
+      expiresInSeconds: tokenResult.expiresInSeconds,
+      aalLevel: tokenResult.aalLevel,
+      hasVerifiedMfa,
+      profile: cleanProfile,
+      teacher: roleContext.teacher,
+      student: roleContext.student,
+      hodDepartments: roleContext.hodDepartments,
+      parentLinks: roleContext.parentLinks,
+      settings,
+      application: roleContext.application
+    });
+    return true;
+  }
+  if (subPath === "/native/revoke" && req.method === "POST") {
+    const session = await getSessionFromRequest(req, { allowRestricted: true });
+    const body = await readJsonBody(req).catch(() => ({}));
+    const refreshToken = typeof body.refreshToken === "string" ? body.refreshToken : void 0;
+    if (session) {
+      if (!verifyCsrfHeader(req, session)) {
+        return sendJson(res, 403, { error: "Invalid CSRF header." }), true;
+      }
+      await revokeCurrentSession(req, res);
+    }
+    await revokeNativeRefreshToken({
+      refreshToken,
+      userId: session?.userId,
+      reason: "User signed out of mobile app"
+    });
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
   if (subPath === "/logout" && req.method === "POST") {
     const body = await readJsonBody(req).catch(() => ({}));
     const forgetDevice = Boolean(body.forgetDevice);
+    const refreshToken = typeof body.refreshToken === "string" ? body.refreshToken : void 0;
     await revokeCurrentSession(req, res);
+    if (refreshToken) {
+      await revokeNativeRefreshToken({ refreshToken, reason: "User signed out" });
+    }
     if (forgetDevice) {
       await forgetCurrentTrustedDevice(req, res, void 0, "User signed out and forgot device");
     }
@@ -4450,7 +5087,7 @@ async function handleAuthRoute(subPath, req, res) {
 }
 
 // server/services/presenceGuard.ts
-import crypto5 from "node:crypto";
+import crypto6 from "node:crypto";
 var DEFAULT_QR_ROTATION_SECONDS = 5;
 var DEFAULT_CAMPUS_RADIUS_METERS = 100;
 var DEFAULT_MAX_LOCATION_ACCURACY_METERS = 100;
@@ -4519,14 +5156,14 @@ function getCurrentQrSlot(nowMs = Date.now(), rotationSeconds = DEFAULT_QR_ROTAT
 }
 function constantTimeStrEqual(a, b) {
   if (!a || !b || a.length !== b.length) return false;
-  return crypto5.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+  return crypto6.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
 }
 function signQrSlotToken(params) {
   const rotSec = Math.max(5, params.rotationSeconds ?? DEFAULT_QR_ROTATION_SECONDS);
   const { qrSigningSecret } = getServerConfig();
   const expSec = (params.slot + 1) * rotSec;
-  const nonce = crypto5.createHmac("sha256", qrSigningSecret).update(`nonce:v1:${params.sessionId}:${params.slot}:${params.secretSalt}`).digest("hex").slice(0, 12);
-  const sig = crypto5.createHmac("sha256", qrSigningSecret).update(`pgqr:v1:${params.sessionId}:${params.slot}:${expSec}:${nonce}:${params.secretSalt}`).digest("base64url").slice(0, 22);
+  const nonce = crypto6.createHmac("sha256", qrSigningSecret).update(`nonce:v1:${params.sessionId}:${params.slot}:${params.secretSalt}`).digest("hex").slice(0, 12);
+  const sig = crypto6.createHmac("sha256", qrSigningSecret).update(`pgqr:v1:${params.sessionId}:${params.slot}:${expSec}:${nonce}:${params.secretSalt}`).digest("base64url").slice(0, 22);
   return {
     token: `PG1.${params.sessionId}.${params.slot}.${expSec}.${nonce}.${sig}`,
     slot: params.slot,
@@ -4587,8 +5224,8 @@ function verifyQrSlotToken(params) {
     return { ok: false, code: "QR_TAMPERED", slot, error: "QR window binding mismatch." };
   }
   const { qrSigningSecret } = getServerConfig();
-  const expectedNonce = crypto5.createHmac("sha256", qrSigningSecret).update(`nonce:v1:${sid}:${slot}:${params.secretSalt}`).digest("hex").slice(0, 12);
-  const expectedSig = crypto5.createHmac("sha256", qrSigningSecret).update(`pgqr:v1:${sid}:${slot}:${expSec}:${expectedNonce}:${params.secretSalt}`).digest("base64url").slice(0, 22);
+  const expectedNonce = crypto6.createHmac("sha256", qrSigningSecret).update(`nonce:v1:${sid}:${slot}:${params.secretSalt}`).digest("hex").slice(0, 12);
+  const expectedSig = crypto6.createHmac("sha256", qrSigningSecret).update(`pgqr:v1:${sid}:${slot}:${expSec}:${expectedNonce}:${params.secretSalt}`).digest("base64url").slice(0, 22);
   if (!constantTimeStrEqual(nonce, expectedNonce) || !constantTimeStrEqual(sig, expectedSig)) {
     return { ok: false, code: "QR_TAMPERED", slot, error: "Invalid cryptographic QR signature." };
   }
@@ -4620,8 +5257,39 @@ function issueAttemptChallenge(params) {
     exp: iat + (params.ttlMs ?? 12e4)
   };
   const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const sig = crypto5.createHmac("sha256", qrSigningSecret).update(`pg_attempt:v1:${body}`).digest("base64url");
+  const sig = crypto6.createHmac("sha256", qrSigningSecret).update(`pg_attempt:v1:${body}`).digest("base64url");
   return `${body}.${sig}`;
+}
+function issueDeviceBindChallenge(userId, nowMs = Date.now()) {
+  const { qrSigningSecret } = getServerConfig();
+  const exp = nowMs + 12e4;
+  const nonce = crypto6.randomBytes(12).toString("hex");
+  const body = Buffer.from(JSON.stringify({ v: 1, uid: userId, nonce, exp }), "utf8").toString("base64url");
+  const sig = crypto6.createHmac("sha256", qrSigningSecret).update(`pg_devbind:v1:${body}`).digest("base64url");
+  return `${body}.${sig}`;
+}
+function verifyDeviceBindChallenge(userId, token, nowMs = Date.now()) {
+  const raw = String(token ?? "").trim();
+  const dot = raw.indexOf(".");
+  if (dot <= 10) {
+    return { ok: false, error: "Missing or invalid device registration challenge." };
+  }
+  const body = raw.slice(0, dot);
+  const sig = raw.slice(dot + 1);
+  const { qrSigningSecret } = getServerConfig();
+  const expected = crypto6.createHmac("sha256", qrSigningSecret).update(`pg_devbind:v1:${body}`).digest("base64url");
+  if (!constantTimeStrEqual(sig, expected)) {
+    return { ok: false, error: "Invalid device registration challenge signature." };
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+    if (parsed.v !== 1 || parsed.uid !== userId || !parsed.exp || nowMs > parsed.exp) {
+      return { ok: false, error: "Device registration challenge expired. Tap Sync and try again." };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: "Malformed device registration challenge." };
+  }
 }
 function verifyAttemptChallenge(params) {
   const raw = String(params.token ?? "").trim();
@@ -4632,7 +5300,7 @@ function verifyAttemptChallenge(params) {
   const body = raw.slice(0, dot);
   const sig = raw.slice(dot + 1);
   const { qrSigningSecret } = getServerConfig();
-  const expectedSig = crypto5.createHmac("sha256", qrSigningSecret).update(`pg_attempt:v1:${body}`).digest("base64url");
+  const expectedSig = crypto6.createHmac("sha256", qrSigningSecret).update(`pg_attempt:v1:${body}`).digest("base64url");
   if (!constantTimeStrEqual(sig, expectedSig)) {
     return { ok: false, error: "Invalid attendance attempt challenge signature." };
   }
@@ -4730,7 +5398,7 @@ async function recordPresenceAttempt(params) {
 import { Client as QStashClient, Receiver as QStashReceiver } from "@upstash/qstash";
 
 // server/services/fcm.ts
-import crypto6 from "node:crypto";
+import crypto7 from "node:crypto";
 var accessTokenCache = null;
 function base64UrlEncode(input) {
   return Buffer.from(input).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -4757,7 +5425,7 @@ async function getFirebaseAccessToken() {
     })
   );
   const unsignedJwt = `${header}.${claim}`;
-  const signer = crypto6.createSign("RSA-SHA256");
+  const signer = crypto7.createSign("RSA-SHA256");
   signer.update(unsignedJwt);
   signer.end();
   const signature = base64UrlEncode(signer.sign(cfg.firebasePrivateKey));
@@ -6745,7 +7413,7 @@ async function handleDataRoute(subPath, req, res) {
 }
 
 // server/services/rpcBridge.ts
-import crypto7 from "node:crypto";
+import crypto8 from "node:crypto";
 function sendRpcError(res, status, message, code = "P0001") {
   sendJson(res, status, { message, error: message, code });
   return true;
@@ -7312,7 +7980,7 @@ async function handleGatewayRpc(rpcName, payload, session, res) {
       return sendRpcError(res, 400, `Payment amount must be between 0.01 and outstanding balance (${due})`);
     }
     const ymd = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10).replace(/-/g, "");
-    const receipt = `RCPT-${ymd}-${crypto7.randomBytes(3).toString("hex").toUpperCase()}`;
+    const receipt = `RCPT-${ymd}-${crypto8.randomBytes(3).toString("hex").toUpperCase()}`;
     const { data: payRow, error: payErr } = await db.from("fine_payments").insert({
       assessment_id: pAssessmentId,
       student_id: assess.student_id,
@@ -8232,7 +8900,7 @@ async function forwardRest(supabaseUrl, secretKey, method, pathAndQuery, payload
 }
 
 // server/routes/notificationRoutes.ts
-var ALLOWED_PLATFORMS = /* @__PURE__ */ new Set(["web", "android_pwa", "ios_pwa", "desktop_pwa"]);
+var ALLOWED_PLATFORMS = /* @__PURE__ */ new Set(["web", "android_pwa", "ios_pwa", "desktop_pwa", "android_native"]);
 async function handleNotificationRoute(subPath, req, res) {
   const session = await getSessionFromRequest(req);
   if (!session || session.profileStatus !== "active") {
@@ -8282,7 +8950,7 @@ async function handleNotificationRoute(subPath, req, res) {
 }
 
 // server/routes/presenceRoutes.ts
-import crypto8 from "node:crypto";
+import crypto9 from "node:crypto";
 function getTodayInKolkataServer2() {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Kolkata",
@@ -8496,9 +9164,9 @@ async function handlePresenceRoute(subPath, req, res) {
     const nowMs = Date.now();
     const startedAt = new Date(nowMs).toISOString();
     const expiresAt = new Date(nowMs + durationMinutes * 60 * 1e3).toISOString();
-    const qrSecretSalt = crypto8.randomBytes(24).toString("base64url");
-    const tokenCode = `pg_${crypto8.randomBytes(12).toString("hex")}`;
-    const shortPin = `PG-${crypto8.randomInt(1e5, 999999)}`;
+    const qrSecretSalt = crypto9.randomBytes(24).toString("base64url");
+    const tokenCode = `pg_${crypto9.randomBytes(12).toString("hex")}`;
+    const shortPin = `PG-${crypto9.randomInt(1e5, 999999)}`;
     await db.from("qr_attendance_tokens").update({ is_active: false, ended_at: startedAt }).eq("teacher_id", teacherId).eq("division_id", divisionId).eq("subject_id", subjectId).is("finalized_session_id", null).eq("is_active", true);
     const { data: inserted, error: insErr } = await db.from("qr_attendance_tokens").insert({
       teacher_id: teacherId,
@@ -8950,16 +9618,24 @@ async function handlePresenceRoute(subPath, req, res) {
         };
       }
     }
-    const [deviceCheck, myCheckinRes] = await Promise.all([
-      verifyStudentTrustedDevice({ req, userId: session.userId, ua }),
+    const isNativeChannel = session.authChannel === "native_bearer";
+    const keystoreKeyId = reqUrl.searchParams.get("keystoreKeyId");
+    const limit = Math.min(5, Math.max(1, Number(settings?.approved_attendance_devices_limit ?? DEFAULT_APPROVED_DEVICES_LIMIT)));
+    const [deviceCheck, nativeCheck, myCheckinRes] = await Promise.all([
+      isNativeChannel ? Promise.resolve(null) : verifyStudentTrustedDevice({ req, userId: session.userId, ua }),
+      isNativeChannel ? inspectNativeKeystoreDeviceStatus({ userId: session.userId, keystoreKeyId, maxApprovedDevices: limit }) : Promise.resolve(null),
       activeSession ? db.from("qr_checkins").select("id, verification_status, verification_method, distance_meters, failure_reason, checked_in_at, assisted_reason").eq("qr_token_id", String(activeSession.id)).eq("student_id", student.id).maybeSingle() : Promise.resolve({ data: null })
     ]);
     let deviceState = "untrusted_login_required";
-    if (deviceCheck.trusted) {
+    let resolvedDeviceId = null;
+    if (isNativeChannel && nativeCheck) {
+      deviceState = nativeCheck.state === "key_required" ? "unregistered_eligible" : nativeCheck.state;
+      resolvedDeviceId = nativeCheck.deviceId;
+    } else if (deviceCheck?.trusted) {
+      resolvedDeviceId = deviceCheck.deviceId;
       if (deviceCheck.isAttendanceApproved) {
         deviceState = "approved";
       } else {
-        const limit = Math.min(5, Math.max(1, Number(settings?.approved_attendance_devices_limit ?? DEFAULT_APPROVED_DEVICES_LIMIT)));
         const nowIso = (/* @__PURE__ */ new Date()).toISOString();
         const { count } = await db.from("trusted_devices").select("id", { count: "exact", head: true }).eq("user_id", session.userId).eq("is_trusted", true).eq("is_attendance_approved", true).is("revoked_at", null).is("attendance_device_revoked_at", null).gt("expires_at", nowIso);
         deviceState = (count ?? 0) < limit ? "unregistered_eligible" : "limit_reached_needs_approval";
@@ -8981,7 +9657,9 @@ async function handlePresenceRoute(subPath, req, res) {
       myCheckin: myCheckinRes.data ?? null,
       deviceStatus: {
         state: deviceState,
-        deviceId: deviceCheck.trusted ? deviceCheck.deviceId : null
+        deviceId: resolvedDeviceId,
+        mode: isNativeChannel ? "android_keystore" : "web_cookie",
+        deviceBindChallenge: isNativeChannel ? issueDeviceBindChallenge(session.userId) : void 0
       },
       campusPolicy: getSafeStudentPolicy(
         activeSession?.campus_snapshot ?? settings
@@ -8990,48 +9668,80 @@ async function handlePresenceRoute(subPath, req, res) {
     return true;
   }
   if (subPath === "/student/devices" && req.method === "GET") {
-    const [devices, reqsRes, devCheck] = await Promise.all([
+    const reqUrl = new URL(req.url || "/", "http://localhost");
+    const isNativeChannel = session.authChannel === "native_bearer";
+    const keystoreKeyId = reqUrl.searchParams.get("keystoreKeyId");
+    const [devices, reqsRes, devCheck, nativeDevCheck] = await Promise.all([
       listTrustedDevicesForUser(req, session.userId),
       db.from("attendance_device_requests").select("id, requested_device_label, reason, status, reviewer_notes, created_at, reviewed_at").eq("user_id", session.userId).order("created_at", { ascending: false }).limit(10),
-      verifyApprovedAttendanceDevice({ req, userId: session.userId, ua })
+      isNativeChannel ? Promise.resolve(null) : verifyApprovedAttendanceDevice({ req, userId: session.userId, ua }),
+      isNativeChannel ? verifyNativeKeystoreAttendanceDevice({ userId: session.userId, keystoreKeyId, requireSignature: false }) : Promise.resolve(null)
     ]);
+    const currentApproved = isNativeChannel ? Boolean(nativeDevCheck?.approved) : Boolean(devCheck?.approved);
+    const currentErrCode = isNativeChannel ? nativeDevCheck?.approved ? null : nativeDevCheck?.code ?? "ATTENDANCE_NOT_APPROVED" : devCheck?.approved ? null : devCheck?.code ?? "DEVICE_NOT_TRUSTED";
     sendJson(res, 200, {
       ok: true,
       devices,
       requests: reqsRes.data ?? [],
       approvedDevicesLimit: Number(settings?.approved_attendance_devices_limit ?? DEFAULT_APPROVED_DEVICES_LIMIT),
-      currentDeviceApproved: devCheck.approved,
-      currentDeviceErrorCode: devCheck.approved ? null : devCheck.code
+      currentDeviceApproved: currentApproved,
+      currentDeviceErrorCode: currentErrCode,
+      deviceBindChallenge: isNativeChannel ? issueDeviceBindChallenge(session.userId) : void 0
     });
     return true;
   }
   if (subPath === "/student/devices/register-initial" && req.method === "POST") {
     const body = await readJsonBody(req);
     const limit = Math.min(5, Math.max(1, Number(settings?.approved_attendance_devices_limit ?? DEFAULT_APPROVED_DEVICES_LIMIT)));
-    const reg = await inspectAndRegisterAttendanceDevice({
-      req,
-      userId: session.userId,
-      ua,
-      deviceFingerprint: typeof body.deviceFingerprint === "string" ? body.deviceFingerprint : void 0,
-      maxApprovedDevices: limit
-    });
+    let reg;
+    if (session.authChannel === "native_bearer") {
+      const challengeToken = String(body.deviceBindChallenge ?? "").trim();
+      const challengeCheck = verifyDeviceBindChallenge(session.userId, challengeToken);
+      if (!challengeCheck.ok) {
+        return sendJson(res, 400, { error: challengeCheck.error, code: "INVALID_KEY_PROOF" }), true;
+      }
+      reg = await registerOrInspectNativeKeystoreDevice({
+        userId: session.userId,
+        ua,
+        keystoreKeyId: String(body.keystoreKeyId ?? "").trim(),
+        publicKeySpkiBase64: String(body.publicKeySpkiBase64 ?? "").trim(),
+        proofChallenge: challengeToken,
+        signatureBase64: String(body.signatureBase64 ?? "").trim(),
+        hardwareBacked: Boolean(body.hardwareBacked),
+        securityLevel: typeof body.securityLevel === "string" ? body.securityLevel : void 0,
+        deviceLabel: typeof body.deviceLabel === "string" ? body.deviceLabel : void 0,
+        maxApprovedDevices: limit
+      });
+    } else {
+      reg = await inspectAndRegisterAttendanceDevice({
+        req,
+        userId: session.userId,
+        ua,
+        deviceFingerprint: typeof body.deviceFingerprint === "string" ? body.deviceFingerprint : void 0,
+        maxApprovedDevices: limit
+      });
+    }
     if (!reg.ok) {
       return sendJson(
         res,
         reg.code === "BOUND_TO_OTHER_STUDENT" || reg.code === "APPROVAL_REQUIRED" ? 409 : 403,
-        { error: reg.error, code: reg.code }
+        { error: reg.error, code: reg.code, deviceId: reg.deviceId ?? null }
       ), true;
     }
     await logSecurityEvent({
       actorId: session.userId,
       actorEmail: session.email,
       actorRole: session.role,
-      eventType: "ATTENDANCE_DEVICE_REGISTERED",
+      eventType: session.authChannel === "native_bearer" ? "ANDROID_KEYSTORE_DEVICE_REGISTERED" : "ATTENDANCE_DEVICE_REGISTERED",
       severity: "info",
       targetUserId: session.userId,
       targetResource: reg.deviceId ?? null,
       ipHash,
-      userAgent: ua
+      userAgent: ua,
+      metadata: {
+        platform: session.authChannel === "native_bearer" ? "android_native" : "web",
+        hardwareBacked: Boolean(body.hardwareBacked)
+      }
     });
     sendJson(res, 200, { ok: true, code: reg.code, deviceId: reg.deviceId });
     return true;
@@ -9042,19 +9752,33 @@ async function handlePresenceRoute(subPath, req, res) {
     if (reason.length < 6) {
       return sendJson(res, 400, { error: "Please explain why you need an approved attendance device replacement (min 6 chars)." }), true;
     }
-    const trusted = await verifyStudentTrustedDevice({ req, userId: session.userId, ua });
-    if (!trusted.trusted) {
-      return sendJson(res, 403, { error: "Verify this browser via Email OTP login before requesting device approval." }), true;
+    let requestedDeviceId = null;
+    if (session.authChannel === "native_bearer") {
+      const cleanKeyId = String(body.keystoreKeyId ?? "").trim();
+      if (!cleanKeyId) {
+        return sendJson(res, 400, { error: "Register your Android device key first before submitting a replacement request." }), true;
+      }
+      const { data: natRow } = await db.from("trusted_devices").select("id").eq("user_id", session.userId).eq("keystore_key_id", cleanKeyId).maybeSingle();
+      if (!natRow) {
+        return sendJson(res, 403, { error: "Bind this Android device key first before requesting teacher/admin approval." }), true;
+      }
+      requestedDeviceId = natRow.id;
+    } else {
+      const trusted = await verifyStudentTrustedDevice({ req, userId: session.userId, ua });
+      if (!trusted.trusted) {
+        return sendJson(res, 403, { error: "Verify this browser via Email OTP login before requesting device approval." }), true;
+      }
+      requestedDeviceId = trusted.deviceId;
     }
-    const { data: pendingExist } = await db.from("attendance_device_requests").select("id").eq("user_id", session.userId).eq("requested_device_id", trusted.deviceId).eq("status", "pending").maybeSingle();
+    const { data: pendingExist } = await db.from("attendance_device_requests").select("id").eq("user_id", session.userId).eq("requested_device_id", requestedDeviceId).eq("status", "pending").maybeSingle();
     if (pendingExist) {
-      return sendJson(res, 409, { error: "A pending approval request for this browser is already awaiting review." }), true;
+      return sendJson(res, 409, { error: "A pending approval request for this device is already awaiting review." }), true;
     }
     const { data: insReq, error: reqErr } = await db.from("attendance_device_requests").insert({
       student_id: student.id,
       user_id: session.userId,
-      requested_device_id: trusted.deviceId,
-      requested_device_label: ua.slice(0, 120),
+      requested_device_id: requestedDeviceId,
+      requested_device_label: (typeof body.deviceLabel === "string" && body.deviceLabel.trim() ? body.deviceLabel.trim() : ua).slice(0, 120),
       requested_ua_summary: ua.slice(0, 180),
       reason: reason.slice(0, 300),
       status: "pending"
@@ -9074,7 +9798,11 @@ async function handlePresenceRoute(subPath, req, res) {
     if (!sessionId) {
       return sendJson(res, 400, { error: "Live session ID is required." }), true;
     }
-    const devCheck = await verifyApprovedAttendanceDevice({ req, userId: session.userId, ua });
+    const devCheck = session.authChannel === "native_bearer" ? await verifyNativeKeystoreAttendanceDevice({
+      userId: session.userId,
+      keystoreKeyId: typeof body.keystoreKeyId === "string" ? body.keystoreKeyId : null,
+      requireSignature: false
+    }) : await verifyApprovedAttendanceDevice({ req, userId: session.userId, ua });
     if (!devCheck.approved) {
       return sendJson(res, 403, { error: devCheck.error, code: devCheck.code }), true;
     }
@@ -9123,7 +9851,13 @@ async function handlePresenceRoute(subPath, req, res) {
     if (!sessionId || !rawQrToken) {
       return sendJson(res, 400, { error: "Live session ID and scanned QR challenge are required." }), true;
     }
-    const devCheck = await verifyApprovedAttendanceDevice({ req, userId: session.userId, ua });
+    const devCheck = session.authChannel === "native_bearer" ? await verifyNativeKeystoreAttendanceDevice({
+      userId: session.userId,
+      keystoreKeyId: typeof body.keystoreKeyId === "string" ? body.keystoreKeyId : null,
+      challenge: attemptChallenge,
+      signatureBase64: typeof body.deviceSignature === "string" ? body.deviceSignature : "",
+      requireSignature: true
+    }) : await verifyApprovedAttendanceDevice({ req, userId: session.userId, ua });
     if (!devCheck.approved) {
       return sendJson(res, 403, { error: devCheck.error, code: devCheck.code }), true;
     }
@@ -9159,6 +9893,21 @@ async function handlePresenceRoute(subPath, req, res) {
     let distanceMeters = null;
     let withinGeofence = null;
     if (snapshot.geofencing_enabled) {
+      if (body.isMockLocation === true) {
+        const msg = "Mock or simulated GPS provider detected on this Android device. Disable mock location apps and ask your teacher to assist if needed.";
+        await recordPresenceAttempt({
+          qrTokenId: sessionId,
+          studentId: student.id,
+          trustedDeviceId: devCheck.deviceId,
+          outcome: "rejected",
+          failureCode: "MOCK_LOCATION_SUSPECTED",
+          failureReason: msg,
+          reportedAccuracyMeters: Number.isFinite(accuracyMeters) ? Math.round(accuracyMeters) : null,
+          withinGeofence: false,
+          deviceVerified: true
+        });
+        return sendJson(res, 403, { error: msg, code: "MOCK_LOCATION_SUSPECTED" }), true;
+      }
       if (typeof snapshot.latitude !== "number" || typeof snapshot.longitude !== "number") {
         return sendJson(res, 503, { error: "Campus geofencing coordinates missing for this session.", code: "CAMPUS_NOT_CONFIGURED" }), true;
       }
@@ -9379,7 +10128,7 @@ async function dispatchApiRequest(rawUrl, req, res) {
     res.end();
     return;
   }
-  const correlationId = typeof req.headers["x-request-id"] === "string" && req.headers["x-request-id"].trim() ? req.headers["x-request-id"].trim().slice(0, 64) : crypto9.randomUUID();
+  const correlationId = typeof req.headers["x-request-id"] === "string" && req.headers["x-request-id"].trim() ? req.headers["x-request-id"].trim().slice(0, 64) : crypto10.randomUUID();
   const originalEnd = res.end.bind(res);
   res.end = ((...args) => {
     const durationMs = Number((performance.now() - startedAt).toFixed(1));

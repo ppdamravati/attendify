@@ -42,6 +42,12 @@ import {
 } from '../services/otp';
 import { sendTransactionalEmail } from '../services/brevo';
 import {
+  createNativeAuthorizationCode,
+  exchangeNativeAuthorizationCode,
+  revokeNativeRefreshToken,
+  rotateNativeRefreshToken,
+} from '../services/nativeAuth';
+import {
   createServerSession,
   getSessionFromRequest,
   promoteRestrictedSession,
@@ -1791,10 +1797,149 @@ export async function handleAuthRoute(
     return true;
   }
 
+  // 13. Native Android PKCE Authorization Code Flow (/api/auth/native/*)
+  if (subPath === '/native/authorize' && req.method === 'POST') {
+    const session = await getSessionFromRequest(req);
+    if (!session || !verifyCsrfHeader(req, session)) {
+      return sendJson(res, 403, { error: 'Authenticated web session and valid CSRF header required.' }), true;
+    }
+    if (session.authChannel === 'native_bearer') {
+      return sendJson(res, 403, { error: 'Native authorization codes must originate from a verified browser session.' }), true;
+    }
+    const body = await readJsonBody(req);
+    const authRes = await createNativeAuthorizationCode({
+      req,
+      session,
+      clientId: String(body.clientId ?? '').trim(),
+      redirectUri: String(body.redirectUri ?? '').trim(),
+      codeChallenge: String(body.codeChallenge ?? '').trim(),
+      codeChallengeMethod: String(body.codeChallengeMethod ?? 'S256').trim(),
+      state: String(body.state ?? '').trim(),
+    });
+    if (!authRes.ok) {
+      return sendJson(res, authRes.status, { error: authRes.error }), true;
+    }
+    sendJson(res, 200, { ok: true, redirectUrl: authRes.redirectUrl });
+    return true;
+  }
+
+  if (subPath === '/native/token' && req.method === 'POST') {
+    const rl = await consumeRateLimit(`native_tok:${ipHash}`, 60, 300, 120);
+    if (!rl.allowed) {
+      return sendJson(res, 429, { error: 'Too many mobile token requests. Please retry shortly.' }), true;
+    }
+    const body = await readJsonBody(req);
+    const grantType = String(body.grantType ?? body.grant_type ?? '').trim();
+
+    let tokenResult:
+      | {
+          ok: true;
+          accessToken: string;
+          refreshToken: string;
+          csrfToken: string;
+          expiresInSeconds: number;
+          userId: string;
+          aalLevel: 'aal1' | 'aal2';
+        }
+      | { ok: false; status: number; error: string };
+
+    if (grantType === 'authorization_code') {
+      tokenResult = await exchangeNativeAuthorizationCode({
+        req,
+        res,
+        code: String(body.code ?? '').trim(),
+        codeVerifier: String(body.codeVerifier ?? body.code_verifier ?? '').trim(),
+        redirectUri: String(body.redirectUri ?? body.redirect_uri ?? '').trim(),
+        clientId: String(body.clientId ?? body.client_id ?? '').trim(),
+        keystoreKeyId: typeof body.keystoreKeyId === 'string' ? body.keystoreKeyId : undefined,
+      });
+    } else if (grantType === 'refresh_token') {
+      tokenResult = await rotateNativeRefreshToken({
+        req,
+        res,
+        refreshToken: String(body.refreshToken ?? body.refresh_token ?? '').trim(),
+        keystoreKeyId: typeof body.keystoreKeyId === 'string' ? body.keystoreKeyId : undefined,
+      });
+    } else {
+      return sendJson(res, 400, { error: 'Unsupported native grant_type.' }), true;
+    }
+
+    if (!tokenResult.ok) {
+      return sendJson(res, tokenResult.status, { error: tokenResult.error }), true;
+    }
+
+    const [{ data: prof }, settings] = await Promise.all([
+      db
+        .from('profiles')
+        .select('id, email, full_name, role, avatar_url, phone, status, notification_preferences, must_change_password, email_verified_at, password_set_at, login_email_verification_enabled, mfa_enrolled_at, created_at, mfa_totp_factors(verified_at)')
+        .eq('id', tokenResult.userId)
+        .maybeSingle(),
+      getInstitutionSettingsWithRedis(),
+    ]);
+
+    if (!prof || prof.status !== 'active') {
+      return sendJson(res, 403, { error: 'Account inactive or suspended.' }), true;
+    }
+
+    const roleContext = await fetchRoleContextForUser(db, prof.role, prof.id, prof.status, false);
+    const profObj = prof as unknown as Record<string, unknown> & {
+      mfa_totp_factors?: { verified_at?: string | null } | Array<{ verified_at?: string | null }> | null;
+    };
+    const { mfa_totp_factors: mfaNodes, ...cleanProfile } = profObj;
+    const hasVerifiedMfa = Array.isArray(mfaNodes)
+      ? mfaNodes.some((f) => Boolean(f?.verified_at))
+      : Boolean(mfaNodes?.verified_at);
+
+    sendJson(res, 200, {
+      ok: true,
+      accessToken: tokenResult.accessToken,
+      refreshToken: tokenResult.refreshToken,
+      csrfToken: tokenResult.csrfToken,
+      expiresInSeconds: tokenResult.expiresInSeconds,
+      aalLevel: tokenResult.aalLevel,
+      hasVerifiedMfa,
+      profile: cleanProfile,
+      teacher: roleContext.teacher,
+      student: roleContext.student,
+      hodDepartments: roleContext.hodDepartments,
+      parentLinks: roleContext.parentLinks,
+      settings,
+      application: roleContext.application,
+    });
+    return true;
+  }
+
+  if (subPath === '/native/revoke' && req.method === 'POST') {
+    const session = await getSessionFromRequest(req, { allowRestricted: true });
+    const body = await readJsonBody(req).catch(() => ({}));
+    const refreshToken = typeof (body as { refreshToken?: unknown }).refreshToken === 'string'
+      ? (body as { refreshToken: string }).refreshToken
+      : undefined;
+    if (session) {
+      if (!verifyCsrfHeader(req, session)) {
+        return sendJson(res, 403, { error: 'Invalid CSRF header.' }), true;
+      }
+      await revokeCurrentSession(req, res);
+    }
+    await revokeNativeRefreshToken({
+      refreshToken,
+      userId: session?.userId,
+      reason: 'User signed out of mobile app',
+    });
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+
   if (subPath === '/logout' && req.method === 'POST') {
     const body = await readJsonBody(req).catch(() => ({}));
     const forgetDevice = Boolean((body as { forgetDevice?: unknown }).forgetDevice);
+    const refreshToken = typeof (body as { refreshToken?: unknown }).refreshToken === 'string'
+      ? (body as { refreshToken: string }).refreshToken
+      : undefined;
     await revokeCurrentSession(req, res);
+    if (refreshToken) {
+      await revokeNativeRefreshToken({ refreshToken, reason: 'User signed out' });
+    }
     if (forgetDevice) {
       await forgetCurrentTrustedDevice(req, res, undefined, 'User signed out and forgot device');
     }
