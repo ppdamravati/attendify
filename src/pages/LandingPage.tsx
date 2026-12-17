@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { BrandLogo, BrandedLoader } from '../components/ui/BrandLogo';
+import { AndroidAppDownloadSection } from '../components/shared/AndroidAppDownloadSection';
 import { ConnectivityBanner } from '../components/ui/ConnectivityBanner';
 import { useTheme } from '../contexts/ThemeContext';
 import { useAuth } from '../contexts/AuthContext';
@@ -186,6 +187,11 @@ export function LandingPage() {
             <a href="#about" className="hover:text-[#4F46E5] dark:hover:text-[#818CF8] transition-colors">
               About
             </a>
+            {!nativeApp && (
+              <a href="#android-app" className="hover:text-[#4F46E5] dark:hover:text-[#818CF8] transition-colors">
+                Android App
+              </a>
+            )}
             <a href="#faq" className="hover:text-[#4F46E5] dark:hover:text-[#818CF8] transition-colors">
               FAQ
             </a>
@@ -238,6 +244,7 @@ export function LandingPage() {
                 { label: 'Features', href: '#features' },
                 { label: 'How It Works', href: '#how-it-works' },
                 { label: 'About', href: '#about' },
+                ...(!nativeApp ? [{ label: 'Android App', href: '#android-app' }] : []),
                 { label: 'FAQ', href: '#faq' },
               ].map((link) => (
                 <a
@@ -295,6 +302,12 @@ export function LandingPage() {
             <a href="#features" className="btn-secondary px-6 py-3 text-base">
               Explore Features
             </a>
+            {!nativeApp && (
+              <a href="#android-app" className="btn-secondary px-6 py-3 text-base">
+                <Smartphone className="w-4 h-4" />
+                Android APK
+              </a>
+            )}
           </div>
 
           {/* Interactive Product Showcase */}
@@ -567,6 +580,9 @@ export function LandingPage() {
           </div>
         </div>
       </section>
+
+      {/* Android App Download Section */}
+      {!nativeApp && <AndroidAppDownloadSection />}
 
       {/* FAQ Section */}
       <section id="faq" className="py-16 sm:py-20">

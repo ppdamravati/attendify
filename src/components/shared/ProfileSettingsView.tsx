@@ -1,6 +1,15 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import QRCode from 'qrcode';
-import { Award, History, KeyRound, Laptop, MailCheck, Monitor, Moon, Save, ShieldCheck, Smartphone, Sun, Trash2, User } from 'lucide-react';
+import { Award, Download, History, KeyRound, Laptop, MailCheck, Monitor, Moon, RefreshCw, Save, ShieldCheck, Smartphone, Sun, Trash2, User } from 'lucide-react';
+import { isNativeAndroid } from '../../lib/native';
+import {
+  fetchLatestAndroidRelease,
+  getInstalledAndroidAppInfo,
+  isAndroidUpdateAvailable,
+  openVerifiedApkDownload,
+  type AndroidReleaseInfo,
+  type InstalledAndroidAppInfo,
+} from '../../lib/appUpdates';
 import { supabase } from '../../lib/supabase';
 import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
@@ -387,6 +396,38 @@ export function AccountSettingsView() {
   const [confirmRevokeAllOpen, setConfirmRevokeAllOpen] = useState<boolean>(false);
   const [revokingDevices, setRevokingDevices] = useState<boolean>(false);
 
+  const nativeAndroid = isNativeAndroid();
+  const [appVersionInfo, setAppVersionInfo] = useState<InstalledAndroidAppInfo | null>(null);
+  const [latestReleaseInfo, setLatestReleaseInfo] = useState<AndroidReleaseInfo | null>(null);
+  const [checkingAppUpdate, setCheckingAppUpdate] = useState(false);
+
+  useEffect(() => {
+    if (!nativeAndroid) return;
+    void getInstalledAndroidAppInfo().then(setAppVersionInfo);
+  }, [nativeAndroid]);
+
+  const handleManualUpdateCheck = async () => {
+    setCheckingAppUpdate(true);
+    const [installed, latest] = await Promise.all([
+      getInstalledAndroidAppInfo(),
+      fetchLatestAndroidRelease(),
+    ]);
+    setAppVersionInfo(installed);
+    setLatestReleaseInfo(latest);
+    setCheckingAppUpdate(false);
+    if (isAndroidUpdateAvailable(installed, latest)) {
+      showToast(`Attendify v${latest.versionName} available`, {
+        message: 'Tap Download Update to install with verified signing certificate.',
+        variant: 'info',
+      });
+    } else {
+      showToast('Attendify is up to date', {
+        message: `Running v${installed.versionName} (Build ${installed.versionCode}).`,
+        variant: 'success',
+      });
+    }
+  };
+
   // Two-Factor Authentication (Encrypted Server TOTP + Recovery Codes)
   const [mfaEnabled, setMfaEnabled] = useState(Boolean(hasVerifiedMfa));
   const [enrollingQr, setEnrollingQr] = useState<string | null>(null);
@@ -608,6 +649,52 @@ export function AccountSettingsView() {
           })}
         </div>
       </div>
+
+      {/* Android App Version & Signed Updates (Native APK Only) */}
+      {nativeAndroid && (
+        <div className="card-surface p-6 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold flex items-center gap-2">
+                <Smartphone className="w-4 h-4 text-[#4F46E5]" />
+                Attendify Android App Updates
+              </h2>
+              <p className="text-xs text-[#64748B] dark:text-[#A1A1AA] mt-0.5">
+                Installed: v{appVersionInfo?.versionName ?? '1.0.0'} (Build {appVersionInfo?.versionCode ?? 1}) &middot; Signing-verified APK updates
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={checkingAppUpdate}
+              onClick={() => void handleManualUpdateCheck()}
+              className="btn-secondary text-xs"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingAppUpdate ? 'animate-spin' : ''}`} />
+              {checkingAppUpdate ? 'Checking...' : 'Check for Updates'}
+            </button>
+          </div>
+          {appVersionInfo && latestReleaseInfo && isAndroidUpdateAvailable(appVersionInfo, latestReleaseInfo) && (
+            <div className="p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div>
+                <p className="font-semibold text-[#0F172A] dark:text-[#FAFAFA]">
+                  Update v{latestReleaseInfo.versionName} ready ({latestReleaseInfo.sizeLabel})
+                </p>
+                <p className="text-[#64748B] dark:text-[#A1A1AA]">
+                  SHA-256 verified release signed with official Attendify key.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void openVerifiedApkDownload(latestReleaseInfo)}
+                className="btn-primary text-xs"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download Update
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Optional 2FA */}
       <div className="card-surface p-6 space-y-4">

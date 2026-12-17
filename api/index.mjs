@@ -10138,6 +10138,93 @@ async function handlePresenceRoute(subPath, req, res) {
   return false;
 }
 
+// src/config/androidRelease.json
+var androidRelease_default = {
+  appName: "Attendify",
+  packageId: "com.attendify.app",
+  versionName: "1.0.0",
+  versionCode: 1,
+  minSupportedVersionCode: 1,
+  minAndroidVersion: "Android 7.0 (API 24)",
+  targetAndroidVersion: "Android 16 (API 36)",
+  fileName: "Attendify-v1.0.0.apk",
+  downloadUrl: "https://github.com/ppdamravati/attendify/releases/download/v1.0.0/Attendify-v1.0.0.apk",
+  releasePageUrl: "https://github.com/ppdamravati/attendify/releases/tag/v1.0.0",
+  checksumsUrl: "https://github.com/ppdamravati/attendify/releases/download/v1.0.0/SHA256SUMS.txt",
+  sizeBytes: 28792757,
+  sizeLabel: "27.46 MB",
+  sha256: "5307DB599245DD91D4CDAB96A7EC5B02D0C398CD0D3C2D3BC50E5BC9923A9777",
+  signingCertSha256: "86228ff8e2f4f17c7c95cb9e7b382129bb964a156a47e5a0fdb81ffdc0f18556",
+  publishedAt: "2026-12-17",
+  mandatory: false,
+  releaseNotes: [
+    "Secure browser authentication with PKCE S256 and hardware-backed Android Keystore binding.",
+    "PresenceGuard Live native ML Kit 5-second rotating QR scanning and high-accuracy GPS geofencing.",
+    "Native Firebase Cloud Messaging push alerts with dedicated attendance notification channels.",
+    "Edge-to-edge layout, hardware back navigation, light/dark themes, and offline-safe shell."
+  ]
+};
+
+// server/services/androidRelease.ts
+var EXPECTED_RELEASE_CERT_SHA256 = "86228ff8e2f4f17c7c95cb9e7b382129bb964a156a47e5a0fdb81ffdc0f18556";
+var ALLOWED_DOWNLOAD_PREFIXES = [
+  "https://github.com/ppdamravati/attendify/releases/",
+  "https://attendify-olive-eta.vercel.app/"
+];
+function isAllowedAndroidReleaseUrl(url) {
+  const trimmed = url.trim();
+  return ALLOWED_DOWNLOAD_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+function buildAndroidReleaseManifest(env = process.env) {
+  const base = androidRelease_default;
+  const versionName = env.ANDROID_RELEASE_VERSION_NAME?.trim() || base.versionName;
+  const parsedCode = Number.parseInt(env.ANDROID_RELEASE_VERSION_CODE?.trim() || "", 10);
+  const versionCode = Number.isFinite(parsedCode) && parsedCode >= base.versionCode ? parsedCode : base.versionCode;
+  const parsedMinCode = Number.parseInt(env.ANDROID_RELEASE_MIN_SUPPORTED_CODE?.trim() || "", 10);
+  const minSupportedVersionCode = Number.isFinite(parsedMinCode) && parsedMinCode >= 1 ? parsedMinCode : base.minSupportedVersionCode;
+  const envDownloadUrl = env.ANDROID_RELEASE_DOWNLOAD_URL?.trim() || "";
+  const downloadUrl = envDownloadUrl && isAllowedAndroidReleaseUrl(envDownloadUrl) ? envDownloadUrl : base.downloadUrl;
+  const envReleasePageUrl = env.ANDROID_RELEASE_RELEASE_PAGE_URL?.trim() || "";
+  const releasePageUrl = envReleasePageUrl && isAllowedAndroidReleaseUrl(envReleasePageUrl) ? envReleasePageUrl : base.releasePageUrl;
+  const envChecksumsUrl = env.ANDROID_RELEASE_CHECKSUMS_URL?.trim() || "";
+  const checksumsUrl = envChecksumsUrl && isAllowedAndroidReleaseUrl(envChecksumsUrl) ? envChecksumsUrl : base.checksumsUrl;
+  const parsedSizeBytes = Number.parseInt(env.ANDROID_RELEASE_SIZE_BYTES?.trim() || "", 10);
+  const sizeBytes = Number.isFinite(parsedSizeBytes) && parsedSizeBytes > 0 ? parsedSizeBytes : base.sizeBytes;
+  const sizeLabel = env.ANDROID_RELEASE_SIZE_LABEL?.trim() || base.sizeLabel;
+  const envSha = env.ANDROID_RELEASE_SHA256?.trim().toUpperCase() || "";
+  const sha256 = /^[A-F0-9]{64}$/.test(envSha) ? envSha : base.sha256;
+  let releaseNotes = base.releaseNotes;
+  if (env.ANDROID_RELEASE_NOTES_JSON?.trim()) {
+    try {
+      const parsed = JSON.parse(env.ANDROID_RELEASE_NOTES_JSON);
+      if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) {
+        releaseNotes = parsed;
+      }
+    } catch {
+    }
+  }
+  return {
+    appName: base.appName,
+    packageId: base.packageId,
+    versionName,
+    versionCode,
+    minSupportedVersionCode,
+    minAndroidVersion: base.minAndroidVersion,
+    targetAndroidVersion: base.targetAndroidVersion,
+    fileName: env.ANDROID_RELEASE_FILE_NAME?.trim() || `Attendify-v${versionName}.apk`,
+    downloadUrl,
+    releasePageUrl,
+    checksumsUrl,
+    sizeBytes,
+    sizeLabel,
+    sha256,
+    signingCertSha256: EXPECTED_RELEASE_CERT_SHA256,
+    publishedAt: env.ANDROID_RELEASE_PUBLISHED_AT?.trim() || base.publishedAt,
+    mandatory: env.ANDROID_RELEASE_MANDATORY === "true" ? true : base.mandatory,
+    releaseNotes
+  };
+}
+
 // server/router.ts
 async function dispatchApiRequest(rawUrl, req, res) {
   const urlObj = new URL(rawUrl || "/", "http://localhost");
@@ -10213,6 +10300,13 @@ async function dispatchApiRequest(rawUrl, req, res) {
     return;
   }
   try {
+    if (pathOnly === "/app/android-release" && req.method === "GET") {
+      if (!res.headersSent) {
+        res.setHeader("Cache-Control", "public, max-age=60, s-maxage=300");
+      }
+      sendJson(res, 200, { ...buildAndroidReleaseManifest() });
+      return;
+    }
     if (pathOnly === "/jobs/qstash") {
       const handled = await handleQstashCallback(req, res);
       if (handled) return;

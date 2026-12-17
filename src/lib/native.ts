@@ -477,10 +477,44 @@ export function clearActiveNativeFcmToken(): void {
   activeNativeFcmToken = null;
 }
 
+export function registerNativePushTapListener(onDeepLink: (link: string) => void): () => void {
+  if (!isNativeAndroid()) {
+    return () => undefined;
+  }
+  let removed = false;
+  let handleRef: { remove: () => Promise<void> } | null = null;
+
+  void import('@capacitor/push-notifications')
+    .then(async ({ PushNotifications }) => {
+      if (removed) return;
+      const handle = await PushNotifications.addListener('pushNotificationActionPerformed', (act) => {
+        if (removed) return;
+        const link = typeof act.notification?.data?.link === 'string' ? act.notification.data.link : '';
+        if (link && link.startsWith('/')) {
+          onDeepLink(link);
+        }
+      });
+      if (removed) {
+        void handle.remove().catch(() => undefined);
+      } else {
+        handleRef = handle;
+      }
+    })
+    .catch(() => undefined);
+
+  return () => {
+    removed = true;
+    if (handleRef) {
+      void handleRef.remove().catch(() => undefined);
+    }
+  };
+}
+
 export async function initializeNativePushListeners(options: {
   onToken: (token: string) => Promise<void>;
   onNotificationReceived: (payload: { title?: string; body?: string; link?: string }) => void;
   onDeepLink: (link: string) => void;
+  skipActionListener?: boolean;
 }): Promise<() => void> {
   if (!isNativeAndroid()) {
     return () => undefined;
@@ -521,14 +555,16 @@ export async function initializeNativePushListeners(options: {
     });
     cleanups.push(recvHandle);
 
-    const actionHandle = await PushNotifications.addListener('pushNotificationActionPerformed', (act) => {
-      if (!active) return;
-      const link = typeof act.notification?.data?.link === 'string' ? act.notification.data.link : '';
-      if (link && link.startsWith('/')) {
-        options.onDeepLink(link);
-      }
-    });
-    cleanups.push(actionHandle);
+    if (!options.skipActionListener) {
+      const actionHandle = await PushNotifications.addListener('pushNotificationActionPerformed', (act) => {
+        if (!active) return;
+        const link = typeof act.notification?.data?.link === 'string' ? act.notification.data.link : '';
+        if (link && link.startsWith('/')) {
+          options.onDeepLink(link);
+        }
+      });
+      cleanups.push(actionHandle);
+    }
 
     await PushNotifications.register().catch(() => undefined);
   } catch {
