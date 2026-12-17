@@ -288,11 +288,13 @@ public class AttendifyOtaPlugin extends Plugin {
                 state.put("bootAttemptCode", 0);
                 state.put("bootConfirmed", true);
                 writeState(ctx, state);
+                cleanupUnusedBundles(ctx, state);
                 setCapacitorServerPath(ctx, "");
                 return;
             }
 
             writeState(ctx, state);
+            cleanupUnusedBundles(ctx, state);
             setCapacitorServerPath(ctx, activePath);
         } catch (Exception ignored) {
             setCapacitorServerPath(ctx, "");
@@ -666,7 +668,6 @@ public class AttendifyOtaPlugin extends Plugin {
                 if (activeCode > highest) {
                     state.put("highestAcceptedBundleCode", activeCode);
                 }
-                state.remove("pendingRollbackReport");
                 writeState(ctx, state);
                 cleanupUnusedBundles(ctx, state);
             } catch (Exception ignored) {
@@ -678,6 +679,17 @@ public class AttendifyOtaPlugin extends Plugin {
             ret.put("activeBundleVersion", state.optString("activeVersion", "bundled"));
             call.resolve(ret);
         }
+    }
+
+    @PluginMethod
+    public void clearRollbackReport(PluginCall call) {
+        Context ctx = getContext();
+        synchronized (AttendifyOtaPlugin.class) {
+            JSONObject state = readState(ctx);
+            state.remove("pendingRollbackReport");
+            writeState(ctx, state);
+        }
+        call.resolve();
     }
 
     @PluginMethod

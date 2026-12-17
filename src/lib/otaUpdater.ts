@@ -82,6 +82,7 @@ interface AttendifyOtaPluginInterface {
     activeBundleCode: number;
     activeBundleVersion: string;
   }>;
+  clearRollbackReport(): Promise<void>;
   applyPendingAndReload(): Promise<void>;
   rollbackBundle(options: {
     toBundled?: boolean;
@@ -235,6 +236,8 @@ export async function syncNativeOtaLifecycle(options?: {
       targetBundleCode: status.pendingRollbackReport.toCode,
       eventType: 'rolled_back',
       details: status.pendingRollbackReport.reason,
+    }).finally(() => {
+      void AttendifyOta.clearRollbackReport().catch(() => undefined);
     });
   }
 
