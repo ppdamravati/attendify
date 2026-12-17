@@ -160,7 +160,9 @@ export function ConnectivityBanner() {
       )}
       {showInstallBanner && (
         <div className="bg-indigo-50 dark:bg-indigo-950/60 border-b border-indigo-200 dark:border-indigo-800 px-4 py-2 text-xs text-indigo-900 dark:text-indigo-200 flex items-center justify-center gap-3">
-          <span className="truncate">Install Attendify on your device for instant classroom access.</span>
+          <span className="truncate">
+            Install Attendify <strong>Web App (PWA)</strong> for browser access &mdash; or scroll down for the native Android APK.
+          </span>
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
@@ -170,7 +172,7 @@ export function ConnectivityBanner() {
               }}
               className="inline-flex items-center gap-1.5 rounded-md bg-[#4F46E5] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#4338CA]"
             >
-              <Download className="w-3.5 h-3.5" /> Install App
+              <Download className="w-3.5 h-3.5" /> Install Web PWA
             </button>
             <button
               type="button"

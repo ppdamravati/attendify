@@ -366,7 +366,7 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
                 className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-semibold text-[#4F46E5] dark:text-[#818CF8] bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100"
               >
                 <Download className="w-4 h-4" />
-                Install App
+                Install Web PWA
               </button>
             )}
             {!collapsed && (

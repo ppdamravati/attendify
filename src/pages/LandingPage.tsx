@@ -299,15 +299,18 @@ export function LandingPage() {
               Get Started
               <ArrowRight className="w-4 h-4" />
             </Link>
+            {!nativeApp && (
+              <a
+                href="#android-app"
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#059669] hover:bg-[#047857] text-white font-semibold px-6 py-3 min-h-[44px] text-base shadow-sm shadow-emerald-600/20 transition-colors focus:outline-none focus:ring-2 focus:ring-[#059669]/50"
+              >
+                <Download className="w-4 h-4" />
+                Download Android App
+              </a>
+            )}
             <a href="#features" className="btn-secondary px-6 py-3 text-base">
               Explore Features
             </a>
-            {!nativeApp && (
-              <a href="#android-app" className="btn-secondary px-6 py-3 text-base">
-                <Smartphone className="w-4 h-4" />
-                Android APK
-              </a>
-            )}
           </div>
 
           {/* Interactive Product Showcase */}

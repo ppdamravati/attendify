@@ -58,7 +58,7 @@ export function AndroidAppDownloadSection() {
             Download Attendify for Android
           </h2>
           <p className="text-sm sm:text-base text-[#64748B] dark:text-[#A1A1AA]">
-            Native PresenceGuard live camera scanning, hardware-backed Android Keystore security, and instant attendance push alerts in one lightweight APK.
+            Native PresenceGuard live camera scanning, hardware-backed Android Keystore security, and instant attendance push alerts in one lightweight APK. Prefer browser-only access? Use the top banner&apos;s <strong>Install Web PWA</strong> option instead.
           </p>
         </div>
 
