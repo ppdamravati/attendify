@@ -137,11 +137,11 @@ const PARENT_NAV: NavItem[] = [
   { label: 'Settings', to: '/parent/settings', icon: Settings },
 ];
 
-const STUDENT_BOTTOM_NAV: NavItem[] = [
+const STUDENT_BOTTOM_NAV: Array<NavItem & { prominent?: boolean }> = [
   { label: 'Home', to: '/student/dashboard', icon: Home, end: true },
-  { label: 'Attendance', to: '/student/history', icon: History },
+  { label: 'History', to: '/student/history', icon: History },
+  { label: 'QR Scan', to: '/student/qr-checkin', icon: QrCode, prominent: true },
   { label: 'Timetable', to: '/student/timetable', icon: CalendarDays },
-  { label: 'Calculator', to: '/student/calculator', icon: Calculator },
   { label: 'Profile', to: '/student/profile', icon: User },
 ];
 
@@ -187,6 +187,14 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
   const [collapsed, setCollapsed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [notifPopoverOpen, setNotifPopoverOpen] = useState(false);
+  const [recentNotifs, setRecentNotifs] = useState<Array<{
+    id: string;
+    title: string;
+    message?: string | null;
+    created_at: string;
+    is_read?: boolean;
+  }>>([]);
 
   const navItems =
     role === 'teacher'
@@ -240,9 +248,13 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
 
     const loadUnread = async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      const res = await apiRequest<{ count?: number }>('/api/dashboard/notifications/unread', { method: 'GET' });
-      if (active && res.ok && typeof res.data?.count === 'number') {
-        setUnreadCount(res.data.count);
+      const res = await apiRequest<{
+        count?: number;
+        items?: Array<{ id: string; title: string; message?: string | null; created_at: string; is_read?: boolean }>;
+      }>('/api/dashboard/notifications/unread', { method: 'GET' });
+      if (active && res.ok && res.data) {
+        if (typeof res.data.count === 'number') setUnreadCount(res.data.count);
+        if (Array.isArray(res.data.items)) setRecentNotifs(res.data.items);
       }
     };
     void loadUnread();
@@ -453,14 +465,60 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
               <button type="button" onClick={toggleTheme} aria-label="Toggle theme" className="p-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B] dark:text-[#A1A1AA] hover:bg-slate-100 dark:hover:bg-[#27272A]">
                 {resolvedTheme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
-              <Link to={notificationRoute} aria-label="Notifications" className="relative p-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B] dark:text-[#A1A1AA] hover:bg-slate-100 dark:hover:bg-[#27272A]">
-                <Bell className="w-4 h-4" />
-                {unreadCount > 0 && (
-                  <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#DC2626] text-white text-[10px] font-bold flex items-center justify-center">
-                    {unreadCount > 9 ? '9+' : unreadCount}
-                  </span>
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setNotifPopoverOpen((o) => !o)}
+                  aria-label="Notifications"
+                  aria-expanded={notifPopoverOpen}
+                  className="relative p-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B] dark:text-[#A1A1AA] hover:bg-slate-100 dark:hover:bg-[#27272A]"
+                >
+                  <Bell className="w-4 h-4" />
+                  {unreadCount > 0 && (
+                    <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#DC2626] text-white text-[10px] font-bold flex items-center justify-center">
+                      {unreadCount > 9 ? '9+' : unreadCount}
+                    </span>
+                  )}
+                </button>
+                {notifPopoverOpen && (
+                  <>
+                    <div className="fixed inset-0 z-30" onClick={() => setNotifPopoverOpen(false)} />
+                    <div className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] z-40 rounded-xl border border-[#E2E8F0] dark:border-[#3F3F46] bg-white dark:bg-[#18181B] shadow-xl p-3 space-y-2 animate-fadeIn">
+                      <div className="flex items-center justify-between border-b border-[#E2E8F0] dark:border-[#3F3F46] pb-2">
+                        <p className="text-xs font-bold uppercase tracking-wider text-[#64748B]">
+                          Notifications ({unreadCount} unread)
+                        </p>
+                        <Link
+                          to={notificationRoute}
+                          onClick={() => setNotifPopoverOpen(false)}
+                          className="text-xs font-semibold text-[#4F46E5] dark:text-[#818CF8] hover:underline"
+                        >
+                          View all
+                        </Link>
+                      </div>
+                      {recentNotifs.length === 0 ? (
+                        <p className="text-xs text-[#64748B] py-3 text-center">No recent notifications.</p>
+                      ) : (
+                        <div className="divide-y divide-[#E2E8F0] dark:divide-[#3F3F46] max-h-60 overflow-y-auto">
+                          {recentNotifs.map((n) => (
+                            <Link
+                              key={n.id}
+                              to={notificationRoute}
+                              onClick={() => setNotifPopoverOpen(false)}
+                              className="block py-2 hover:bg-slate-50 dark:hover:bg-zinc-900 rounded px-1.5"
+                            >
+                              <p className="text-xs font-semibold truncate">{n.title}</p>
+                              {n.message && (
+                                <p className="text-[11px] text-[#64748B] dark:text-[#A1A1AA] line-clamp-2">{n.message}</p>
+                              )}
+                            </Link>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </>
                 )}
-              </Link>
+              </div>
               <Link to={`/${role}/profile`} className="hidden sm:flex items-center gap-2.5 pl-2 border-l border-[#E2E8F0] dark:border-[#3F3F46]">
                 <div className="w-8 h-8 rounded-full bg-indigo-100 dark:bg-indigo-950/70 text-[#4F46E5] dark:text-[#818CF8] font-bold text-xs flex items-center justify-center">
                   {(profile?.full_name ?? 'U').slice(0, 2).toUpperCase()}

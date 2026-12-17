@@ -197,13 +197,21 @@ export async function handlePresenceRoute(
 
     if (teacherId) q = q.eq('teacher_id', teacherId);
 
-    const { data: rows } = await q;
+    const [{ data: rows }, { data: camLocs }] = await Promise.all([
+      q,
+      db
+        .from('campus_locations')
+        .select('id, name, department_id, radius_meters, max_accuracy_meters, is_default, department:departments(id, name)')
+        .eq('is_active', true)
+        .order('is_default', { ascending: false }),
+    ]);
     const active = ((rows ?? []) as Array<Record<string, unknown>>).map(sanitizeTokenForClient);
     sendJson(res, 200, {
       ok: true,
       presenceGuardEnabled: guardEnabled,
       serverNowMs: Date.now(),
       sessions: active,
+      campusLocations: camLocs ?? [],
       campusPolicy: getSafeStudentPolicy(settings),
     });
     return true;
@@ -277,8 +285,54 @@ export async function handlePresenceRoute(
       teacherId = assign.teacher_id;
     }
 
-    // Fail-closed check: if geofencing is enabled on institution settings, campus coordinates must exist
+    // Resolve explicit or department-scoped active campus location (falling back to institution_settings)
+    let resolvedCampusLocId: string | null = body.campusLocationId ? String(body.campusLocationId).trim() : null;
     const campusSnapshot = buildCampusSnapshot(settings);
+    const { data: allCamLocs } = await db
+      .from('campus_locations')
+      .select('id, name, department_id, latitude, longitude, radius_meters, max_accuracy_meters, is_default')
+      .eq('is_active', true);
+
+    const activeCamList = (allCamLocs ?? []) as Array<{
+      id: string;
+      name: string;
+      department_id: string | null;
+      latitude: number;
+      longitude: number;
+      radius_meters: number;
+      max_accuracy_meters: number;
+      is_default: boolean;
+    }>;
+
+    let chosenLoc = resolvedCampusLocId
+      ? activeCamList.find((c) => c.id === resolvedCampusLocId) ?? null
+      : null;
+
+    if (!chosenLoc && activeCamList.length > 0) {
+      const { data: semRow } = await db
+        .from('semesters')
+        .select('course:courses(department_id)')
+        .eq('id', semesterId)
+        .maybeSingle();
+      const deptId = (semRow as { course?: { department_id?: string } | null } | null)?.course?.department_id ?? null;
+      chosenLoc =
+        (deptId ? activeCamList.find((c) => c.department_id === deptId) : undefined) ??
+        activeCamList.find((c) => c.is_default) ??
+        activeCamList[0] ??
+        null;
+    }
+
+    if (chosenLoc) {
+      resolvedCampusLocId = chosenLoc.id;
+      campusSnapshot.campus_name = chosenLoc.name;
+      campusSnapshot.latitude = chosenLoc.latitude;
+      campusSnapshot.longitude = chosenLoc.longitude;
+      campusSnapshot.radius_meters = chosenLoc.radius_meters;
+      campusSnapshot.max_accuracy_meters = chosenLoc.max_accuracy_meters;
+    } else {
+      resolvedCampusLocId = null;
+    }
+
     if (campusSnapshot.geofencing_enabled && (campusSnapshot.latitude === null || campusSnapshot.longitude === null)) {
       return sendJson(res, 400, {
         error: 'Campus geofencing is enabled without coordinates. Configure Campus Latitude & Longitude in Admin Campus Security Settings first.',
@@ -337,6 +391,7 @@ export async function handlePresenceRoute(
         session_mode: 'presence_guard',
         rotation_seconds: DEFAULT_QR_ROTATION_SECONDS,
         qr_secret_salt: qrSecretSalt,
+        campus_location_id: resolvedCampusLocId,
         campus_snapshot: campusSnapshot,
         teacher_notes: teacherNotes,
       })

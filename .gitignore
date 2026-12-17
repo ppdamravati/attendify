@@ -45,11 +45,13 @@ supabase/migrations/*
 !supabase/migrations/018_performance_indexes.sql
 !supabase/migrations/019_student_trusted_devices.sql
 !supabase/migrations/020_presence_guard_live_attendance.sql
+!supabase/migrations/021_campus_locations_geofence.sql
 *.sql
 !supabase/migrations/017_qstash_fcm_turnstile_monitoring.sql
 !supabase/migrations/018_performance_indexes.sql
 !supabase/migrations/019_student_trusted_devices.sql
 !supabase/migrations/020_presence_guard_live_attendance.sql
+!supabase/migrations/021_campus_locations_geofence.sql
 
 .vercel
 .env*

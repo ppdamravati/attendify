@@ -6,7 +6,8 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
 import { CardSkeleton } from '../../components/ui/Skeleton';
 import { EmptyState } from '../../components/ui/EmptyState';
-import { PresenceGuardLiveCard, extractPresenceTokenClient } from '../../components/student/PresenceGuardLiveCard';
+import { PresenceGuardLiveCard } from '../../components/student/PresenceGuardLiveCard';
+import { extractPresenceTokenClient } from '../../utils/presence';
 import { evaluateExamEligibility } from '../../utils/intelligence';
 import type { AttendanceRecord, StudentSubjectStat } from '../../types/database';
 

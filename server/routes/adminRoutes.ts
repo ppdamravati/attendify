@@ -10,7 +10,7 @@ import {
   sendJson,
 } from '../lib/http';
 import { getInstitutionSettingsWithRedis, invalidateInstitutionSettingsRedisCache } from '../lib/redis';
-import { validateCoordinates } from '../services/presenceGuard';
+import { computeHaversineMeters, validateCoordinates } from '../services/presenceGuard';
 import { EMAIL_TEMPLATE_CATALOG, renderAttendifyEmail, type EmailTemplateKey } from '../services/emailTemplates';
 import { getBrevoQuotaStats, sendTransactionalEmail } from '../services/brevo';
 import { enqueueBackgroundJob, runDailyMaintenanceTask } from '../services/qstash';
@@ -546,13 +546,19 @@ export async function handleAdminRoute(
     const admin = await requireVerifiedAdmin(req, res, { requireMfa: true });
     if (!admin) return true;
 
-    const [settings, devReqRes] = await Promise.all([
+    const [settings, devReqRes, locRes, deptRes] = await Promise.all([
       getInstitutionSettingsWithRedis(),
       db
         .from('attendance_device_requests')
         .select('*, student:students(id, full_name, roll_number, prn_number)')
         .order('created_at', { ascending: false })
         .limit(40),
+      db
+        .from('campus_locations')
+        .select('*, department:departments(id, code, name)')
+        .order('is_default', { ascending: false })
+        .order('name', { ascending: true }),
+      db.from('departments').select('id, code, name').order('name', { ascending: true }),
     ]);
 
     sendJson(res, 200, {
@@ -568,6 +574,8 @@ export async function handleAdminRoute(
         approved_attendance_devices_limit: Number(settings?.approved_attendance_devices_limit ?? 1),
         live_attendance_session_minutes: Number(settings?.live_attendance_session_minutes ?? 2),
       },
+      campusLocations: locRes.data ?? [],
+      departments: deptRes.data ?? [],
       deviceRequests: devReqRes.data ?? [],
       disablePresenceGuardEnv: cfg.disablePresenceGuard,
     });
@@ -689,6 +697,205 @@ export async function handleAdminRoute(
     ]);
 
     sendJson(res, 200, { ok: true, campusSecurity: afterConfig });
+    return true;
+  }
+
+  // 11. POST /api/admin/campus-locations -> Add or update department/campus geofence zone (MFA required)
+  if (subPath === '/campus-locations' && req.method === 'POST') {
+    const admin = await requireVerifiedAdmin(req, res, { requireCsrf: true, requireMfa: true });
+    if (!admin) return true;
+
+    const body = await readJsonBody(req);
+    const id = body.id ? String(body.id).trim() : null;
+    const name = String(body.name ?? '').trim().slice(0, 120);
+    const rawDept = body.departmentId ?? body.department_id;
+    const departmentId = rawDept ? String(rawDept).trim() : null;
+    const radiusMeters = Math.round(Number(body.radiusMeters ?? body.radius_meters ?? 100));
+    const maxAccuracyMeters = Math.round(Number(body.maxAccuracyMeters ?? body.max_accuracy_meters ?? 100));
+    const isDefault = Boolean(body.isDefault ?? body.is_default);
+    const isActive = (body.isActive ?? body.is_active) !== false;
+
+    if (!name || name.length < 2) {
+      return sendJson(res, 400, { error: 'Location name must be at least 2 characters.' }), true;
+    }
+    const coordCheck = validateCoordinates(body.latitude, body.longitude);
+    if (!coordCheck.ok) {
+      return sendJson(res, 400, { error: coordCheck.error }), true;
+    }
+    if (!Number.isFinite(radiusMeters) || radiusMeters < 20 || radiusMeters > 5000) {
+      return sendJson(res, 400, { error: 'Radius must be between 20 and 5000 metres.' }), true;
+    }
+    if (!Number.isFinite(maxAccuracyMeters) || maxAccuracyMeters < 10 || maxAccuracyMeters > 1000) {
+      return sendJson(res, 400, { error: 'Acceptable GPS accuracy must be between 10 and 1000 metres.' }), true;
+    }
+
+    let beforeRow: Record<string, unknown> | null = null;
+    if (id) {
+      const { data: ex } = await db.from('campus_locations').select('*').eq('id', id).maybeSingle();
+      if (!ex) return sendJson(res, 404, { error: 'Campus location not found.' }), true;
+      beforeRow = ex as Record<string, unknown>;
+    }
+
+    if (isDefault) {
+      await db.from('campus_locations').update({ is_default: false }).neq('id', id ?? '00000000-0000-0000-0000-000000000000');
+    }
+
+    const rowData = {
+      name,
+      department_id: departmentId || null,
+      latitude: coordCheck.lat,
+      longitude: coordCheck.lng,
+      radius_meters: radiusMeters,
+      max_accuracy_meters: maxAccuracyMeters,
+      is_default: isDefault,
+      is_active: isActive,
+      ...(id ? {} : { created_by: admin.userId }),
+    };
+
+    const { data: savedLoc, error: saveErr } = id
+      ? await db.from('campus_locations').update(rowData).eq('id', id).select('*, department:departments(id, code, name)').single()
+      : await db.from('campus_locations').insert(rowData).select('*, department:departments(id, code, name)').single();
+
+    if (saveErr || !savedLoc) {
+      return sendJson(res, 500, { error: saveErr?.message || 'Unable to save campus location.' }), true;
+    }
+
+    if (isDefault && isActive) {
+      await db
+        .from('institution_settings')
+        .update({
+          campus_name: name,
+          campus_latitude: coordCheck.lat,
+          campus_longitude: coordCheck.lng,
+          campus_radius_meters: radiusMeters,
+          max_location_accuracy_meters: maxAccuracyMeters,
+        })
+        .neq('id', '00000000-0000-0000-0000-000000000000');
+      invalidateInstitutionSettingsCache();
+      await invalidateInstitutionSettingsRedisCache();
+    }
+
+    await logSecurityEvent({
+      actorId: admin.userId,
+      actorEmail: admin.email,
+      actorRole: 'admin',
+      eventType: 'CAMPUS_LOCATION_SAVED',
+      severity: 'warning',
+      targetResource: String(savedLoc.id),
+      aalLevel: admin.aalLevel,
+      ipHash,
+      userAgent: ua,
+      metadata: { before: beforeRow, after: rowData },
+    });
+
+    sendJson(res, 200, { ok: true, location: savedLoc });
+    return true;
+  }
+
+  // 12. DELETE /api/admin/campus-locations/:id -> Delete campus geofence zone (MFA required)
+  if (subPath.startsWith('/campus-locations/') && req.method === 'DELETE') {
+    const admin = await requireVerifiedAdmin(req, res, { requireCsrf: true, requireMfa: true });
+    if (!admin) return true;
+
+    const locId = subPath.slice('/campus-locations/'.length).trim();
+    if (!/^[0-9a-f-]{36}$/i.test(locId)) {
+      return sendJson(res, 400, { error: 'Valid campus location ID is required.' }), true;
+    }
+
+    const { data: existing } = await db.from('campus_locations').select('*').eq('id', locId).maybeSingle();
+    if (!existing) {
+      return sendJson(res, 404, { error: 'Campus location not found.' }), true;
+    }
+
+    await Promise.all([
+      db.from('campus_locations').delete().eq('id', locId),
+      logSecurityEvent({
+        actorId: admin.userId,
+        actorEmail: admin.email,
+        actorRole: 'admin',
+        eventType: 'CAMPUS_LOCATION_DELETED',
+        severity: 'warning',
+        targetResource: locId,
+        aalLevel: admin.aalLevel,
+        ipHash,
+        userAgent: ua,
+        metadata: { deleted: existing },
+      }),
+    ]);
+
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+
+  // 13. POST /api/admin/campus-security/test-location -> Verify current GPS coords against target campus boundary
+  if (subPath === '/campus-security/test-location' && req.method === 'POST') {
+    const admin = await requireVerifiedAdmin(req, res, { requireCsrf: true, requireMfa: true });
+    if (!admin) return true;
+
+    const body = await readJsonBody(req);
+    const probeCoord = validateCoordinates(body.latitude, body.longitude);
+    if (!probeCoord.ok) {
+      return sendJson(res, 400, { error: probeCoord.error }), true;
+    }
+
+    let targetLat: number | null = null;
+    let targetLng: number | null = null;
+    let radiusMeters = 100;
+    let maxAccuracyMeters = 100;
+    let campusName = 'Main Campus';
+
+    if (body.locationId) {
+      const locRes = await db
+        .from('campus_locations')
+        .select('name, latitude, longitude, radius_meters, max_accuracy_meters')
+        .eq('id', String(body.locationId).trim())
+        .maybeSingle();
+      if (!locRes.data) {
+        return sendJson(res, 404, { error: 'Selected campus zone was not found.' }), true;
+      }
+      targetLat = Number(locRes.data.latitude);
+      targetLng = Number(locRes.data.longitude);
+      radiusMeters = Number(locRes.data.radius_meters ?? 100);
+      maxAccuracyMeters = Number(locRes.data.max_accuracy_meters ?? 100);
+      campusName = String(locRes.data.name ?? campusName);
+    } else if (body.targetLatitude !== undefined && body.targetLongitude !== undefined && body.targetLatitude !== null && body.targetLongitude !== null) {
+      const tgt = validateCoordinates(body.targetLatitude, body.targetLongitude);
+      if (!tgt.ok) return sendJson(res, 400, { error: tgt.error }), true;
+      targetLat = tgt.lat;
+      targetLng = tgt.lng;
+      radiusMeters = Math.min(5000, Math.max(20, Math.round(Number(body.radiusMeters ?? 100))));
+      maxAccuracyMeters = Math.min(1000, Math.max(10, Math.round(Number(body.maxAccuracyMeters ?? 100))));
+    } else {
+      const settings = await getInstitutionSettingsWithRedis();
+      if (typeof settings?.campus_latitude === 'number' && typeof settings?.campus_longitude === 'number') {
+        targetLat = settings.campus_latitude;
+        targetLng = settings.campus_longitude;
+        radiusMeters = Number(settings.campus_radius_meters ?? 100);
+        maxAccuracyMeters = Number(settings.max_location_accuracy_meters ?? 100);
+        campusName = String(settings.campus_name ?? campusName);
+      }
+    }
+
+    if (targetLat === null || targetLng === null) {
+      return sendJson(res, 400, { error: 'Enter or save campus coordinates before testing boundary distance.' }), true;
+    }
+
+    const distanceMeters = computeHaversineMeters(probeCoord.lat, probeCoord.lng, targetLat, targetLng);
+    const accuracy = body.accuracyMeters ? Math.round(Number(body.accuracyMeters)) : null;
+    const withinBoundary = distanceMeters <= radiusMeters;
+    const accuracyOk = accuracy === null || accuracy <= maxAccuracyMeters;
+
+    sendJson(res, 200, {
+      ok: true,
+      campusName,
+      distanceMeters,
+      radiusMeters,
+      inside: withinBoundary,
+      withinBoundary,
+      accuracyOk,
+      maxAccuracyMeters,
+      reportedAccuracyMeters: accuracy ?? 0,
+    });
     return true;
   }
 

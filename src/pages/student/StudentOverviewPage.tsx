@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   Award,
+  Bell,
   BookOpen,
   Calculator,
   Calendar,
@@ -11,6 +12,7 @@ import {
   Clock,
   Flame,
   Megaphone,
+  ShieldCheck,
   TrendingUp,
   XCircle,
 } from 'lucide-react';
@@ -56,6 +58,8 @@ interface StudentOverviewResponse {
   announcements: Announcement[];
   recentRecords: AttendanceRecord[];
   compactRecords: AttendanceRecord[];
+  recentNotifications?: Array<{ id: string; title: string; message?: string | null; created_at: string; is_read?: boolean }>;
+  deviceSecuritySummary?: { trustedDevicesCount: number; approvedAttendanceDevicesCount: number } | null;
 }
 
 export function StudentOverviewPage() {
@@ -103,6 +107,8 @@ export function StudentOverviewPage() {
   );
   const calendarEvents = data?.calendarEvents ?? [];
   const announcements = data?.announcements ?? [];
+  const recentNotifications = data?.recentNotifications ?? [];
+  const deviceSecuritySummary = data?.deviceSecuritySummary ?? null;
   const lastUpdated = dataUpdatedAt
     ? new Date(dataUpdatedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })
     : '';
@@ -246,6 +252,51 @@ export function StudentOverviewPage() {
 
       {/* Attendify PresenceGuard Live Attendance Card (auto-renders when lecture opens) */}
       <PresenceGuardLiveCard />
+
+      {/* Compact Device Security + Recent Notifications Row */}
+      {(deviceSecuritySummary || recentNotifications.length > 0) && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {deviceSecuritySummary && (
+            <Link
+              to="/student/profile"
+              className="card-surface p-4 hover:border-[#4F46E5] transition-colors flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-[#059669] flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-bold uppercase tracking-wider text-[#059669]">Device Security</p>
+                  <p className="text-sm font-semibold truncate">
+                    {deviceSecuritySummary.approvedAttendanceDevicesCount} Approved Attendance &middot; {deviceSecuritySummary.trustedDevicesCount} Trusted Login Device(s)
+                  </p>
+                </div>
+              </div>
+              <span className="text-xs font-semibold text-[#4F46E5] dark:text-[#818CF8] shrink-0">Manage &rarr;</span>
+            </Link>
+          )}
+          {recentNotifications.length > 0 && (
+            <div className="card-surface p-4 space-y-2">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-bold uppercase tracking-wider text-[#64748B] flex items-center gap-1.5">
+                  <Bell className="w-3.5 h-3.5 text-[#4F46E5]" /> Recent Alerts
+                </p>
+                <Link to="/student/notifications" className="text-xs font-semibold text-[#4F46E5] dark:text-[#818CF8] hover:underline">
+                  View all
+                </Link>
+              </div>
+              <div className="space-y-1 text-xs">
+                {recentNotifications.slice(0, 2).map((n) => (
+                  <p key={n.id} className="truncate text-[#0F172A] dark:text-[#FAFAFA]">
+                    <span className="font-semibold">{n.title}</span>
+                    {n.message ? ` — ${n.message}` : ''}
+                  </p>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Institutional Announcements */}
       {announcements.length > 0 && (

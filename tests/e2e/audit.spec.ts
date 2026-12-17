@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import QRCode from 'qrcode';
 
 function attachDiagnostics(page: Page) {
   const consoleErrors: string[] = [];
@@ -959,6 +960,230 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
     await expect(page.getByRole('heading', { name: /Campus & Attendance Security/i })).toBeVisible();
     await expect(page.getByRole('button', { name: /Use Current Location/i })).toBeVisible();
     await expect(page.getByRole('button', { name: /Save Campus & Attendance Security/i })).toBeVisible();
+
+    expect(diag.pageErrors).toEqual([]);
+    expect(diag.serverErrors).toEqual([]);
+  });
+
+  test('PresenceGuard real camera canvas QR decoding via jsQR, Step 4 reference ID, camera permission recovery, Admin geofence test, and Teacher live search', async ({ page }) => {
+    const diag = attachDiagnostics(page);
+    const livePgToken = 'PG1.mock-e2e-decoded-qr-token-value-12345';
+    const qrImgDataUrl = await QRCode.toDataURL(`https://attendify.local/student/qr-checkin?pg=${livePgToken}`, {
+      width: 280,
+      margin: 2,
+    });
+
+    await page.addInitScript((imgUrl: string) => {
+      const img = new Image();
+      img.src = imgUrl;
+      const canvas = document.createElement('canvas');
+      canvas.width = 320;
+      canvas.height = 320;
+      const ctx = canvas.getContext('2d');
+      const draw = () => {
+        if (ctx) {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, 320, 320);
+          if (img.complete) ctx.drawImage(img, 20, 20, 280, 280);
+        }
+      };
+      img.onload = draw;
+      window.setInterval(draw, 120);
+
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: {
+          getUserMedia: async () => {
+            if (window.location.search.includes('denyCamera=1')) {
+              throw Object.assign(new Error('Permission denied'), { name: 'NotAllowedError' });
+            }
+            return canvas.captureStream(10);
+          },
+        },
+      });
+
+      Object.defineProperty(navigator, 'geolocation', {
+        configurable: true,
+        value: {
+          getCurrentPosition: (cb: (pos: unknown) => void) =>
+            cb({
+              coords: { latitude: 20.93742, longitude: 77.77961, accuracy: 12 },
+              timestamp: Date.now(),
+            }),
+        },
+      });
+    }, qrImgDataUrl);
+
+    await mockAuthenticatedRole(page, 'student');
+
+    await page.route('**/api/presence/student/prepare', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: true,
+          attemptChallenge: 'e2e-attempt-challenge-1',
+          serverNowMs: Date.now(),
+          campusPolicy: {
+            enablePresenceGuard: true,
+            campusName: 'HVPM Main Campus',
+            geofencingEnabled: true,
+            radiusMeters: 100,
+            maxAccuracyMeters: 100,
+            rotationSeconds: 5,
+          },
+        }),
+      });
+    });
+
+    await page.route('**/api/presence/student/checkin', async (route) => {
+      const payload = (route.request().postDataJSON() ?? {}) as { qrToken?: string };
+      expect(payload.qrToken).toBe(livePgToken);
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: true,
+          checkinId: 'pgchk-9988aabbcc',
+          checkedInAt: new Date().toISOString(),
+          verificationStatus: 'verified',
+          subjectCode: 'BCA501',
+          subjectName: 'Cloud Computing',
+          sessionDate: '2026-12-17',
+          distanceMeters: 4,
+        }),
+      });
+    });
+
+    await page.goto('/student/dashboard');
+    await page.getByRole('button', { name: /Scan QR & Check In/i }).click();
+
+    await expect(page.getByText(/Attendance Verified for BCA501/i)).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText(/Ref: PG-PGCHK-99/i)).toBeVisible();
+
+    // Camera permission denied recovery UI
+    await page.unrouteAll();
+    await mockAuthenticatedRole(page, 'student');
+    await page.route('**/api/presence/student/prepare', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: true,
+          attemptChallenge: 'e2e-attempt-challenge-2',
+          serverNowMs: Date.now(),
+          campusPolicy: { enablePresenceGuard: true, campusName: 'HVPM', geofencingEnabled: true, radiusMeters: 100, maxAccuracyMeters: 100, rotationSeconds: 5 },
+        }),
+      });
+    });
+    await page.goto('/student/dashboard?denyCamera=1');
+    await page.getByRole('button', { name: /Scan QR & Check In/i }).click();
+    await expect(page.getByText(/Camera Access Required/i)).toBeVisible();
+    await expect(page.getByRole('button', { name: /Retry Camera/i })).toBeVisible();
+    await page.getByRole('button', { name: 'Close scanner' }).click();
+
+    // Admin Campus Security: SVG preview + Test Current Location vs Boundary
+    await page.unrouteAll();
+    await mockAuthenticatedRole(page, 'admin');
+    await page.route('**/api/admin/campus-security/test-location', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: true,
+          inside: true,
+          accuracyOk: true,
+          distanceMeters: 5,
+          radiusMeters: 100,
+          maxAccuracyMeters: 100,
+          reportedAccuracyMeters: 12,
+          campusName: 'HVPM Main Campus',
+        }),
+      });
+    });
+    await page.goto('/admin/settings');
+    await expect(page.getByLabel('Visual Campus Geofence Boundary Preview')).toBeVisible();
+    await page.getByRole('button', { name: /Test Current Location vs Boundary/i }).click();
+    await expect(page.getByText('INSIDE BOUNDARY')).toBeVisible();
+
+    // Teacher Live Command Centre: progress bar & student roster search filter
+    await page.unrouteAll();
+    await mockAuthenticatedRole(page, 'teacher');
+    await page.route('**/api/presence/teacher/sessions/active', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: true,
+          presenceGuardEnabled: true,
+          serverNowMs: Date.now(),
+          campusLocations: [],
+          sessions: [
+            {
+              id: 'pg-live-t1',
+              subject_id: 'sub1',
+              division_id: 'div1',
+              session_date: '2026-12-17',
+              lecture_type: 'Theory',
+              rotation_seconds: 5,
+              expires_at: new Date(Date.now() + 90_000).toISOString(),
+              is_active: true,
+              campus_snapshot: { campus_name: 'HVPM Campus', geofencing_enabled: true, radius_meters: 100 },
+              subject: { id: 'sub1', code: 'BCA501', name: 'Cloud Computing' },
+              division: { id: 'div1', name: 'SY BCA A' },
+            },
+          ],
+        }),
+      });
+    });
+    await page.route('**/api/presence/teacher/sessions/pg-live-t1/qr', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          isActive: true,
+          expired: false,
+          serverNowMs: Date.now(),
+          slots: [{ slot: 1, token: livePgToken, validFromMs: Date.now() - 1000, validUntilMs: Date.now() + 4500 }],
+        }),
+      });
+    });
+    await page.route('**/api/presence/teacher/sessions/pg-live-t1/live', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          session: {
+            id: 'pg-live-t1',
+            subject_id: 'sub1',
+            division_id: 'div1',
+            session_date: '2026-12-17',
+            lecture_type: 'Theory',
+            rotation_seconds: 5,
+            expires_at: new Date(Date.now() + 90_000).toISOString(),
+            is_active: true,
+            campus_snapshot: { campus_name: 'HVPM Campus', geofencing_enabled: true, radius_meters: 100 },
+            subject: { id: 'sub1', code: 'BCA501', name: 'Cloud Computing' },
+            division: { id: 'div1', name: 'SY BCA A' },
+          },
+          serverNowMs: Date.now(),
+          roster: [
+            { id: 's1', full_name: 'Aarav Sharma', roll_number: 'BCA01', prn_number: 'PRN202601' },
+            { id: 's2', full_name: 'Neha Verma', roll_number: 'BCA02', prn_number: 'PRN202602' },
+          ],
+          checkins: [{ id: 'c1', student_id: 's1', verification_status: 'verified', verification_method: 'presence_guard_auto', checked_in_at: new Date().toISOString() }],
+          attempts: [],
+          deviceRequests: [],
+        }),
+      });
+    });
+
+    await page.goto('/teacher/qr-attendance');
+    await expect(page.getByText(/Live Class Check-In Completion/i)).toBeVisible();
+    await expect(page.getByText('1 / 2 (50%)')).toBeVisible();
+    await page.getByPlaceholder(/Search live roster by student name/i).fill('PRN202602');
+    await expect(page.getByText('Neha Verma')).toBeVisible();
+    await expect(page.getByText('Aarav Sharma')).not.toBeVisible();
 
     expect(diag.pageErrors).toEqual([]);
     expect(diag.serverErrors).toEqual([]);

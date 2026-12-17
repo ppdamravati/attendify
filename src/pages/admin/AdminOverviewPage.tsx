@@ -14,7 +14,10 @@ import {
   GraduationCap,
   IndianRupee,
   Layers,
+  MapPin,
+  Radio,
   Settings,
+  ShieldAlert,
   UserCheck,
 } from 'lucide-react';
 import { apiRequest } from '../../utils/apiClient';
@@ -42,6 +45,15 @@ interface AdminStats {
   pendingCorrections: number;
   pendingLeaves: number;
   totalAssessedFines: number;
+  activeLiveSessionsCount?: number;
+  liveCheckinsTodayCount?: number;
+  liveExceptionsCount?: number;
+  shortageStudentsCount?: number;
+  campusGeofenceStatus?: {
+    enabled: boolean;
+    campusName: string;
+    radiusMeters: number;
+  } | null;
 }
 
 interface AdminOverviewResponse {
@@ -98,6 +110,47 @@ export function AdminOverviewPage() {
           </button>
         </div>
       )}
+
+      {/* Campus Mission Control Live Telemetry Strip */}
+      <div className="card-surface p-4 border-l-4 border-l-[#4F46E5] space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Radio className="w-4 h-4 text-[#4F46E5]" />
+            <span className="text-xs font-bold uppercase tracking-wider text-[#4F46E5] dark:text-[#818CF8]">
+              Campus Mission Control &middot; Live PresenceGuard
+            </span>
+          </div>
+          <Link
+            to="/admin/settings"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border border-[#E2E8F0] dark:border-[#3F3F46] hover:border-[#4F46E5]"
+          >
+            <MapPin className="w-3.5 h-3.5 text-[#4F46E5]" />
+            {stats?.campusGeofenceStatus?.enabled
+              ? `Geofence Active: ${stats.campusGeofenceStatus.campusName} (${stats.campusGeofenceStatus.radiusMeters}m)`
+              : 'Geofence Policy: Configure'}
+          </Link>
+        </div>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 tabular-metrics text-xs">
+          <div className="p-3 rounded-lg elevated-surface">
+            <p className="text-[#64748B] font-semibold">Live QR Sessions</p>
+            <p className="mt-1 text-xl font-bold text-[#4F46E5]">{val(stats?.activeLiveSessionsCount ?? 0)}</p>
+          </div>
+          <div className="p-3 rounded-lg elevated-surface">
+            <p className="text-[#64748B] font-semibold">Verified Check-Ins Today</p>
+            <p className="mt-1 text-xl font-bold text-[#059669]">{val(stats?.liveCheckinsTodayCount ?? 0)}</p>
+          </div>
+          <div className="p-3 rounded-lg elevated-surface">
+            <p className="text-[#64748B] font-semibold flex items-center gap-1">
+              <ShieldAlert className="w-3.5 h-3.5 text-[#D97706]" /> Presence Exceptions
+            </p>
+            <p className="mt-1 text-xl font-bold text-[#D97706]">{val(stats?.liveExceptionsCount ?? 0)}</p>
+          </div>
+          <div className="p-3 rounded-lg elevated-surface">
+            <p className="text-[#64748B] font-semibold">Shortage Watch Alerts</p>
+            <p className="mt-1 text-xl font-bold text-[#DC2626]">{val(stats?.shortageStudentsCount ?? 0)}</p>
+          </div>
+        </div>
+      </div>
 
       {/* Action Alerts */}
       {stats && (stats.pendingTeachersAndInvites > 0 || stats.pendingStudents > 0 || stats.pendingCorrections > 0) && (

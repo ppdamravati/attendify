@@ -5,6 +5,7 @@ import { getApiPerformanceSummary } from '../lib/perf';
 import {
   buildCacheKey,
   CACHE_TTL,
+  getInstitutionSettingsWithRedis,
   getTimetableEpoch,
   pingRedisHealth,
   redisCacheGetOrSet,
@@ -75,17 +76,95 @@ export async function handleDashboardRoute(
       ttlSeconds: CACHE_TTL.DASHBOARD_SUMMARY,
       fenceKey,
       fetcher: async () => {
-        const { data: rpcData, error: rpcErr } = await db.rpc('get_admin_dashboard_overview', {
-          p_today: today,
-          p_dow: dow,
-        });
+        const todayStartIso = `${today}T00:00:00+05:30`;
+        const nowIso = new Date().toISOString();
 
-        if (!rpcErr && rpcData) {
-          const payload = rpcData as { stats?: unknown; trendData?: unknown; logs?: Array<Record<string, unknown>> };
+        const [
+          rpcResult,
+          settingsRow,
+          liveSessRes,
+          liveCheckinsRes,
+          liveExRes,
+          devReqPendRes,
+          camCountRes,
+          shortageRecRes,
+        ] = await Promise.all([
+          db.rpc('get_admin_dashboard_overview', { p_today: today, p_dow: dow }),
+          getInstitutionSettingsWithRedis(),
+          db
+            .from('qr_attendance_tokens')
+            .select('id', { count: 'exact', head: true })
+            .eq('session_mode', 'presence_guard')
+            .eq('is_active', true)
+            .is('finalized_session_id', null)
+            .gt('expires_at', nowIso),
+          db
+            .from('qr_checkins')
+            .select('id', { count: 'exact', head: true })
+            .in('verification_status', ['verified', 'assisted_verified'])
+            .gte('checked_in_at', todayStartIso),
+          db
+            .from('qr_checkins')
+            .select('id', { count: 'exact', head: true })
+            .in('verification_status', ['pending_teacher', 'rejected'])
+            .gte('checked_in_at', todayStartIso),
+          db
+            .from('attendance_device_requests')
+            .select('id', { count: 'exact', head: true })
+            .eq('status', 'pending'),
+          db.from('campus_locations').select('id', { count: 'exact', head: true }).eq('is_active', true),
+          db.from('attendance_records').select('student_id, status').limit(2000),
+        ]);
+
+        const minPct = Number(settingsRow?.min_attendance_percentage ?? 75);
+        const byStudent = new Map<string, { attended: number; total: number }>();
+        for (const r of (shortageRecRes.data ?? []) as Array<{ student_id: string; status: string }>) {
+          const cur = byStudent.get(r.student_id) ?? { attended: 0, total: 0 };
+          cur.total += 1;
+          if (['present', 'late', 'approved_leave'].includes(r.status)) cur.attended += 1;
+          byStudent.set(r.student_id, cur);
+        }
+        let shortageStudentsCount = 0;
+        for (const v of byStudent.values()) {
+          if (v.total > 0 && calcPct(v.attended, v.total) < minPct) {
+            shortageStudentsCount += 1;
+          }
+        }
+
+        const missionStats = {
+          activeLiveSessionsCount: liveSessRes.count ?? 0,
+          liveCheckinsTodayCount: liveCheckinsRes.count ?? 0,
+          liveExceptionsCount: (liveExRes.count ?? 0) + (devReqPendRes.count ?? 0),
+          shortageStudentsCount,
+        };
+        const campusGeofenceStatus = {
+          geofencingEnabled: Boolean(settingsRow?.geofencing_enabled),
+          enablePresenceGuard: settingsRow?.enable_presence_guard !== false,
+          campusName: String(settingsRow?.campus_name ?? 'Main Campus'),
+          radiusMeters: Number(settingsRow?.campus_radius_meters ?? 100),
+          maxAccuracyMeters: Number(settingsRow?.max_location_accuracy_meters ?? 100),
+          campusLocationsCount: camCountRes.count ?? 0,
+          coordinatesConfigured:
+            typeof settingsRow?.campus_latitude === 'number' && typeof settingsRow?.campus_longitude === 'number',
+        };
+
+        if (!rpcResult.error && rpcResult.data) {
+          const payload = rpcResult.data as {
+            stats?: Record<string, unknown>;
+            trendData?: unknown;
+            logs?: Array<Record<string, unknown>>;
+          };
           const normalizedLogs = Array.isArray(payload.logs)
             ? payload.logs.map((l) => ({ ...l, actor_role: l.actor_role ?? 'system' }))
             : [];
-          return { ok: true, source: 'rpc', ...payload, logs: normalizedLogs };
+          return {
+            ok: true,
+            source: 'rpc',
+            ...payload,
+            stats: { ...(payload.stats ?? {}), ...missionStats },
+            campusGeofenceStatus,
+            logs: normalizedLogs,
+          };
         }
 
         const [
@@ -172,7 +251,9 @@ export async function handleDashboardRoute(
             pendingCorrections: corrRes.count ?? 0,
             pendingLeaves: leavesRes.count ?? 0,
             totalAssessedFines,
+            ...missionStats,
           },
+          campusGeofenceStatus,
           trendData,
           logs: (logsRes.data ?? []).map((l: Record<string, unknown>) => ({ ...l, actor_role: l.actor_role ?? 'system' })),
         };
@@ -211,14 +292,35 @@ export async function handleDashboardRoute(
       ttlSeconds: CACHE_TTL.DASHBOARD_SUMMARY,
       fenceKey,
       fetcher: async () => {
-        const { data: rpcData, error: rpcErr } = await db.rpc('get_teacher_dashboard_overview', {
-          p_teacher_id: resolvedTeacherId,
-          p_today: today,
-          p_dow: dow,
-        });
+        const nowIso = new Date().toISOString();
+        const [rpcRes, liveRes, leavesRes, devReqRes] = await Promise.all([
+          db.rpc('get_teacher_dashboard_overview', {
+            p_teacher_id: resolvedTeacherId,
+            p_today: today,
+            p_dow: dow,
+          }),
+          db
+            .from('qr_attendance_tokens')
+            .select('id, expires_at, subject:subjects(code, name), division:divisions(name)')
+            .eq('teacher_id', resolvedTeacherId)
+            .eq('session_mode', 'presence_guard')
+            .eq('is_active', true)
+            .is('finalized_session_id', null)
+            .gt('expires_at', nowIso)
+            .order('created_at', { ascending: false })
+            .limit(3),
+          db.from('leave_applications').select('id', { count: 'exact', head: true }).in('status', ['pending', 'under_review']),
+          db.from('attendance_device_requests').select('id', { count: 'exact', head: true }).eq('status', 'pending'),
+        ]);
 
-        if (!rpcErr && rpcData) {
-          return { ok: true, source: 'rpc', ...(rpcData as Record<string, unknown>) };
+        const opsExtra = {
+          activeLiveSessions: liveRes.data ?? [],
+          pendingLeavesCount: leavesRes.count ?? 0,
+          pendingDeviceRequestsCount: devReqRes.count ?? 0,
+        };
+
+        if (!rpcRes.error && rpcRes.data) {
+          return { ok: true, source: 'rpc', ...(rpcRes.data as Record<string, unknown>), ...opsExtra };
         }
 
         const [assignRes, ttRes, sessTodayRes, sessRecentRes, draftRes, corrRes] = await Promise.all([
@@ -266,6 +368,7 @@ export async function handleDashboardRoute(
           recentSessions: sessRecentRes.data ?? [],
           drafts: draftRes.data ?? [],
           pendingCorrections: corrRes.count ?? 0,
+          ...opsExtra,
         };
       },
     });
@@ -319,14 +422,45 @@ export async function handleDashboardRoute(
       ttlSeconds: CACHE_TTL.DASHBOARD_SUMMARY,
       fenceKey,
       fetcher: async () => {
-        const { data: rpcData, error: rpcErr } = await db.rpc('get_student_dashboard_overview', {
-          p_student_id: studentRow.id,
-          p_today: today,
-          p_dow: dow,
-        });
+        const nowIso = new Date().toISOString();
+        const [rpcRes, notifRes, devRes] = await Promise.all([
+          db.rpc('get_student_dashboard_overview', {
+            p_student_id: studentRow.id,
+            p_today: today,
+            p_dow: dow,
+          }),
+          db
+            .from('notifications')
+            .select('id, title, message, category, link, is_read, created_at')
+            .eq('user_id', session.userId)
+            .order('created_at', { ascending: false })
+            .limit(4),
+          db
+            .from('trusted_devices')
+            .select('id, is_attendance_approved, attendance_device_revoked_at')
+            .eq('user_id', session.userId)
+            .eq('is_trusted', true)
+            .is('revoked_at', null)
+            .gt('expires_at', nowIso),
+        ]);
 
-        if (!rpcErr && rpcData) {
-          return { ok: true, source: 'rpc', ...(rpcData as Record<string, unknown>) };
+        const activeDevs = (devRes.data ?? []) as Array<{
+          id: string;
+          is_attendance_approved?: boolean | null;
+          attendance_device_revoked_at?: string | null;
+        }>;
+        const studentExtras = {
+          recentNotifications: notifRes.data ?? [],
+          deviceSecuritySummary: {
+            trustedLoginCount: activeDevs.length,
+            approvedAttendanceCount: activeDevs.filter(
+              (d) => d.is_attendance_approved && !d.attendance_device_revoked_at
+            ).length,
+          },
+        };
+
+        if (!rpcRes.error && rpcRes.data) {
+          return { ok: true, source: 'rpc', ...(rpcRes.data as Record<string, unknown>), ...studentExtras };
         }
 
         const [statsRes, recRes, ttRes, calRes, annRes] = await Promise.all([
@@ -368,7 +502,6 @@ export async function handleDashboardRoute(
         const theoryList = allRecs.filter((r) => r.session?.lecture_type === 'Theory' || r.session?.lecture_type === 'Tutorial');
         const practicalList = allRecs.filter((r) => r.session?.lecture_type === 'Practical');
 
-        const nowIso = new Date().toISOString();
         const announcements = ((annRes.data as Array<Record<string, unknown>> | null) ?? []).filter(
           (a) =>
             (!a.expires_at || String(a.expires_at) > nowIso) &&
@@ -403,6 +536,7 @@ export async function handleDashboardRoute(
             marked_at: r.marked_at,
             session: r.session ? { session_date: r.session.session_date, lecture_type: r.session.lecture_type } : null,
           })),
+          ...studentExtras,
         };
       },
     });
@@ -561,16 +695,29 @@ export async function handleDashboardRoute(
       key: cacheKey,
       ttlSeconds: CACHE_TTL.NOTIFICATION_COUNT,
       fetcher: async () => {
-        const { count, error } = await db
-          .from('notifications')
-          .select('id', { count: 'exact', head: true })
-          .eq('user_id', session.userId)
-          .eq('is_read', false);
+        const [{ count, error }, itemsRes] = await Promise.all([
+          db
+            .from('notifications')
+            .select('id', { count: 'exact', head: true })
+            .eq('user_id', session.userId)
+            .eq('is_read', false),
+          db
+            .from('notifications')
+            .select('id, title, message, category, link, is_read, created_at')
+            .eq('user_id', session.userId)
+            .order('created_at', { ascending: false })
+            .limit(4),
+        ]);
         if (error) throw new HttpError(503, `Database temporarily unavailable: ${error.message}`);
-        return { count: count ?? 0 };
+        return { count: count ?? 0, items: itemsRes.data ?? [] };
       },
     });
-    sendJson(res, 200, { ok: true, count: data.count, cache: cacheStatus }, { 'X-Cache': cacheStatus.toUpperCase() });
+    sendJson(
+      res,
+      200,
+      { ok: true, count: data.count, items: data.items ?? [], cache: cacheStatus },
+      { 'X-Cache': cacheStatus.toUpperCase() }
+    );
     return true;
   }
 

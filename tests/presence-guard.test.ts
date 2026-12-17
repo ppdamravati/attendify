@@ -20,6 +20,8 @@ interface MockState {
   deviceRequests: Array<Record<string, unknown>>;
   attendanceSessions: Array<Record<string, unknown>>;
   attendanceRecords: Array<Record<string, unknown>>;
+  campusLocations: Array<Record<string, unknown>>;
+  departments: Array<Record<string, unknown>>;
   auditLogs: Array<Record<string, unknown>>;
   deletedRedisKeys: string[];
   redisMap: Map<string, string>;
@@ -128,6 +130,8 @@ describe('Attendify PresenceGuard Live Security, Geofence, 5s QR & Exception Sui
       deviceRequests: [],
       attendanceSessions: [],
       attendanceRecords: [],
+      campusLocations: [],
+      departments: [{ id: 'dept-bca', name: 'Computer Applications', code: 'BCA' }],
       auditLogs: [],
       deletedRedisKeys: [],
       redisMap: new Map(),
@@ -169,6 +173,8 @@ describe('Attendify PresenceGuard Live Security, Geofence, 5s QR & Exception Sui
             if (table === 'attendance_device_requests') return state.deviceRequests;
             if (table === 'attendance_sessions') return state.attendanceSessions;
             if (table === 'attendance_records') return state.attendanceRecords;
+            if (table === 'campus_locations') return state.campusLocations;
+            if (table === 'departments') return state.departments;
             return [];
           };
 
@@ -233,6 +239,12 @@ describe('Attendify PresenceGuard Live Security, Geofence, 5s QR & Exception Sui
                   const idx = state.attendanceSessions.indexOf(m);
                   if (idx >= 0) state.attendanceSessions.splice(idx, 1);
                 }
+              } else if (table === 'campus_locations') {
+                const matched = execFilter(state.campusLocations);
+                for (const m of matched) {
+                  const idx = state.campusLocations.indexOf(m);
+                  if (idx >= 0) state.campusLocations.splice(idx, 1);
+                }
               }
               return chain;
             },
@@ -283,6 +295,7 @@ describe('Attendify PresenceGuard Live Security, Geofence, 5s QR & Exception Sui
                 else if (table === 'presence_guard_attempts') state.attempts.push(row);
                 else if (table === 'attendance_sessions') state.attendanceSessions.push(row);
                 else if (table === 'attendance_records') state.attendanceRecords.push(row);
+                else if (table === 'campus_locations') state.campusLocations.push(row);
                 else if (table === 'security_audit_logs') state.auditLogs.push(row);
                 return row;
               });
@@ -667,5 +680,77 @@ describe('Attendify PresenceGuard Live Security, Geofence, 5s QR & Exception Sui
     expect(rFinal.json().presentCount).toBe(2);
     expect(state.deletedRedisKeys.some((k) => k.includes('student:stu-1:overview'))).toBe(true);
     expect(state.deletedRedisKeys.some((k) => k.includes('student:stu-2:overview'))).toBe(true);
+  });
+
+  it('supports multi-campus / department geofence zones, MFA checks on /campus-locations, and Haversine /test-location', async () => {
+    const { handleAdminRoute } = await import('../server/routes/adminRoutes');
+
+    state.activeSession = {
+      sessionId: 'sess-adm-2',
+      userId: 'prof-admin',
+      email: 'admin@college.edu',
+      role: 'admin',
+      profileStatus: 'active',
+      aalLevel: 'aal1',
+      csrfToken: 'csrf-adm-2',
+    };
+
+    // AAL1 admin blocked from creating campus locations
+    const rZoneForbidden = makeRes();
+    await handleAdminRoute(
+      '/campus-locations',
+      makeReq(
+        'POST',
+        { name: 'BCA Block B', departmentId: 'dept-bca', latitude: 20.938, longitude: 77.78, radiusMeters: 120, maxAccuracyMeters: 100 },
+        { csrfToken: 'csrf-adm-2' }
+      ),
+      rZoneForbidden.res
+    );
+    expect(rZoneForbidden.status()).toBe(403);
+
+    // Upgrade to AAL2 -> create zone + verify inside/outside test-location + soft-delete zone
+    state.activeSession.aalLevel = 'aal2';
+    const rZoneCreate = makeRes();
+    await handleAdminRoute(
+      '/campus-locations',
+      makeReq(
+        'POST',
+        { name: 'BCA Block B', departmentId: 'dept-bca', latitude: 20.938, longitude: 77.78, radiusMeters: 120, maxAccuracyMeters: 100, isDefault: true },
+        { csrfToken: 'csrf-adm-2' }
+      ),
+      rZoneCreate.res
+    );
+    expect(rZoneCreate.status()).toBe(200);
+    const createdLoc = rZoneCreate.json().location as { id: string; name: string };
+    expect(createdLoc.name).toBe('BCA Block B');
+    expect(state.auditLogs.some((l) => l.event_type === 'CAMPUS_LOCATION_SAVED')).toBe(true);
+
+    // Test location INSIDE zone
+    const rInside = makeRes();
+    await handleAdminRoute(
+      '/campus-security/test-location',
+      makeReq('POST', { latitude: 20.93805, longitude: 77.78005, accuracyMeters: 15, locationId: createdLoc.id }, { csrfToken: 'csrf-adm-2' }),
+      rInside.res
+    );
+    expect(rInside.status()).toBe(200);
+    expect(rInside.json().inside).toBe(true);
+    expect(rInside.json().accuracyOk).toBe(true);
+
+    // Test location OUTSIDE zone (2km north)
+    const rOutside = makeRes();
+    await handleAdminRoute(
+      '/campus-security/test-location',
+      makeReq('POST', { latitude: 20.958, longitude: 77.78, accuracyMeters: 15, locationId: createdLoc.id }, { csrfToken: 'csrf-adm-2' }),
+      rOutside.res
+    );
+    expect(rOutside.status()).toBe(200);
+    expect(rOutside.json().inside).toBe(false);
+
+    // Delete zone
+    const rDel = makeRes();
+    await handleAdminRoute(`/campus-locations/${createdLoc.id}`, makeReq('DELETE', {}, { csrfToken: 'csrf-adm-2' }), rDel.res);
+    expect(rDel.status()).toBe(200);
+    expect(state.campusLocations.length).toBe(0);
+    expect(state.auditLogs.some((l) => l.event_type === 'CAMPUS_LOCATION_DELETED')).toBe(true);
   });
 });

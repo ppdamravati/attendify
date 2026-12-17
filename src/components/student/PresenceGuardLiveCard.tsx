@@ -1,9 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import jsQR from 'jsqr';
 import {
   AlertTriangle,
-  Camera,
   CheckCircle2,
   Clock,
   HelpCircle,
@@ -14,12 +12,16 @@ import {
   ShieldAlert,
   ShieldCheck,
   Smartphone,
-  X,
 } from 'lucide-react';
 import { apiRequest } from '../../utils/apiClient';
+import { extractPresenceTokenClient } from '../../utils/presence';
 import { getDeviceFingerprint } from '../../utils/security';
 import { useAuth } from '../../contexts/AuthContext';
 import { useToast } from '../../contexts/ToastContext';
+
+const LazyPresenceGuardScannerModal = lazy(() =>
+  import('./PresenceGuardScannerModal').then((m) => ({ default: m.PresenceGuardScannerModal }))
+);
 
 interface ActivePresenceSession {
   id: string;
@@ -72,22 +74,6 @@ type GpsState =
   | { status: 'ready'; lat: number; lng: number; accuracyMeters: number }
   | { status: 'error'; code: string; message: string };
 
-export function extractPresenceTokenClient(rawInput: string): string {
-  const trimmed = rawInput.trim();
-  if (!trimmed) return '';
-  if (trimmed.includes('pg=') || trimmed.includes('token=')) {
-    try {
-      const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://attendify.local/?${trimmed.split('?').pop()}`);
-      const pg = parsed.searchParams.get('pg') || parsed.searchParams.get('token');
-      if (pg) return pg.trim();
-    } catch {
-      const m = trimmed.match(/[?&]?(?:pg|token)=([^&#\s]+)/i);
-      if (m?.[1]) return decodeURIComponent(m[1]).trim();
-    }
-  }
-  return trimmed;
-}
-
 const DISABLE_PRESENCE_GUARD_ENV = import.meta.env.VITE_DISABLE_PRESENCE_GUARD === 'true';
 
 export function PresenceGuardLiveCard({
@@ -117,9 +103,9 @@ export function PresenceGuardLiveCard({
   const [manualQr, setManualQr] = useState(() => (initialQrFromUrl ? extractPresenceTokenClient(initialQrFromUrl) : ''));
   const [scanBanner, setScanBanner] = useState<string | null>(null);
   const [submittingScan, setSubmittingScan] = useState(false);
-  const [cameraActive, setCameraActive] = useState(false);
-  const [cameraError, setCameraError] = useState<string | null>(null);
   const [verifiedNotice, setVerifiedNotice] = useState<{
+    checkinId: string | null;
+    checkedInAt: string;
     subjectCode: string | null;
     subjectName: string | null;
     distanceMeters: number | null;
@@ -130,9 +116,6 @@ export function PresenceGuardLiveCard({
   const [assistReason, setAssistReason] = useState('');
   const [submittingAssist, setSubmittingAssist] = useState(false);
 
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
   const submittingLockRef = useRef(false);
   const lastSubmittedQrRef = useRef<string>('');
 
@@ -162,16 +145,6 @@ export function PresenceGuardLiveCard({
     return () => window.clearInterval(t);
   }, [data?.activeSession]);
 
-  const stopCamera = useCallback(() => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((tr) => tr.stop());
-      streamRef.current = null;
-    }
-    setCameraActive(false);
-  }, []);
-
-  useEffect(() => () => stopCamera(), [stopCamera]);
-
   const activeSession = data?.activeSession ?? null;
   const campusPolicy = data?.campusPolicy;
   const deviceStatus = data?.deviceStatus;
@@ -188,6 +161,12 @@ export function PresenceGuardLiveCard({
     Boolean(verifiedNotice) ||
     myCheckin?.verification_status === 'verified' ||
     myCheckin?.verification_status === 'assisted_verified';
+
+  useEffect(() => {
+    if (isExpired && scannerOpen) {
+      setScannerOpen(false);
+    }
+  }, [isExpired, scannerOpen]);
 
   const submitScannedQr = useCallback(
     async (rawQr: string, challengeOverride?: string, gpsOverride?: { lat: number; lng: number; accuracyMeters: number }) => {
@@ -214,6 +193,8 @@ export function PresenceGuardLiveCard({
 
       const res = await apiRequest<{
         ok: boolean;
+        checkinId?: string | null;
+        checkedInAt?: string | null;
         verificationStatus: string;
         subjectCode: string | null;
         subjectName: string | null;
@@ -239,11 +220,12 @@ export function PresenceGuardLiveCard({
       if (!res.ok) {
         const code = (res.data as { code?: string } | null)?.code;
         if (code === 'QR_EXPIRED') {
+          lastSubmittedQrRef.current = '';
           setScanBanner('QR rotated just before verification. Hold steady — scanning the next 5s QR automatically.');
           return;
         }
         if (code === 'OUTSIDE_CAMPUS' || code === 'LOW_ACCURACY') {
-          stopCamera();
+          setScannerOpen(false);
           setScanBanner(res.error ?? 'Location verification failed.');
           showToast('Campus verification failed', { message: res.error ?? undefined, variant: 'error' });
           return;
@@ -253,9 +235,19 @@ export function PresenceGuardLiveCard({
         return;
       }
 
-      stopCamera();
+      // Trigger short haptic pulse ONLY after confirmed 200 OK database commit
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          navigator.vibrate([40, 30, 80]);
+        }
+      } catch {
+        // Ignore browsers blocking vibration API
+      }
+
       setScannerOpen(false);
       setVerifiedNotice({
+        checkinId: res.data?.checkinId ?? null,
+        checkedInAt: res.data?.checkedInAt ?? new Date().toISOString(),
         subjectCode: res.data?.subjectCode ?? activeSession.subject?.code ?? null,
         subjectName: res.data?.subjectName ?? activeSession.subject?.name ?? null,
         distanceMeters: res.data?.distanceMeters ?? null,
@@ -271,79 +263,8 @@ export function PresenceGuardLiveCard({
         queryClient.invalidateQueries({ queryKey: ['dashboard', 'student', 'overview'] }),
       ]);
     },
-    [activeSession, attemptChallenge, campusPolicy?.geofencingEnabled, gps, onVerifiedSuccess, queryClient, refetch, showToast, stopCamera]
+    [activeSession, attemptChallenge, campusPolicy?.geofencingEnabled, gps, onVerifiedSuccess, queryClient, refetch, showToast]
   );
-
-  const startScannerCamera = useCallback(async () => {
-    setCameraError(null);
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraError('Live camera access is unavailable on this browser. Paste the live QR payload below.');
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
-        audio: false,
-      });
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play().catch(() => undefined);
-      }
-      setCameraActive(true);
-    } catch {
-      setCameraError('Camera permission denied or camera busy. Allow camera access or paste the scanned token.');
-    }
-  }, []);
-
-  // Continuous QR frame scanner loop (BarcodeDetector + jsQR fallback for all mobile browsers)
-  useEffect(() => {
-    if (!scannerOpen || !cameraActive || isAlreadyVerified) return;
-
-    const DetectorCtor = (window as unknown as {
-      BarcodeDetector?: new (opts?: { formats?: string[] }) => { detect: (src: ImageBitmapSource) => Promise<Array<{ rawValue?: string }>> };
-    }).BarcodeDetector;
-    const detector = DetectorCtor ? new DetectorCtor({ formats: ['qr_code'] }) : null;
-
-    let cancelled = false;
-    const timer = window.setInterval(async () => {
-      if (cancelled || submittingLockRef.current) return;
-      const video = videoRef.current;
-      if (!video || video.readyState < 2 || video.videoWidth === 0) return;
-
-      try {
-        if (detector) {
-          const hits = await detector.detect(video);
-          const hitVal = hits.find((h) => h.rawValue)?.rawValue;
-          if (hitVal) {
-            void submitScannedQr(hitVal);
-            return;
-          }
-        }
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        const w = Math.min(640, video.videoWidth);
-        const h = Math.round((video.videoHeight / video.videoWidth) * w);
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) return;
-        ctx.drawImage(video, 0, 0, w, h);
-        const img = ctx.getImageData(0, 0, w, h);
-        const decoded = jsQR(img.data, w, h, { inversionAttempts: 'dontInvert' });
-        if (decoded?.data) {
-          void submitScannedQr(decoded.data);
-        }
-      } catch {
-        // Ignore single frame decode error and keep scanning
-      }
-    }, 220);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [cameraActive, isAlreadyVerified, scannerOpen, submitScannedQr]);
 
   const handleRegisterInitialDevice = async () => {
     setRegisteringDevice(true);
@@ -409,14 +330,16 @@ export function PresenceGuardLiveCard({
       setPreparing(false);
       setGps({ status: 'idle' });
       setScannerOpen(true);
-      void startScannerCamera();
+      if (manualQr) {
+        void submitScannedQr(manualQr, prep.data.attemptChallenge);
+      }
       return;
     }
 
     if (!navigator.geolocation) {
       setPreparing(false);
       setGps({ status: 'error', code: 'UNAVAILABLE', message: 'Geolocation is unsupported on this device/browser.' });
-      setScannerOpen(true);
+      setAssistOpen(true);
       return;
     }
 
@@ -432,7 +355,6 @@ export function PresenceGuardLiveCard({
           accuracyMeters: acc,
         });
         setScannerOpen(true);
-        void startScannerCamera();
         if (manualQr) {
           void submitScannedQr(manualQr, prep.data!.attemptChallenge, {
             lat: pos.coords.latitude,
@@ -499,6 +421,24 @@ export function PresenceGuardLiveCard({
   const ringCircumference = 2 * Math.PI * ringRadius;
   const ringDashOffset = ringCircumference * (1 - progressRatio);
 
+  const step1Done = deviceStatus?.state === 'approved';
+  const step2Done =
+    Boolean(isAlreadyVerified) ||
+    !campusPolicy?.geofencingEnabled ||
+    gps.status === 'ready';
+  const step3Done = Boolean(isAlreadyVerified);
+  const step4Done = Boolean(isAlreadyVerified);
+
+  const verificationSteps = [
+    { num: 1, label: 'Device', done: step1Done, active: !step1Done },
+    { num: 2, label: 'Campus', done: step1Done && step2Done, active: step1Done && !step2Done },
+    { num: 3, label: 'Scan QR', done: step3Done, active: step1Done && step2Done && !step3Done },
+    { num: 4, label: 'Verified', done: step4Done, active: false },
+  ];
+
+  const displayRefId = verifiedNotice?.checkinId ?? myCheckin?.id ?? null;
+  const displayCheckedAt = verifiedNotice?.checkedInAt ?? myCheckin?.checked_in_at ?? null;
+
   return (
     <div className="card-surface p-5 border-l-4 border-l-[#4F46E5] space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -525,6 +465,27 @@ export function PresenceGuardLiveCard({
         >
           <RefreshCw className="w-3.5 h-3.5" /> Sync
         </button>
+      </div>
+
+      {/* 4-Step Verification Progress Stepper */}
+      <div className="grid grid-cols-4 gap-1.5" aria-label="PresenceGuard verification progress">
+        {verificationSteps.map((step) => (
+          <div
+            key={step.num}
+            className={`px-1.5 sm:px-2 py-1.5 rounded-lg border text-[10px] sm:text-[11px] font-semibold flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 transition-colors text-center ${
+              step.done
+                ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/30 text-[#059669]'
+                : step.active
+                ? 'border-indigo-300 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-[#4F46E5] dark:text-[#818CF8]'
+                : 'border-[#E2E8F0] dark:border-[#3F3F46] text-[#64748B] dark:text-[#A1A1AA]'
+            }`}
+          >
+            <span className="w-4 h-4 rounded-full bg-current/10 inline-flex items-center justify-center text-[10px] shrink-0">
+              {step.done ? '✓' : step.num}
+            </span>
+            <span className="leading-tight">{step.label}</span>
+          </div>
+        ))}
       </div>
 
       {/* Approved Attendance Device Status Row */}
@@ -599,13 +560,13 @@ export function PresenceGuardLiveCard({
           No active PresenceGuard session is currently open for your division. When your teacher starts live attendance, it will appear automatically here and on your dashboard.
         </p>
       ) : isAlreadyVerified ? (
-        <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 flex items-center gap-3 animate-fadeIn">
-          <CheckCircle2 className="w-8 h-8 text-[#059669] shrink-0" />
-          <div>
+        <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 flex items-start gap-3 animate-fadeIn">
+          <CheckCircle2 className="w-8 h-8 text-[#059669] shrink-0 mt-0.5" />
+          <div className="min-w-0">
             <p className="text-sm font-bold text-[#059669]">
               Attendance Verified for {verifiedNotice?.subjectCode ?? activeSession.subject?.code}
             </p>
-            <p className="text-xs text-[#64748B] dark:text-[#A1A1AA]">
+            <p className="text-xs text-[#64748B] dark:text-[#A1A1AA] mt-0.5">
               {myCheckin?.verification_method === 'teacher_assisted'
                 ? 'Verified via Teacher-Assisted Exception Review.'
                 : 'Verified across Approved Device, Campus Geofence, and 5-second Cryptographic QR.'}
@@ -613,6 +574,10 @@ export function PresenceGuardLiveCard({
                 (verifiedNotice?.distanceMeters ?? myCheckin?.distance_meters) !== undefined &&
                 ` (${verifiedNotice?.distanceMeters ?? myCheckin?.distance_meters}m from campus center)`}
             </p>
+            <div className="mt-1.5 flex flex-wrap items-center gap-3 text-[11px] font-mono text-emerald-700 dark:text-emerald-300">
+              {displayCheckedAt && <span>At: {new Date(displayCheckedAt).toLocaleTimeString()}</span>}
+              {displayRefId && <span>Ref: PG-{displayRefId.slice(0, 8).toUpperCase()}</span>}
+            </div>
           </div>
         </div>
       ) : (
@@ -673,7 +638,7 @@ export function PresenceGuardLiveCard({
               </div>
               <div className="flex flex-wrap gap-2">
                 <button type="button" onClick={() => void handleStartLiveCheckin()} className="btn-secondary text-xs py-1">
-                  Retry GPS Lock
+                  <MapPin className="w-3.5 h-3.5" /> Retry GPS Lock
                 </button>
                 <button type="button" onClick={() => setAssistOpen(true)} className="btn-secondary text-xs py-1">
                   Request Teacher-Assisted Check-In
@@ -723,68 +688,37 @@ export function PresenceGuardLiveCard({
             </div>
           )}
 
-          {/* Live Scanner Panel (Opens only after GPS + Approved Device preflight completes!) */}
+          {/* Lazy-Loaded Full-Screen Camera Scanner Modal (opens only after Device + GPS preflight) */}
           {scannerOpen && !isExpired && (
-            <div className="p-4 rounded-xl border border-[#E2E8F0] dark:border-[#3F3F46] space-y-3 bg-slate-50/70 dark:bg-zinc-900/50">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2 text-xs font-semibold">
-                  <Camera className="w-4 h-4 text-[#4F46E5]" />
-                  <span>Live Classroom QR Scanner (Auto-retries on 5s rotation)</span>
+            <Suspense
+              fallback={
+                <div className="fixed inset-0 z-50 bg-zinc-950/90 text-white flex items-center justify-center gap-2 text-sm">
+                  <Loader2 className="w-5 h-5 animate-spin text-indigo-400" />
+                  Loading secure QR camera scanner...
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    stopCamera();
-                    setScannerOpen(false);
-                  }}
-                  className="p-1 rounded hover:bg-slate-200 dark:hover:bg-zinc-800"
-                  aria-label="Close scanner"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              {gps.status === 'ready' && (
-                <p className="text-[11px] text-[#059669] flex items-center gap-1">
-                  <MapPin className="w-3.5 h-3.5" />
-                  GPS Locked (±{gps.accuracyMeters}m accuracy) — point camera at projector QR
-                </p>
-              )}
-
-              {cameraError ? (
-                <p className="text-xs text-[#D97706]">{cameraError}</p>
-              ) : (
-                <div className="relative rounded-xl overflow-hidden bg-black aspect-video max-h-64 flex items-center justify-center">
-                  <video ref={videoRef} playsInline muted className="w-full h-full object-cover" />
-                  <canvas ref={canvasRef} className="hidden" />
-                  {submittingScan && (
-                    <div className="absolute inset-0 bg-black/60 text-white flex items-center justify-center text-xs font-semibold gap-2">
-                      <Loader2 className="w-4 h-4 animate-spin" /> Verifying with PresenceGuard...
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
+              }
+            >
+              <LazyPresenceGuardScannerModal
+                open={scannerOpen && !isExpired}
+                subjectLabel={`${activeSession.subject?.code ?? ''} — ${activeSession.subject?.name ?? 'Live Lecture'}`}
+                remainingSec={remainingSec}
+                gpsAccuracyMeters={gps.status === 'ready' ? gps.accuracyMeters : null}
+                geofencingEnabled={Boolean(campusPolicy?.geofencingEnabled)}
+                submittingScan={submittingScan}
+                scanBanner={scanBanner}
+                manualQr={manualQr}
+                onManualQrChange={setManualQr}
+                onSubmitToken={(raw) => {
                   lastSubmittedQrRef.current = '';
-                  void submitScannedQr(manualQr);
+                  void submitScannedQr(raw);
                 }}
-                className="flex gap-2"
-              >
-                <input
-                  type="text"
-                  value={manualQr}
-                  onChange={(e) => setManualQr(e.target.value)}
-                  placeholder="Or paste scanned PG1 QR link / token"
-                  className="input-field text-xs font-mono"
-                />
-                <button type="submit" disabled={submittingScan || !manualQr.trim()} className="btn-primary text-xs shrink-0">
-                  Verify Token
-                </button>
-              </form>
-            </div>
+                onClose={() => setScannerOpen(false)}
+                onRequestAssist={() => {
+                  setScannerOpen(false);
+                  setAssistOpen(true);
+                }}
+              />
+            </Suspense>
           )}
 
           {assistOpen && (

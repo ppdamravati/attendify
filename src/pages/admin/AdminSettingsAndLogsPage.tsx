@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Crosshair, MapPin, Save, ShieldCheck, Smartphone, XCircle } from 'lucide-react';
+import { Building2, CheckCircle2, Crosshair, MapPin, Navigation, Plus, Save, ShieldCheck, Smartphone, Trash2, XCircle } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
@@ -38,6 +38,35 @@ interface CampusSecurityConfig {
   live_attendance_session_minutes: number;
 }
 
+interface CampusLocationRow {
+  id: string;
+  name: string;
+  department_id: string | null;
+  latitude: number;
+  longitude: number;
+  radius_meters: number;
+  max_accuracy_meters: number;
+  is_default: boolean;
+  is_active: boolean;
+  department?: { id: string; name: string; code: string } | null;
+}
+
+interface DepartmentOption {
+  id: string;
+  name: string;
+  code: string;
+}
+
+interface LocationTestResult {
+  inside: boolean;
+  accuracyOk: boolean;
+  distanceMeters: number;
+  radiusMeters: number;
+  maxAccuracyMeters: number;
+  reportedAccuracyMeters: number;
+  campusName: string;
+}
+
 interface AttendanceDeviceRequestRow {
   id: string;
   requested_device_label: string | null;
@@ -66,8 +95,23 @@ export function AdminSettingsPage() {
     live_attendance_session_minutes: 2,
   });
   const [deviceRequests, setDeviceRequests] = useState<AttendanceDeviceRequestRow[]>([]);
+  const [campusLocations, setCampusLocations] = useState<CampusLocationRow[]>([]);
+  const [departments, setDepartments] = useState<DepartmentOption[]>([]);
   const [savingCampus, setSavingCampus] = useState(false);
   const [detectingLoc, setDetectingLoc] = useState(false);
+  const [testingLocation, setTestingLocation] = useState(false);
+  const [testResult, setTestResult] = useState<LocationTestResult | null>(null);
+  const [selectedTestZoneId, setSelectedTestZoneId] = useState<string>('');
+  const [newZone, setNewZone] = useState({
+    name: '',
+    departmentId: '',
+    latitude: '',
+    longitude: '',
+    radiusMeters: 100,
+    maxAccuracyMeters: 100,
+    isDefault: false,
+  });
+  const [savingZone, setSavingZone] = useState(false);
 
   const loadCampusSecurity = useCallback(async () => {
     const res = await apiRequest<{
@@ -82,6 +126,8 @@ export function AdminSettingsPage() {
         approved_attendance_devices_limit: number;
         live_attendance_session_minutes: number;
       };
+      campusLocations?: CampusLocationRow[];
+      departments?: DepartmentOption[];
       deviceRequests: AttendanceDeviceRequestRow[];
     }>('/api/admin/campus-security', { method: 'GET' });
     if (res.ok && res.data) {
@@ -97,6 +143,8 @@ export function AdminSettingsPage() {
         approved_attendance_devices_limit: cs.approved_attendance_devices_limit,
         live_attendance_session_minutes: cs.live_attendance_session_minutes,
       });
+      setCampusLocations(res.data.campusLocations ?? []);
+      setDepartments(res.data.departments ?? []);
       setDeviceRequests(res.data.deviceRequests ?? []);
     }
   }, []);
@@ -177,6 +225,103 @@ export function AdminSettingsPage() {
       return;
     }
     showToast(`Device request ${decision}`, { variant: decision === 'approved' ? 'success' : 'info' });
+    void loadCampusSecurity();
+  };
+
+  const handleTestCurrentLocation = () => {
+    if (!navigator.geolocation) {
+      showToast('Geolocation unsupported', { message: 'Use a browser supporting location services.', variant: 'error' });
+      return;
+    }
+    setTestingLocation(true);
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const res = await apiRequest<LocationTestResult>('/api/admin/campus-security/test-location', {
+          method: 'POST',
+          body: {
+            latitude: pos.coords.latitude,
+            longitude: pos.coords.longitude,
+            accuracyMeters: Math.round(pos.coords.accuracy || 25),
+            locationId: selectedTestZoneId || undefined,
+          },
+        });
+        setTestingLocation(false);
+        if (!res.ok || !res.data) {
+          showToast('Boundary test failed', { message: res.error ?? undefined, variant: 'error' });
+          return;
+        }
+        setTestResult(res.data);
+        showToast(
+          res.data.inside ? 'Inside Campus Boundary' : 'Outside Campus Boundary',
+          {
+            message: `${res.data.distanceMeters}m from ${res.data.campusName} center (allowed ${res.data.radiusMeters}m, accuracy ±${res.data.reportedAccuracyMeters}m).`,
+            variant: res.data.inside && res.data.accuracyOk ? 'success' : 'warning',
+          }
+        );
+      },
+      (err) => {
+        setTestingLocation(false);
+        showToast('Unable to read GPS location', { message: err.message, variant: 'error' });
+      },
+      { enableHighAccuracy: true, timeout: 12_000, maximumAge: 0 }
+    );
+  };
+
+  const handleUseCurrentForNewZone = () => {
+    if (!navigator.geolocation) return;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setNewZone((z) => ({
+          ...z,
+          latitude: pos.coords.latitude.toFixed(6),
+          longitude: pos.coords.longitude.toFixed(6),
+        }));
+      },
+      (err) => showToast('GPS read failed', { message: err.message, variant: 'error' }),
+      { enableHighAccuracy: true, timeout: 10_000, maximumAge: 0 }
+    );
+  };
+
+  const handleSaveCampusZone = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingZone(true);
+    const res = await apiRequest('/api/admin/campus-locations', {
+      method: 'POST',
+      body: {
+        name: newZone.name.trim(),
+        departmentId: newZone.departmentId || null,
+        latitude: Number(newZone.latitude),
+        longitude: Number(newZone.longitude),
+        radiusMeters: Number(newZone.radiusMeters),
+        maxAccuracyMeters: Number(newZone.maxAccuracyMeters),
+        isDefault: newZone.isDefault,
+      },
+    });
+    setSavingZone(false);
+    if (!res.ok) {
+      showToast('Failed to save campus zone', { message: res.error ?? undefined, variant: 'error' });
+      return;
+    }
+    setNewZone({
+      name: '',
+      departmentId: '',
+      latitude: '',
+      longitude: '',
+      radiusMeters: 100,
+      maxAccuracyMeters: 100,
+      isDefault: false,
+    });
+    showToast('Campus geofence zone saved & audited', { variant: 'success' });
+    void loadCampusSecurity();
+  };
+
+  const handleDeleteCampusZone = async (id: string) => {
+    const res = await apiRequest(`/api/admin/campus-locations/${id}`, { method: 'DELETE' });
+    if (!res.ok) {
+      showToast('Could not remove zone', { message: res.error ?? undefined, variant: 'error' });
+      return;
+    }
+    showToast('Campus zone deactivated & audited', { variant: 'info' });
     void loadCampusSecurity();
   };
 
@@ -698,11 +843,238 @@ export function AdminSettingsPage() {
           </label>
         </div>
 
-        <button type="submit" disabled={savingCampus} className="btn-primary">
-          <ShieldCheck className="w-4 h-4" />
-          {savingCampus ? 'Saving & Auditing...' : 'Save Campus & Attendance Security'}
-        </button>
+        <div className="flex flex-wrap items-center gap-3 pt-1">
+          <button type="submit" disabled={savingCampus} className="btn-primary">
+            <ShieldCheck className="w-4 h-4" />
+            {savingCampus ? 'Saving & Auditing...' : 'Save Campus & Attendance Security'}
+          </button>
+          <button
+            type="button"
+            disabled={testingLocation}
+            onClick={() => handleTestCurrentLocation()}
+            className="btn-secondary text-xs"
+          >
+            <Navigation className="w-4 h-4 text-[#4F46E5]" />
+            {testingLocation ? 'Testing Location...' : 'Test Current Location vs Boundary'}
+          </button>
+        </div>
+
+        {/* Visual Campus Boundary Preview Radar + Haversine Test Result */}
+        <div className="mt-2 p-4 rounded-xl elevated-surface grid grid-cols-1 md:grid-cols-[180px_1fr] gap-4 items-center">
+          <div className="flex items-center justify-center">
+            <svg viewBox="0 0 180 180" className="w-40 h-40" aria-label="Visual Campus Geofence Boundary Preview">
+              <circle cx="90" cy="90" r="76" fill="none" stroke="currentColor" strokeOpacity="0.14" strokeDasharray="4 4" />
+              <circle
+                cx="90"
+                cy="90"
+                r="58"
+                fill={campusSec.geofencing_enabled ? 'rgba(79,70,229,0.09)' : 'rgba(100,116,139,0.06)'}
+                stroke={campusSec.geofencing_enabled ? '#4F46E5' : '#64748B'}
+                strokeWidth="2"
+              />
+              <circle cx="90" cy="90" r="29" fill="none" stroke="#4F46E5" strokeOpacity="0.25" strokeWidth="1" />
+              <circle cx="90" cy="90" r="5" fill="#4F46E5" />
+              {testResult && (() => {
+                const ratio = Math.min(1.25, testResult.distanceMeters / Math.max(1, testResult.radiusMeters));
+                const rPx = Math.round(ratio * 58);
+                const dx = Math.round(90 + rPx * 0.85);
+                const dy = Math.round(90 - rPx * 0.52);
+                const dotColor = testResult.inside && testResult.accuracyOk ? '#059669' : '#DC2626';
+                return (
+                  <g>
+                    <line x1="90" y1="90" x2={dx} y2={dy} stroke={dotColor} strokeWidth="1.5" strokeDasharray="3 2" />
+                    <circle cx={dx} cy={dy} r="6" fill={dotColor} stroke="#FFFFFF" strokeWidth="2" />
+                  </g>
+                );
+              })()}
+            </svg>
+          </div>
+          <div className="space-y-1.5 text-xs">
+            <p className="font-semibold text-sm flex items-center gap-1.5">
+              <MapPin className="w-4 h-4 text-[#4F46E5]" />
+              Visual Geofence Preview: {campusSec.campus_name || 'Main Campus'} ({campusSec.campus_radius_meters}m radius)
+            </p>
+            <p className="text-[#64748B] dark:text-[#A1A1AA]">
+              {campusSec.campus_latitude && campusSec.campus_longitude
+                ? `Center pinned at ${Number(campusSec.campus_latitude).toFixed(5)}, ${Number(campusSec.campus_longitude).toFixed(5)} · Max GPS error ±${campusSec.max_location_accuracy_meters}m`
+                : 'Coordinates not pinned yet. Click "Use Current Location" above to center the boundary.'}
+            </p>
+            {testResult ? (
+              <div
+                className={`p-2.5 rounded-lg border text-xs ${
+                  testResult.inside && testResult.accuracyOk
+                    ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-[#059669]'
+                    : 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900 text-[#DC2626]'
+                }`}
+              >
+                <span className="font-bold">
+                  {testResult.inside && testResult.accuracyOk ? 'INSIDE BOUNDARY' : 'OUTSIDE OR LOW ACCURACY'}
+                </span>{' '}
+                &middot; {testResult.distanceMeters}m from {testResult.campusName} center (limit {testResult.radiusMeters}m, reported GPS ±{testResult.reportedAccuracyMeters}m)
+              </div>
+            ) : (
+              <p className="text-[11px] text-[#64748B]">
+                Run &ldquo;Test Current Location vs Boundary&rdquo; using browser GPS to verify your campus Haversine radius before lecture check-ins.
+              </p>
+            )}
+          </div>
+        </div>
       </form>
+
+      {/* Multi-Campus / Department Geofence Zones */}
+      <div className="card-surface p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-bold flex items-center gap-2">
+              <Building2 className="w-4 h-4 text-[#4F46E5]" />
+              Campus &amp; Department Geofence Zones ({campusLocations.length})
+            </h2>
+            <p className="text-xs text-[#64748B]">
+              Define separate buildings or department blocks (each requires Admin MFA/AAL2 and logs to the immutable security audit trail).
+            </p>
+          </div>
+          {campusLocations.length > 0 && (
+            <select
+              value={selectedTestZoneId}
+              onChange={(e) => setSelectedTestZoneId(e.target.value)}
+              className="input-field w-auto text-xs"
+              aria-label="Zone to test against"
+            >
+              <option value="">Test Against Institution Default</option>
+              {campusLocations.map((z) => (
+                <option key={z.id} value={z.id}>
+                  Test Against: {z.name} ({z.radius_meters}m)
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        {campusLocations.length > 0 && (
+          <div className="divide-y divide-[#E2E8F0] dark:divide-[#3F3F46] text-xs">
+            {campusLocations.map((loc) => (
+              <div key={loc.id} className="py-2.5 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-sm">{loc.name}</span>
+                    {loc.is_default && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 dark:bg-indigo-950/60 text-[#4F46E5] dark:text-[#818CF8]">
+                        Default
+                      </span>
+                    )}
+                    {loc.department && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 dark:bg-zinc-800 text-[#64748B]">
+                        Dept: {loc.department.code}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-[#64748B] font-mono">
+                    {Number(loc.latitude).toFixed(5)}, {Number(loc.longitude).toFixed(5)} &middot; Radius {loc.radius_meters}m &middot; Max GPS ±{loc.max_accuracy_meters}m
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteCampusZone(loc.id)}
+                  className="btn-secondary text-xs px-2.5 py-1 text-[#DC2626]"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Remove
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <form onSubmit={handleSaveCampusZone} className="p-4 rounded-xl elevated-surface space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-semibold">Add Department / Building Geofence Zone</p>
+            <button type="button" onClick={handleUseCurrentForNewZone} className="btn-secondary text-[11px] py-1 px-2.5">
+              <Crosshair className="w-3.5 h-3.5 text-[#4F46E5]" /> Use Current GPS
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <input
+              type="text"
+              required
+              minLength={2}
+              value={newZone.name}
+              onChange={(e) => setNewZone((z) => ({ ...z, name: e.target.value }))}
+              placeholder="e.g. BCA Computer Block"
+              className="input-field"
+            />
+            <select
+              value={newZone.departmentId}
+              onChange={(e) => setNewZone((z) => ({ ...z, departmentId: e.target.value }))}
+              className="input-field"
+            >
+              <option value="">All Departments (General Zone)</option>
+              {departments.map((d) => (
+                <option key={d.id} value={d.id}>{d.code} — {d.name}</option>
+              ))}
+            </select>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="number"
+                required
+                min={20}
+                max={5000}
+                value={newZone.radiusMeters}
+                onChange={(e) => setNewZone((z) => ({ ...z, radiusMeters: Number(e.target.value) }))}
+                placeholder="Radius m"
+                className="input-field tabular-metrics"
+              />
+              <input
+                type="number"
+                required
+                min={10}
+                max={1000}
+                value={newZone.maxAccuracyMeters}
+                onChange={(e) => setNewZone((z) => ({ ...z, maxAccuracyMeters: Number(e.target.value) }))}
+                placeholder="Accuracy m"
+                className="input-field tabular-metrics"
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs items-center">
+            <input
+              type="number"
+              step="any"
+              required
+              min={-90}
+              max={90}
+              value={newZone.latitude}
+              onChange={(e) => setNewZone((z) => ({ ...z, latitude: e.target.value }))}
+              placeholder="Latitude (e.g. 20.9374)"
+              className="input-field font-mono"
+            />
+            <input
+              type="number"
+              step="any"
+              required
+              min={-180}
+              max={180}
+              value={newZone.longitude}
+              onChange={(e) => setNewZone((z) => ({ ...z, longitude: e.target.value }))}
+              placeholder="Longitude (e.g. 77.7795)"
+              className="input-field font-mono"
+            />
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex items-center gap-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={newZone.isDefault}
+                  onChange={(e) => setNewZone((z) => ({ ...z, isDefault: e.target.checked }))}
+                  className="w-4 h-4 accent-[#4F46E5]"
+                />
+                <span>Set Default</span>
+              </label>
+              <button type="submit" disabled={savingZone} className="btn-primary text-xs py-1.5 px-3">
+                <Plus className="w-3.5 h-3.5" />
+                {savingZone ? 'Adding...' : 'Add Zone'}
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
 
       {/* Pending Student Attendance Device Replacement Requests */}
       <div className="card-surface p-6 space-y-4">

@@ -9,6 +9,7 @@ import {
   PlusCircle,
   QrCode,
   RefreshCw,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
@@ -579,9 +580,14 @@ export function TeacherQrAttendancePage() {
   const [timeSlots, setTimeSlots] = useState<TimeSlot[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const [assignmentId, setAssignmentId] = useState('');
+  const [assignmentId, setAssignmentId] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    return new URLSearchParams(window.location.search).get('assignment') ?? '';
+  });
   const [batchId, setBatchId] = useState('');
   const [timeSlotId, setTimeSlotId] = useState('');
+  const [campusLocationId, setCampusLocationId] = useState('');
+  const [campusLocations, setCampusLocations] = useState<Array<{ id: string; name: string; radius_meters: number; is_default: boolean }>>([]);
   const [lectureType, setLectureType] = useState<'Theory' | 'Practical' | 'Tutorial'>('Theory');
   const [expiryMinutes, setExpiryMinutes] = useState<number>(() => settings?.live_attendance_session_minutes ?? 2);
   const [teacherNotes, setTeacherNotes] = useState('');
@@ -601,6 +607,7 @@ export function TeacherQrAttendancePage() {
   const [attempts, setAttempts] = useState<LiveAttemptItem[]>([]);
   const [deviceRequests, setDeviceRequests] = useState<LiveDeviceReqItem[]>([]);
   const [rosterTab, setRosterTab] = useState<'all' | 'verified' | 'pending' | 'rejected'>('all');
+  const [rosterSearch, setRosterSearch] = useState('');
 
   const [projectorMode, setProjectorMode] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -622,15 +629,24 @@ export function TeacherQrAttendancePage() {
         .eq('teacher_id', teacher.id),
       supabase.from('batches').select('*').order('name'),
       supabase.from('time_slots').select('*').eq('is_active', true).order('sort_order'),
-      apiRequest<{ sessions: QrAttendanceToken[]; serverNowMs: number }>('/api/presence/teacher/sessions/active', { method: 'GET' }),
+      apiRequest<{
+        sessions: QrAttendanceToken[];
+        campusLocations?: Array<{ id: string; name: string; radius_meters: number; is_default: boolean }>;
+        serverNowMs: number;
+      }>('/api/presence/teacher/sessions/active', { method: 'GET' }),
     ]);
 
     if (aRes.data) setAssignments(aRes.data as TeacherSubjectAssignment[]);
     if (bRes.data) setBatches(bRes.data as Batch[]);
     if (tsRes.data) setTimeSlots(tsRes.data as TimeSlot[]);
-    if (activePg.ok && activePg.data?.sessions?.[0]) {
-      setServerOffsetMs(activePg.data.serverNowMs - Date.now());
-      setActiveToken(activePg.data.sessions[0]);
+    if (activePg.ok && activePg.data) {
+      if (activePg.data.campusLocations) {
+        setCampusLocations(activePg.data.campusLocations);
+      }
+      if (activePg.data.sessions?.[0]) {
+        setServerOffsetMs(activePg.data.serverNowMs - Date.now());
+        setActiveToken(activePg.data.sessions[0]);
+      }
     }
     setLoading(false);
   }, [teacher]);
@@ -770,6 +786,7 @@ export function TeacherQrAttendancePage() {
         semesterId: selectedAssignment.semester_id,
         timeSlotId,
         batchId: batchId || null,
+        campusLocationId: campusLocationId || null,
         lectureType,
         sessionDate: getTodayInKolkata(),
         durationMinutes: expiryMinutes,
@@ -892,7 +909,12 @@ export function TeacherQrAttendancePage() {
   const rejectedCheckins = checkins.filter((c) => c.verification_status === 'rejected');
 
   const checkinByStudent = new Map(checkins.map((c) => [c.student_id, c]));
+  const queryText = rosterSearch.trim().toLowerCase();
   const filteredRoster = roster.filter((stu) => {
+    if (queryText) {
+      const hay = `${stu.full_name} ${stu.roll_number} ${stu.prn_number}`.toLowerCase();
+      if (!hay.includes(queryText)) return false;
+    }
     const ch = checkinByStudent.get(stu.id);
     if (rosterTab === 'verified') return ch && (!ch.verification_status || ch.verification_status === 'verified' || ch.verification_status === 'assisted_verified');
     if (rosterTab === 'pending') return ch?.verification_status === 'pending_teacher';
@@ -984,6 +1006,19 @@ export function TeacherQrAttendancePage() {
                 <option value={15}>15 Minutes</option>
               </select>
             </div>
+            {campusLocations.length > 0 && (
+              <div>
+                <label className="block text-xs font-semibold mb-1">Campus Geofence Zone</label>
+                <select value={campusLocationId} onChange={(e) => setCampusLocationId(e.target.value)} className="input-field">
+                  <option value="">Auto (Department / Campus Default)</option>
+                  {campusLocations.map((loc) => (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.name} ({loc.radius_meters}m){loc.is_default ? ' · Default' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
 
           <div>
@@ -1118,6 +1153,36 @@ export function TeacherQrAttendancePage() {
                   >
                     <RefreshCw className="w-3.5 h-3.5" /> Refresh
                   </button>
+                </div>
+
+                {/* Live Completion Progress Bar */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] font-semibold">
+                    <span className="text-[#64748B]">Live Class Check-In Completion</span>
+                    <span className="tabular-metrics text-[#059669]">
+                      {verifiedCheckins.length} / {roster.length} ({roster.length > 0 ? Math.round((verifiedCheckins.length / roster.length) * 100) : 0}%)
+                    </span>
+                  </div>
+                  <div className="h-2 rounded-full bg-slate-100 dark:bg-zinc-800 overflow-hidden">
+                    <div
+                      className="h-full bg-[#059669] transition-all duration-500 rounded-full"
+                      style={{
+                        width: `${roster.length > 0 ? Math.min(100, Math.round((verifiedCheckins.length / roster.length) * 100)) : 0}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+
+                {/* Live Search by Student Name, Roll No, or PRN */}
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={rosterSearch}
+                    onChange={(e) => setRosterSearch(e.target.value)}
+                    placeholder="Search live roster by student name, roll no, or PRN..."
+                    className="input-field pl-8 py-1.5 text-xs"
+                  />
                 </div>
 
                 {/* Live KPI Filter Strip */}

@@ -309,7 +309,7 @@ export async function handleRestGateway(
   // Strictly block client writes to immutable audit / email / registration / PresenceGuard server-only logs
   if (
     method !== 'GET' &&
-    ['security_audit_logs', 'email_delivery_logs', 'notification_outbox', 'presence_guard_attempts', 'attendance_device_requests'].includes(
+    ['security_audit_logs', 'email_delivery_logs', 'notification_outbox', 'presence_guard_attempts', 'attendance_device_requests', 'campus_locations'].includes(
       targetName
     )
   ) {

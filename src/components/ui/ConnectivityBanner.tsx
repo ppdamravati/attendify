@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { WifiOff, Download, DatabaseZap, RefreshCw, Share } from 'lucide-react';
+import { WifiOff, Download, DatabaseZap, RefreshCw, Share, X } from 'lucide-react';
 import { useConnectivity } from '../../contexts/ConnectivityContext';
 import { Modal } from './Modal';
 
@@ -61,11 +61,31 @@ export function usePwaInstall() {
   };
 }
 
+const INSTALL_DISMISS_STORAGE_KEY = 'attendify.pwa.install_dismissed_until';
+const INSTALL_DISMISS_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
+
 export function ConnectivityBanner() {
   const { isOnline, isConfigured, isDatabaseReachable } = useConnectivity();
   const { canInstall, hasNativePrompt, isIosSafari, triggerInstall } = usePwaInstall();
   const [iosGuideOpen, setIosGuideOpen] = useState(false);
   const [updateReady, setUpdateReady] = useState(false);
+  const [installDismissed, setInstallDismissed] = useState(() => {
+    try {
+      const until = Number(localStorage.getItem(INSTALL_DISMISS_STORAGE_KEY) || '0');
+      return until > Date.now();
+    } catch {
+      return false;
+    }
+  });
+
+  const handleDismissInstall = () => {
+    setInstallDismissed(true);
+    try {
+      localStorage.setItem(INSTALL_DISMISS_STORAGE_KEY, String(Date.now() + INSTALL_DISMISS_COOLDOWN_MS));
+    } catch {
+      // Ignore storage failures in private browsing
+    }
+  };
 
   useEffect(() => {
     if (!('serviceWorker' in navigator)) return;
@@ -84,7 +104,9 @@ export function ConnectivityBanner() {
       .catch(() => {});
   }, []);
 
-  if (isOnline && isConfigured && isDatabaseReachable && !canInstall && !updateReady) {
+  const showInstallBanner = canInstall && !installDismissed;
+
+  if (isOnline && isConfigured && isDatabaseReachable && !showInstallBanner && !updateReady) {
     return null;
   }
 
@@ -123,19 +145,30 @@ export function ConnectivityBanner() {
           </button>
         </div>
       )}
-      {canInstall && (
+      {showInstallBanner && (
         <div className="bg-indigo-50 dark:bg-indigo-950/60 border-b border-indigo-200 dark:border-indigo-800 px-4 py-2 text-xs text-indigo-900 dark:text-indigo-200 flex items-center justify-center gap-3">
-          <span>Install Attendify on your device for instant classroom access.</span>
-          <button
-            type="button"
-            onClick={() => {
-              if (hasNativePrompt) void triggerInstall();
-              else if (isIosSafari) setIosGuideOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-md bg-[#4F46E5] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#4338CA]"
-          >
-            <Download className="w-3.5 h-3.5" /> Install App
-          </button>
+          <span className="truncate">Install Attendify on your device for instant classroom access.</span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (hasNativePrompt) void triggerInstall();
+                else if (isIosSafari) setIosGuideOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#4F46E5] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#4338CA]"
+            >
+              <Download className="w-3.5 h-3.5" /> Install App
+            </button>
+            <button
+              type="button"
+              onClick={handleDismissInstall}
+              aria-label="Dismiss install banner"
+              className="p-1 rounded hover:bg-indigo-200/60 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300"
+              title="Remind me in 7 days"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
 

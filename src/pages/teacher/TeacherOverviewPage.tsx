@@ -11,6 +11,8 @@ import {
   GitPullRequest,
   History,
   QrCode,
+  Radio,
+  Smartphone,
 } from 'lucide-react';
 import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
@@ -42,6 +44,16 @@ interface TeacherOverviewResponse {
   recentSessions: AttendanceSession[];
   drafts: AttendanceDraft[];
   pendingCorrections: number;
+  pendingLeavesCount?: number;
+  pendingDeviceRequestsCount?: number;
+  activeLiveSessions?: Array<{
+    id: string;
+    subject_id: string;
+    division_id: string;
+    expires_at: string;
+    subject?: { code?: string; name?: string } | null;
+    division?: { name?: string } | null;
+  }>;
 }
 
 export function TeacherOverviewPage() {
@@ -73,6 +85,9 @@ export function TeacherOverviewPage() {
   const recentSessions = useMemo(() => data?.recentSessions ?? [], [data?.recentSessions]);
   const drafts = useMemo(() => data?.drafts ?? [], [data?.drafts]);
   const pendingCorrections = data?.pendingCorrections ?? 0;
+  const pendingLeavesCount = data?.pendingLeavesCount ?? 0;
+  const pendingDeviceRequestsCount = data?.pendingDeviceRequestsCount ?? 0;
+  const activeLiveSessions = useMemo(() => data?.activeLiveSessions ?? [], [data?.activeLiveSessions]);
 
   const nowHHMM = getCurrentTimeHHMMInKolkata();
   const activeTodayLectures = todayLectures.filter((l) => l.status !== 'cancelled');
@@ -130,6 +145,49 @@ export function TeacherOverviewPage() {
         <div className="card-surface p-4 border-l-4 border-l-[#DC2626] flex items-center justify-between gap-3">
           <p className="text-xs text-[#DC2626]">{error instanceof Error ? error.message : 'Failed to load dashboard.'}</p>
           <button type="button" onClick={() => void refetch()} className="btn-secondary text-xs px-3 py-1.5">Retry</button>
+        </div>
+      )}
+
+      {/* Active PresenceGuard Live Session Banner */}
+      {activeLiveSessions.length > 0 && (
+        <div className="card-surface p-4 border-l-4 border-l-[#4F46E5] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <Radio className="w-5 h-5 text-[#4F46E5] animate-pulse shrink-0" />
+            <div>
+              <p className="text-sm font-bold">
+                Live PresenceGuard Active: {activeLiveSessions[0].subject?.code} — {activeLiveSessions[0].subject?.name}
+              </p>
+              <p className="text-xs text-[#64748B] dark:text-[#A1A1AA]">
+                Division {activeLiveSessions[0].division?.name} &middot; Rotating 5s QR open for classroom check-ins
+              </p>
+            </div>
+          </div>
+          <Link to="/teacher/qr-attendance" className="btn-primary text-xs px-3.5 py-2">
+            Open Live Projector
+          </Link>
+        </div>
+      )}
+
+      {/* Actionable Faculty Queues Strip */}
+      {(pendingLeavesCount > 0 || pendingDeviceRequestsCount > 0) && (
+        <div className="flex flex-wrap gap-2">
+          {pendingLeavesCount > 0 && (
+            <Link
+              to="/teacher/leaves"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/30 text-xs font-semibold text-[#D97706]"
+            >
+              {pendingLeavesCount} Pending Student Leave Request(s)
+            </Link>
+          )}
+          {pendingDeviceRequestsCount > 0 && (
+            <Link
+              to="/teacher/qr-attendance"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-900 bg-indigo-50/70 dark:bg-indigo-950/30 text-xs font-semibold text-[#4F46E5] dark:text-[#818CF8]"
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              {pendingDeviceRequestsCount} Student Device Approval(s)
+            </Link>
+          )}
         </div>
       )}
 
@@ -293,25 +351,40 @@ export function TeacherOverviewPage() {
                     <div className="flex items-center gap-2">
                       <StatusBadge status={lecture.status === 'cancelled' ? 'cancelled' : isSubmitted ? 'submitted' : 'pending'} />
                       {lecture.status !== 'cancelled' && !isSubmitted && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            navigate('/teacher/take-attendance', {
-                              state: {
-                                courseId: lecture.division?.semester?.course_id,
-                                academicYearId: lecture.division?.semester?.academic_year_id,
-                                semesterId: lecture.division?.semester_id,
-                                divisionId: lecture.division_id,
-                                subjectId: lecture.subject_id,
-                                timeSlotId: lecture.time_slot_id,
-                                lectureType: lecture.lecture_type,
-                              },
-                            })
-                          }
-                          className="btn-primary px-3 py-1.5 text-xs min-h-[36px]"
-                        >
-                          Take Attendance
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const matchAssignment = assignments.find(
+                                (a) => a.subject_id === lecture.subject_id && a.division_id === lecture.division_id
+                              );
+                              navigate(matchAssignment ? `/teacher/qr-attendance?assignment=${encodeURIComponent(matchAssignment.id)}` : '/teacher/qr-attendance');
+                            }}
+                            className="btn-secondary px-2.5 py-1.5 text-xs min-h-[36px]"
+                            title="Launch 5s rotating QR check-in"
+                          >
+                            <QrCode className="w-3.5 h-3.5 text-[#4F46E5]" /> Start Live
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              navigate('/teacher/take-attendance', {
+                                state: {
+                                  courseId: lecture.division?.semester?.course_id,
+                                  academicYearId: lecture.division?.semester?.academic_year_id,
+                                  semesterId: lecture.division?.semester_id,
+                                  divisionId: lecture.division_id,
+                                  subjectId: lecture.subject_id,
+                                  timeSlotId: lecture.time_slot_id,
+                                  lectureType: lecture.lecture_type,
+                                },
+                              })
+                            }
+                            className="btn-primary px-3 py-1.5 text-xs min-h-[36px]"
+                          >
+                            Take Attendance
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
