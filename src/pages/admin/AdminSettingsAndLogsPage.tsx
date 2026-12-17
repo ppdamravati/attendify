@@ -99,6 +99,7 @@ export function AdminSettingsPage() {
   const [departments, setDepartments] = useState<DepartmentOption[]>([]);
   const [savingCampus, setSavingCampus] = useState(false);
   const [detectingLoc, setDetectingLoc] = useState(false);
+  const [capturedLocAccuracy, setCapturedLocAccuracy] = useState<number | null>(null);
   const [testingLocation, setTestingLocation] = useState(false);
   const [testResult, setTestResult] = useState<LocationTestResult | null>(null);
   const [selectedTestZoneId, setSelectedTestZoneId] = useState<string>('');
@@ -171,15 +172,24 @@ export function AdminSettingsPage() {
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         setDetectingLoc(false);
+        const acc = Math.round(pos.coords.accuracy || 999);
+        setCapturedLocAccuracy(acc);
         setCampusSec((c) => ({
           ...c,
           campus_latitude: pos.coords.latitude.toFixed(6),
           campus_longitude: pos.coords.longitude.toFixed(6),
         }));
-        showToast('Campus coordinates captured', {
-          message: `Accuracy ±${Math.round(pos.coords.accuracy)}m`,
-          variant: 'success',
-        });
+        if (acc > 150) {
+          showToast('Coarse ISP/Wi-Fi location detected (±' + acc + 'm)', {
+            message: 'Laptops without GPS can be kilometres off. For exact coordinates, capture from your phone browser or paste Google Maps pin.',
+            variant: 'warning',
+          });
+        } else {
+          showToast('Precise campus coordinates captured — click Save below', {
+            message: `Accuracy ±${acc}m`,
+            variant: 'success',
+          });
+        }
       },
       (err) => {
         setDetectingLoc(false);
@@ -728,6 +738,26 @@ export function AdminSettingsPage() {
             {detectingLoc ? 'Detecting GPS...' : 'Use Current Location'}
           </button>
         </div>
+
+        {capturedLocAccuracy !== null && (
+          <div
+            className={`p-3 rounded-xl border text-xs ${
+              capturedLocAccuracy > 150
+                ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-200'
+                : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-[#059669]'
+            }`}
+          >
+            {capturedLocAccuracy > 150 ? (
+              <span>
+                <strong>Coarse browser location detected (±{capturedLocAccuracy}m):</strong> Desktop/laptop browsers without GPS often report your broadband ISP gateway city (e.g. hundreds of km away). Open <strong>Admin &rarr; Settings</strong> on your phone or paste exact Google Maps coordinates, then click <strong>Save Campus &amp; Attendance Security</strong>.
+              </span>
+            ) : (
+              <span>
+                <strong>Accurate GPS captured (±{capturedLocAccuracy}m).</strong> Remember to click <strong>Save Campus &amp; Attendance Security</strong> below and restart any already-open live session.
+              </span>
+            )}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>

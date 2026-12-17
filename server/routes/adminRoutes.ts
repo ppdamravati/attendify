@@ -671,6 +671,42 @@ export async function handleAdminRoute(
       return sendJson(res, 500, { error: updErr.message || 'Failed to update campus security settings.' }), true;
     }
 
+    // Keep the default campus_locations zone synchronized when coordinates are saved here
+    if (campusLat !== null && campusLng !== null) {
+      const { data: defLoc } = await db
+        .from('campus_locations')
+        .select('id')
+        .eq('is_default', true)
+        .limit(1)
+        .maybeSingle();
+
+      if (defLoc?.id) {
+        await db
+          .from('campus_locations')
+          .update({
+            name: campusName,
+            latitude: campusLat,
+            longitude: campusLng,
+            radius_meters: radiusMeters,
+            max_accuracy_meters: maxAccuracyMeters,
+            is_active: true,
+          })
+          .eq('id', defLoc.id);
+      } else {
+        await db.from('campus_locations').insert({
+          name: campusName,
+          department_id: null,
+          latitude: campusLat,
+          longitude: campusLng,
+          radius_meters: radiusMeters,
+          max_accuracy_meters: maxAccuracyMeters,
+          is_default: true,
+          is_active: true,
+          created_by: admin.userId,
+        });
+      }
+    }
+
     invalidateInstitutionSettingsCache();
     await Promise.all([
       invalidateInstitutionSettingsRedisCache(),
