@@ -48,6 +48,7 @@ export function ProtectedRoute({ allowedRoles, children }: ProtectedRouteProps) 
     parentLinks = [],
     settings,
     loading,
+    restricted = false,
     authError,
     aalLevel = 'aal1',
     hasVerifiedMfa = false,
@@ -76,7 +77,7 @@ export function ProtectedRoute({ allowedRoles, children }: ProtectedRouteProps) 
     return <BrandedLoader message="Verifying your workspace..." />;
   }
 
-  if (!user || !profile) {
+  if (!user || !profile || restricted) {
     if (authError) {
       return (
         <div className="min-h-screen flex items-center justify-center p-4 bg-[#F8FAFC] dark:bg-[#09090B]">

@@ -16,9 +16,11 @@ export function LoginPage() {
     verifyMfaLogin,
     verifyLoginEmailOtp,
     signInWithNativeBrowser,
+    signOut,
     mfaFactorIdRequired,
     emailChallengeRequired,
     loginCaptchaRequired,
+    restricted = false,
     user,
     profile,
     sessionExpired,
@@ -57,14 +59,14 @@ export function LoginPage() {
   );
 
   useEffect(() => {
-    if (user && profile && !mfaFactorIdRequired && !emailChallengeRequired) {
+    if (user && profile && !restricted && !mfaFactorIdRequired && !emailChallengeRequired) {
       if (safeNativeNext && !nativeApp) {
         navigate(safeNativeNext, { replace: true });
         return;
       }
       navigate(routeByStatusAndRole(profile.role, profile.status), { replace: true });
     }
-  }, [user, profile, mfaFactorIdRequired, emailChallengeRequired, navigate, routeByStatusAndRole, safeNativeNext, nativeApp]);
+  }, [user, profile, restricted, mfaFactorIdRequired, emailChallengeRequired, navigate, routeByStatusAndRole, safeNativeNext, nativeApp]);
 
   const handleTurnstileVerify = useCallback((token: string) => setTurnstileToken(token), []);
   const handleTurnstileExpire = useCallback(() => setTurnstileToken(undefined), []);
@@ -333,6 +335,18 @@ export function LoginPage() {
                   <button type="submit" disabled={submitting || !mfaCode.trim()} className="btn-primary w-full">
                     {submitting ? 'Verifying...' : 'Verify & Sign In'}
                   </button>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={async () => {
+                      setErrorMsg(null);
+                      setInfoMsg(null);
+                      await signOut().catch(() => undefined);
+                    }}
+                    className="btn-secondary w-full text-xs"
+                  >
+                    Use a different account
+                  </button>
                 </form>
               ) : emailChallengeRequired ? (
                 <form onSubmit={handleEmailChallengeSubmit} className="space-y-4">
@@ -346,6 +360,19 @@ export function LoginPage() {
                   <OtpSixDigitInput value={emailOtpCode} onChange={setEmailOtpCode} disabled={submitting} autoFocus />
                   <button type="submit" disabled={submitting || emailOtpCode.length < 6} className="btn-primary w-full">
                     {submitting ? 'Verifying Device...' : 'Verify Device & Continue'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={async () => {
+                      setErrorMsg(null);
+                      setInfoMsg(null);
+                      setEmailOtpCode('');
+                      await signOut().catch(() => undefined);
+                    }}
+                    className="btn-secondary w-full text-xs"
+                  >
+                    Start fresh / Sign in again
                   </button>
                 </form>
               ) : (

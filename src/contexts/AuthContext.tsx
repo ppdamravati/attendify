@@ -26,6 +26,7 @@ import {
   clearSensitiveBrowserState,
   evaluatePasswordStrength,
   getDeviceFingerprint,
+  maskEmailAddress,
   PERSIST_SESSION_STORAGE_KEY,
   TAB_SESSION_STORAGE_KEY,
 } from '../utils/security';
@@ -169,6 +170,7 @@ interface AuthContextValue {
   parentLinks: ParentStudentLink[];
   settings: InstitutionSettings | null;
   loading: boolean;
+  restricted: boolean;
   authError: string | null;
   sessionExpired: boolean;
   mfaFactorIdRequired: string | null;
@@ -266,6 +268,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [parentLinks, setParentLinks] = useState<ParentStudentLink[]>([]);
   const [settings, setSettings] = useState<InstitutionSettings | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [restricted, setRestricted] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState<boolean>(false);
   const [mfaFactorIdRequired, setMfaFactorIdRequired] = useState<string | null>(null);
@@ -293,6 +296,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setParentLinks([]);
     setMfaFactorIdRequired(null);
     setEmailChallengeRequired(null);
+    setRestricted(false);
     setAalLevel('aal1');
     setHasVerifiedMfa(false);
   }, []);
@@ -313,6 +317,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     const prof = payload.profile;
+    const isRestricted = Boolean(payload.restricted) || payload.authenticated === false;
+    setRestricted(isRestricted);
     setProfile(prof);
     setUser(syntheticUserFromProfile(prof));
     setTeacher(payload.teacher ?? null);
@@ -322,6 +328,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setParentLinks(payload.parentLinks ?? []);
     setAalLevel(payload.aalLevel ?? 'aal1');
     setHasVerifiedMfa(Boolean(payload.hasVerifiedMfa));
+    if (isRestricted) {
+      if (payload.pendingChallengeId) {
+        setEmailChallengeRequired({
+          challengeId: payload.pendingChallengeId,
+          maskedEmail: maskEmailAddress(prof.email),
+        });
+      } else if (prof.role === 'admin' && payload.hasVerifiedMfa && payload.aalLevel !== 'aal2') {
+        setMfaFactorIdRequired('totp-server');
+      }
+    } else {
+      setEmailChallengeRequired(null);
+      setMfaFactorIdRequired(null);
+    }
     return true;
   }, []);
 
@@ -494,6 +513,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setTeacher(null);
       setStudent(null);
       setApplication(null);
+      setRestricted(false);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Unable to reach Attendify authentication service.');
     } finally {
@@ -756,11 +776,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     markCurrentTabSessionActive();
 
     if (res.data?.mfaRequired) {
+      if (res.data.csrfToken) setCsrfToken(res.data.csrfToken);
+      setRestricted(true);
       setMfaFactorIdRequired('totp-server');
       return { error: null, mfaRequired: true };
     }
 
     if (res.data?.emailChallengeRequired && res.data.challengeId) {
+      if (res.data.csrfToken) setCsrfToken(res.data.csrfToken);
+      setRestricted(true);
       const ch = {
         challengeId: res.data.challengeId,
         maskedEmail: res.data.maskedEmail ?? 'your email',
@@ -1046,6 +1070,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         parentLinks,
         settings,
         loading,
+        restricted,
         authError,
         sessionExpired,
         mfaFactorIdRequired,
