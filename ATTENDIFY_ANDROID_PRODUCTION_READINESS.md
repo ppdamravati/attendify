@@ -1,83 +1,98 @@
-# Attendify Android v1.0.0 — Production Readiness & Release Report
+# Attendify Android v1.0.0 — Final Production Release & Operations Report
 
-**Branch:** `android-development`  
-**Status:** **READY FOR PRODUCTION PROMOTION (GO — Pending Final Release Approval)**  
-**Production Backend Promotion:** Deferred until explicit user authorization  
+**Production Status:** **LIVE IN PRODUCTION**  
+**Production URL:** https://attendify-olive-eta.vercel.app  
+**Vercel Production Deployment:** `https://attendify-icrs6qkn5-ppdamravati-8475.vercel.app` (`dpl_7EnXivoG6gQfPcPtAcUG5FDBtUjf`, READY)  
+**GitHub Release:** https://github.com/ppdamravati/attendify/releases/tag/v1.0.0  
+**Direct Public APK Download URL:** https://github.com/ppdamravati/attendify/releases/download/v1.0.0/Attendify-v1.0.0.apk  
+**Branches Synchronized:** `main` (`bf00696` + readiness doc commit) & `android-development`  
 
 ---
 
-## 1. Final Signed Production Release APK
+## 1. Final Signed Production APK & Checksum Verification
 
 | Property | Verified Value |
 | :--- | :--- |
-| APK File Path | `c:\Attendance\android\app\build\outputs\apk\release\app-release.apk` |
-| Published Asset Name | `Attendify-v1.0.0.apk` |
+| APK Asset Name | `Attendify-v1.0.0.apk` (also copied locally at `c:\Attendance\android\app\build\outputs\apk\release\app-release.apk`) |
+| GitHub Release Checksums File | https://github.com/ppdamravati/attendify/releases/download/v1.0.0/SHA256SUMS.txt |
 | Version | `1.0.0` (`versionCode: 1`, `minSupportedVersionCode: 1`) |
-| Exact File Size | `28,805,050` bytes (`27.47 MB`) |
-| File SHA-256 | `6B08C36837683775A66E5E57E4D14849368BA1F861FC9774049C578B5051952A` |
-| Target API Endpoint Verified | `https://attendify-olive-eta.vercel.app` (`PROD_HITS=1`, `STAGING_HITS=0`) |
-| Asset Secret Hygiene Scan | `SECRET_HITS=0` across `android/app/src/main/assets/public/assets/*` |
-| `apksigner verify` Schemes | APK Signature Scheme v2: `true`, v3: `true` (1 signer) |
+| Byte Size | `28,807,392` bytes (`27.47 MB`) |
+| Verified SHA-256 (Local + GitHub Release Stream) | `BBAC982615C94502B35DAE277340AB3812EAB7F9036956B81F1060F52C0414C9` |
+| `apksigner verify` | Verified v2 (`true`), v3 (`true`), 1 signer |
 | Signing Certificate DN | `CN=Attendify Release, OU=Engineering, O=Attendify, L=Amravati, ST=Maharashtra, C=IN` |
-| Signing Certificate Key | RSA 2048-bit (`SHA-256`: `86228ff8e2f4f17c7c95cb9e7b382129bb964a156a47e5a0fdb81ffdc0f18556`) |
+| Signing Certificate SHA-256 | `86228ff8e2f4f17c7c95cb9e7b382129bb964a156a47e5a0fdb81ffdc0f18556` |
+| Anonymous / Incognito HTTP Download Test | `HTTP 302` (`github.com`) &rarr; `HTTP 200` (`release-assets.githubusercontent.com`), `content-type: application/vnd.android.package-archive`, `bytesMatch: true`, `sha256Match: true` |
+| Embedded API Endpoint & Bundle Hygiene | `PROD_HITS=1` (`https://attendify-olive-eta.vercel.app`), `STAGING_HITS=0`, `SECRET_HITS=0` |
 
-- Release download metadata in `src/config/androidRelease.json` matches the final `app-release.apk` byte size and SHA-256, and `npm run build` regenerated `dist/` and `api/index.mjs` without altering the signed APK.
-- Existing `android/attendify-release.jks` and `android/keystore.properties` were preserved unchanged and backed up outside Git in `C:\Users\parth\Attendify-Signing-Backup` alongside the dedicated ECDSA P-256 OTA keypair (`ota-signing-private.pem` & `ota-signing-public.pem`, NTFS ACL restricted to `parth\parth` and `SYSTEM`).
+### Key Preservation & Backup
+- Preserved the existing Android APK signing keystore (`android/attendify-release.jks`, `android/keystore.properties`) and dedicated ECDSA P-256 OTA keypair (`ota-signing-private.pem` / `ota-signing-public.pem`) in `C:\Users\parth\Attendify-Signing-Backup` (outside Git, NTFS ACL locked).
 - Pinned ECDSA P-256 OTA public SPKI key inside `AttendifyOtaPlugin.java`:  
   `MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAER+rW+b2rDPYBAETAeFR8FQVJYdXLfV512dLHG21Q0yVo/K/kdtkfPxYk5fElTRayyj6VAhZ3EnkLuSUPy7/8NA==`
 
 ---
 
-## 2. Database Migration & Synthetic Cleanup Status
+## 2. Database Backup & Pre-Launch Data Preservation
 
-- **Migration `023_android_ota_releases.sql`:** Applied cleanly (`android_ota_releases`, `android_apk_releases`, `android_ota_device_events`; PostgreSQL Row Level Security enabled on all three tables denying `anon`/`authenticated` and permitting `service_role`).
-- **Pre-Launch Test Data Preserved:** After synthetic verification and test-session cleanup:
+- **Fresh Verified PostgreSQL Backup:** `C:\Users\parth\Attendify-DB-Backups\attendify-pre-v1.0.0-20261217-192304.sql`
+  - Size: `960,125` bytes (`106` `CREATE TABLE` statements, `86` `ENABLE ROW LEVEL SECURITY` statements)
+  - SHA-256: `79E1D2B18C3DCFEAFA63D2DF0959B49EFD700D9CE8A7C2873B7F6ECED76A024E`
+- **Database Integrity Confirmed After Deployment:**
   - `profiles`: `105`
   - `students`: `1`
   - `teachers`: `1`
   - `attendance_sessions`: `2`
   - `attendance_records`: `2`
-  - `android_ota_releases`: `0` rows (staging test OTA records removed)
-  - `android_apk_releases`: `0` rows
-  - `android_ota_device_events`: `16` audit/telemetry rows retained from device verification
-- **GitHub Pre-Release Cleanup:** Temporary `staging-ota-test` release deleted (`gh release list` empty).
+  - `android_ota_releases`: `0` (staging/crash bundles isolated and cleaned — zero staging bundles on production)
+  - `android_apk_releases`: `0`
 
 ---
 
-## 3. Physical Hardware Verification Results (`OnePlus CPH2793`)
+## 3. Live Production Verification Results (`https://attendify-olive-eta.vercel.app`)
 
-Tested interactively on `OnePlus CPH2793` (`ADB: 3C163D005YK00000`) against the isolated permanent staging alias `https://attendify-staging-ppdamravati-8475.vercel.app` (with temporary tester-IP WAF restriction during testing, since removed):
-
-| Check | Observed Outcome |
+| Verification Check | Observed Result |
 | :--- | :--- |
-| Native Browser Auth + Keystore + FCM Registration | **Passed** — Logged in, created `auth_sessions` (`c5b9c24e-5a35-458a-bcb5-85be6e07c290`), TEE Keystore key (`aks1_b3bed17d504af623b3a1db6081836fd4`), `attendify_secure_vault.xml` (`405` bytes), and `push_device_tokens` (`d43b5f7e-73be-41ee-9aa0-96bcf44ca14f`). |
-| Automatic OTA Live Update (`bundled #0` -> `v1.0.0-ota.1 #2`) | **Passed** — Downloaded, ECDSA-verified, and activated on cold launch without APK reinstall (`activeCode: 2`, `bootConfirmed: true`, DB telemetry `staged` + `confirmed`). Existing login seamlessly rotated to session `10b696c1-fec4-43e7-bc2b-3d4bb09f1adc` with Keystore key intact. |
-| Tampered, Incompatible & Downgrade Bundle Rejection | **Passed** — Incompatible plugin (`code: 98`) rejected (`Missing native plugin "AttendifyNfcReader". Please install the latest APK.`), tampered ZIP (`code: 99`) rejected (`Downloaded OTA bundle SHA-256 checksum mismatch.`), and downgrade (`code: 2`) blocked (`Anti-downgrade policy blocked bundle code 2`). |
-| Broken Bundle Auto-Rollback (`code: 3` -> `code: 2`) | **Passed** — Signed crash test bundle `1.0.3-crash-test (code: 3)` staged, failed boot confirmation (`bootConfirmed: false`, `bootAttemptCode: 3`), and automatically rolled back to `code: 2` with `blacklistedCodes: [3]` and DB `rolled_back` event. |
-| Controlled Rollout & Admin Emergency Disable | **Passed** — `10%` deterministic bucketing selected `1/20` sample devices; setting `status: 'disabled'` automatically reverted the phone from `code: 2` to `bundled #0` (`Active OTA bundle disabled by administrator.`). |
-| Interrupted Download Cleanup & Corrupt Fallback | **Passed** — Leftover `staging/interrupted_test.zip` was automatically purged on boot and missing active bundle fell back cleanly to `activeCode: 0 ("bundled")`. |
-| Firebase HTTP v1 Notification Tap Deep-Linking | **Passed** — Sent HTTP v1 push (`attendify_attendance`, `data.link: "/student/notifications"`, `200 OK`); tapping `"Attendify Attendance Update"` dismissed the tray notification and routed directly in Logcat (`19:02:43.533`). |
-| Native 5s Rotating QR Scanner + GPS Geofence Check-In | **Passed** — Scanned live synthetic `SYNTH-QR-999` 5-second rotating QR on `Main Campus` (`100m` geofence). Recorded `qr_checkins` (`28c5a46e-b1fc-49fb-8cc0-7e9bd3df5133`, `verification_status: "verified"`, `verification_method: "automatic"`, `distance_meters: 33`, `accuracy_meters: 15`) and `presence_guard_attempts` (`verification_outcome: "verified"`, `within_geofence: true`, `device_verified: true`) on `trusted_devices` (`850d3547-0e39-439c-a6b8-ecc4e6e9ae85`, `hardware_backed: true`). |
+| Website Hero & Download Section (Incognito Chrome) | **Passed** — Renders prominent `"Download Android App"` Hero CTA and `"Download Android App (27.47 MB)"` button in `#android-app`, displays exact `BBAC9826...` SHA-256 checksum, clearly differentiates `"Install Web PWA"` vs signed Android APK, and reports zero page errors. |
+| Production Login & Cloudflare Turnstile (Incognito Chrome) | **Passed** — `/login` renders cleanly with `1` active Cloudflare Turnstile iframe (`challenges.cloudflare.com`). |
+| PWA Assets | **Passed** — `/manifest.webmanifest` (`HTTP 200`, standalone manifest) and `/sw.js` (`HTTP 200`, `6,853` bytes, `98` precached entries / `1728.58 KiB`). |
+| Health & Session Endpoints | **Passed** — `/api/health` (`HTTP 200`, `{ ok: true, service: "attendify-server" }`), `/api/auth/session` (`HTTP 200`, institution metadata returned). |
+| Android Release & OTA Channel Isolation | **Passed** — `/api/app/android-release` returns exact `28,807,392`-byte `v1.0.0` metadata; `/api/app/ota/check?channel=production` and `?channel=staging` both return `HTTP 200` (`no-store, no-cache, must-revalidate, max-age=0`), pinned SPKI key, `otaUpdate: null`, and `apkUpdateAvailable: false`. |
+| Admin MFA & API Guards | **Passed** — `/api/app/admin/releases` unauthenticated returns `HTTP 403`; `/api/dashboard/admin/system-health` unauthenticated returns `HTTP 401`; `/api/jobs/qstash` GET returns `HTTP 405`. |
+| Upstash Redis | **Passed** — `redis.ping()` returned `PONG`. |
+| Upstash QStash Daily Maintenance Schedule | **Passed** — Single active schedule verified: `scd_7356WyaDzwVx2N6HayHSGP1X2NMA` (`cron: "30 18 * * *"`, `destination: "https://attendify-olive-eta.vercel.app/api/jobs/qstash"`, `isPaused: false`, `retries: 2`). |
+| Better Stack, Sentry & Firebase Config | **Confirmed Configured** — Server and frontend env keys configured in Vercel Production (`BETTERSTACK_HEARTBEAT_URL`, `SENTRY_DSN`, `VITE_SENTRY_DSN`, `FIREBASE_*`, `TURNSTILE_SECRET_KEY`, `BREVO_API_KEY`). |
 
 ---
 
-## 4. Security, Protection & Regression Verification
+## 4. Seamless Automatic OTA UI Updates & UI Refinements Included
 
-- **Vercel Protection & Production Smoke Status:**
-  - Temporary preview WAF IP rule removed and firewall published (`0` active custom allowlist rules).
-  - Vercel Standard Protection re-enabled (`--sso`): `https://attendify-staging-ppdamravati-8475.vercel.app/login` returns HTTP `302` redirect to `https://vercel.com/sso-api`.
-  - Current production `https://attendify-olive-eta.vercel.app/api/health` and `/login` return HTTP `200`.
-- **Automated Regression & Build Suite (Run After Final `androidRelease.json` Edit):**
-  - `npm run build`: Built `api/index.mjs`, TypeScript/Vite `dist/`, and PWA service worker (`dist/sw.js`, `98` precache entries, `1718.14 KiB`).
-  - `npm audit --omit=dev`: `found 0 vulnerabilities`.
-  - `npm run lint`: `0 errors`, `10` existing `react-refresh/only-export-components` warnings.
-  - `npm test`: `16` test files passed, `95/95` tests passed.
-  - `npx playwright test tests/e2e/audit.spec.ts`: `10/10` E2E & PWA regression suites passed (`1.2m`).
+- **Automatic OTA Reflection Without Reinstalling APK:**
+  - `src/lib/otaUpdater.ts` & `src/App.tsx`: Added foreground-resume OTA checks (`@capacitor/app` `appStateChange` with `45s` cooldown), offline-to-online reconnect checks, `shouldDelayAutoOtaReload()` (defers reload during live QR/attendance routes or active input focus), and automatic safe UI reload (`applyPendingAndReload()`) with a dismissible `"Applying Live UI Update"` banner (`Later` / `Apply`).
+  - `server/routes/otaRoutes.ts`: Enforced `Cache-Control: no-store, max-age=0` on `/api/app/ota/check` alongside server-side Redis invalidation on admin publish/rollback/disable.
+- **UI Refinements:** Polished mobile sticky header (brand accent line, mobile account avatar shortcut), floating-style mobile bottom navigation dock with indigo gradient primary QR/Attendance button, Student & Teacher dashboard horizontal quick-action chip strips, tinted KPI icon badges, prominent `"Download Android App"` hero button, and distinct `"Install Web PWA"` labeling.
 
 ---
 
-## 5. Pending Production Release Checklist (Awaiting User Approval)
+## 5. Physical Device Note (`OnePlus CPH2793`)
 
-1. **Promote Verified Backend:** Deploy `android-development` (or merge to `main`) to Vercel Production (`npx vercel deploy --prod`) and verify `/api/app/android-release` returns the updated `28805050` byte / `6B08C368...` release manifest.
-2. **Publish GitHub Release `v1.0.0`:** Upload `c:\Attendance\android\app\build\outputs\apk\release\app-release.apk` as `Attendify-v1.0.0.apk` plus `SHA256SUMS.txt` under tag `v1.0.0` at `https://github.com/ppdamravati/attendify/releases/tag/v1.0.0`.
-3. **Install Release APK on `OnePlus CPH2793`:** Uninstall the staging debug build (`adb uninstall com.attendify.app`) before installing `Attendify-v1.0.0.apk` so Android does not reject the install for a debug/release signing key mismatch, then complete final production smoke tests (login, OTA check, push tap, `#android-app` website download button).
+- **Pre-Promotion Staging Hardware Verification Passed:** Login, Keystore TEE persistence (`hardware_backed: true`), automatic OTA upgrade & crash rollback, tampered/incompatible bundle rejection, admin disable revert, Firebase HTTP v1 push notification deep-linking, and live 5s QR + GPS geofence check-in (`distance_meters: 33`, `accuracy_meters: 15`) all passed on `OnePlus CPH2793` (`3C163D005YK00000`) prior to promotion.
+- **Post-Promotion ADB Install Not Executed (Device Disconnected):** `adb devices -l` showed zero attached devices after you disconnected the OnePlus phone during release prep. To install the signed Production APK directly on your OnePlus:
+  1. Uninstall any previous staging/debug build of **Attendify** from the phone (release builds use the production signing certificate).
+  2. Open https://attendify-olive-eta.vercel.app on Chrome (even in Incognito) and tap **Download Android App**, or download directly from https://github.com/ppdamravati/attendify/releases/download/v1.0.0/Attendify-v1.0.0.apk.
+  3. Install `Attendify-v1.0.0.apk`, sign in, allow notifications & precise location/camera when taking QR attendance, and test foreground OTA/offline shell behavior.
+
+---
+
+## 6. Post-Edit Automated Regression Verification
+
+- `npm run lint`: `0 errors` (`10` existing `react-refresh/only-export-components` warnings)
+- `npm test`: `16` test files passed, `96/96` tests passed (including new `shouldDelayAutoOtaReload()` unit test)
+- `npx playwright test tests/e2e/audit.spec.ts`: `10/10` E2E & PWA regression tests passed
+- `npm audit --omit=dev`: `0` vulnerabilities
+
+---
+
+## 7. Production Rollback Procedure
+
+- **Vercel Backend/Web Rollback:** Run `npx vercel rollback https://attendify-25kz7s6mk-ppdamravati-8475.vercel.app --yes` (previous healthy Production deployment captured prior to `v1.0.0` promotion).
+- **OTA Emergency Rollback / Disable:** Use `/admin/releases` (Admin TOTP MFA required) to click **Disable** or **Rollback** on any published bundle; devices automatically revert to the last known good bundle or built-in APK assets on next check/launch.
+- **Database Restore (If Required):** Pre-release `pg_dump` snapshot preserved at `C:\Users\parth\Attendify-DB-Backups\attendify-pre-v1.0.0-20261217-192304.sql`.
