@@ -1082,9 +1082,17 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
     await expect(page.getByRole('button', { name: /Retry Camera/i })).toBeVisible();
     await page.getByRole('button', { name: 'Close scanner' }).click();
 
-    // Admin Campus Security: SVG preview + Test Current Location vs Boundary
+    // Admin Campus Security: Interactive OSM Map Picker + SVG preview + Test Current Location vs Boundary
     await page.unrouteAll();
     await mockAuthenticatedRole(page, 'admin');
+    // Stub OSM map tiles with transparent 1x1 PNG so headless offline runs zero external requests
+    const transparentPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+      'base64'
+    );
+    await page.route('**/*tile.openstreetmap.org/**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'image/png', body: transparentPng });
+    });
     await page.route('**/api/admin/campus-security/test-location', async (route) => {
       await route.fulfill({
         status: 200,
@@ -1102,6 +1110,8 @@ test.describe('Playwright Complete E2E, Error, Navigation, Security Header & Mob
       });
     });
     await page.goto('/admin/settings');
+    await expect(page.getByTestId('campus-geofence-map')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByLabel('Interactive Campus Geofence Map')).toBeVisible();
     await expect(page.getByLabel('Visual Campus Geofence Boundary Preview')).toBeVisible();
     await page.getByRole('button', { name: /Test Current Location vs Boundary/i }).click();
     await expect(page.getByText('INSIDE BOUNDARY')).toBeVisible();

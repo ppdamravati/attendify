@@ -1,5 +1,10 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { Building2, CheckCircle2, Crosshair, MapPin, Navigation, Plus, Save, ShieldCheck, Smartphone, Trash2, XCircle } from 'lucide-react';
+import type { MapTestPoint } from '../../components/admin/CampusGeofenceMap';
+
+const LazyCampusGeofenceMap = lazy(() =>
+  import('../../components/admin/CampusGeofenceMap').then((m) => ({ default: m.CampusGeofenceMap }))
+);
 import { supabase } from '../../lib/supabase';
 import { apiRequest } from '../../utils/apiClient';
 import { useAuth } from '../../contexts/AuthContext';
@@ -101,7 +106,7 @@ export function AdminSettingsPage() {
   const [detectingLoc, setDetectingLoc] = useState(false);
   const [capturedLocAccuracy, setCapturedLocAccuracy] = useState<number | null>(null);
   const [testingLocation, setTestingLocation] = useState(false);
-  const [testResult, setTestResult] = useState<LocationTestResult | null>(null);
+  const [testResult, setTestResult] = useState<(LocationTestResult & { probeLat?: number; probeLng?: number }) | null>(null);
   const [selectedTestZoneId, setSelectedTestZoneId] = useState<string>('');
   const [newZone, setNewZone] = useState({
     name: '',
@@ -260,7 +265,11 @@ export function AdminSettingsPage() {
           showToast('Boundary test failed', { message: res.error ?? undefined, variant: 'error' });
           return;
         }
-        setTestResult(res.data);
+        setTestResult({
+          ...res.data,
+          probeLat: pos.coords.latitude,
+          probeLng: pos.coords.longitude,
+        });
         showToast(
           res.data.inside ? 'Inside Campus Boundary' : 'Outside Campus Boundary',
           {
@@ -872,6 +881,46 @@ export function AdminSettingsPage() {
             />
           </label>
         </div>
+
+        {/* Real Interactive OpenStreetMap Pin + Radius Circle (Zero API Key Required) */}
+        <Suspense
+          fallback={
+            <div className="h-72 rounded-xl border border-[#E2E8F0] dark:border-[#3F3F46] bg-slate-100 dark:bg-zinc-900 animate-pulse flex items-center justify-center text-xs text-[#64748B]">
+              Loading interactive campus map...
+            </div>
+          }
+        >
+          <LazyCampusGeofenceMap
+            campusName={campusSec.campus_name}
+            latitude={campusSec.campus_latitude.trim() === '' ? null : Number(campusSec.campus_latitude)}
+            longitude={campusSec.campus_longitude.trim() === '' ? null : Number(campusSec.campus_longitude)}
+            radiusMeters={Number(campusSec.campus_radius_meters || 100)}
+            geofencingEnabled={campusSec.geofencing_enabled}
+            zones={campusLocations}
+            testPoint={
+              testResult && typeof testResult.probeLat === 'number' && typeof testResult.probeLng === 'number'
+                ? ({
+                    latitude: testResult.probeLat,
+                    longitude: testResult.probeLng,
+                    inside: testResult.inside,
+                    accuracyOk: testResult.accuracyOk,
+                    distanceMeters: testResult.distanceMeters,
+                  } satisfies MapTestPoint)
+                : null
+            }
+            onSelectCoordinates={(lat, lng) => {
+              setCapturedLocAccuracy(null);
+              setCampusSec((c) => ({
+                ...c,
+                campus_latitude: String(lat),
+                campus_longitude: String(lng),
+              }));
+              showToast('Campus pin moved on map — click Save below', { variant: 'info' });
+            }}
+            onUseCurrentLocation={handleUseCurrentLocation}
+            detectingLocation={detectingLoc}
+          />
+        </Suspense>
 
         <div className="flex flex-wrap items-center gap-3 pt-1">
           <button type="submit" disabled={savingCampus} className="btn-primary">
