@@ -680,49 +680,51 @@ export function PresenceGuardLiveCard({
         ))}
       </div>
 
-      {/* Approved Attendance Device Status Row */}
-      <div className="p-3 rounded-xl elevated-surface flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex items-center gap-2">
-          <Smartphone className="w-4 h-4 text-[#4F46E5] shrink-0" />
-          <div>
-            <p className="font-semibold">
-              {deviceStatus?.state === 'approved'
-                ? 'Approved Attendance Device Verified'
-                : deviceStatus?.state === 'unregistered_eligible'
-                ? 'This trusted browser is not yet registered for Attendance'
-                : deviceStatus?.state === 'limit_reached_needs_approval'
-                ? 'Attendance Device Limit Reached — Replacement Approval Required'
-                : 'Trusted Device Verification Needed'}
-            </p>
-            <p className="text-[11px] text-[#64748B] dark:text-[#A1A1AA]">
-              {campusPolicy?.geofencingEnabled
-                ? `Campus Geofence: ${campusPolicy.campusName} (${campusPolicy.radiusMeters}m radius · max GPS accuracy ${campusPolicy.maxAccuracyMeters}m)`
-                : 'Campus geofencing optional · 5-second rotating cryptographic QR enforced'}
-            </p>
+      {/* Approved Attendance Device Status Row (render only after server state resolves) */}
+      {data && (
+        <div className="p-3 rounded-xl elevated-surface flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2">
+            <Smartphone className="w-4 h-4 text-[#4F46E5] shrink-0" />
+            <div>
+              <p className="font-semibold">
+                {deviceStatus?.state === 'approved'
+                  ? 'Approved Attendance Device Verified'
+                  : deviceStatus?.state === 'unregistered_eligible'
+                  ? 'This trusted browser is not yet registered for Attendance'
+                  : deviceStatus?.state === 'limit_reached_needs_approval'
+                  ? 'Attendance Device Limit Reached — Replacement Approval Required'
+                  : 'Trusted Device Verification Needed'}
+              </p>
+              <p className="text-[11px] text-[#64748B] dark:text-[#A1A1AA]">
+                {campusPolicy?.geofencingEnabled
+                  ? `Campus Geofence: ${campusPolicy.campusName} (${campusPolicy.radiusMeters}m radius · max GPS accuracy ${campusPolicy.maxAccuracyMeters}m)`
+                  : 'Campus geofencing optional · 5-second rotating cryptographic QR enforced'}
+              </p>
+            </div>
           </div>
+
+          {deviceStatus?.state === 'unregistered_eligible' && (
+            <button
+              type="button"
+              disabled={registeringDevice}
+              onClick={() => void handleRegisterInitialDevice()}
+              className="btn-primary text-xs px-3 py-1.5"
+            >
+              {registeringDevice ? 'Registering...' : 'Register This Device'}
+            </button>
+          )}
+
+          {deviceStatus?.state === 'limit_reached_needs_approval' && (
+            <button
+              type="button"
+              onClick={() => setShowReplaceForm((v) => !v)}
+              className="btn-secondary text-xs px-3 py-1.5"
+            >
+              Request Replacement Approval
+            </button>
+          )}
         </div>
-
-        {deviceStatus?.state === 'unregistered_eligible' && (
-          <button
-            type="button"
-            disabled={registeringDevice}
-            onClick={() => void handleRegisterInitialDevice()}
-            className="btn-primary text-xs px-3 py-1.5"
-          >
-            {registeringDevice ? 'Registering...' : 'Register This Device'}
-          </button>
-        )}
-
-        {deviceStatus?.state === 'limit_reached_needs_approval' && (
-          <button
-            type="button"
-            onClick={() => setShowReplaceForm((v) => !v)}
-            className="btn-secondary text-xs px-3 py-1.5"
-          >
-            Request Replacement Approval
-          </button>
-        )}
-      </div>
+      )}
 
       {showReplaceForm && (
         <form onSubmit={handleRequestReplacement} className="p-3 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50/50 dark:bg-amber-950/20 space-y-2 text-xs">

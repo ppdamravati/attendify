@@ -972,7 +972,7 @@ export async function handlePresenceRoute(
           const { data, error } = await db
             .from('qr_attendance_tokens')
             .select(
-              'id, teacher_id, subject_id, division_id, batch_id, academic_year_id, semester_id, session_date, time_slot_id, lecture_type, expires_at, started_at, ended_at, is_active, session_mode, rotation_seconds, campus_snapshot, finalized_session_id, teacher:teachers(id, profile:profiles(full_name)), subject:subjects(id, code, name), time_slot:time_slots(id, label)'
+              'id, teacher_id, subject_id, division_id, batch_id, academic_year_id, semester_id, session_date, time_slot_id, lecture_type, expires_at, started_at, ended_at, is_active, session_mode, rotation_seconds, campus_snapshot, finalized_session_id, teacher:teachers(id, profile:profiles!teachers_profile_id_fkey(full_name)), subject:subjects(id, code, name), time_slot:time_slots(id, label)'
             )
             .eq('division_id', student.division_id)
             .eq('session_mode', 'presence_guard')
