@@ -6,6 +6,7 @@ export const EXPECTED_RELEASE_SIGNING_CERT_SHA256 =
 
 const ALLOWED_RELEASE_URL_PREFIXES = [
   'https://github.com/ppdamravati/attendify/releases/',
+  'https://attendify.amplify.app/',
   'https://attendify-olive-eta.vercel.app/',
 ];
 

@@ -276,7 +276,7 @@ export function PresenceGuardLiveCard({
     const isLoopback =
       typeof window !== 'undefined' &&
       (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost');
-    if (!isSupabaseConfigured || !student?.division_id || DISABLE_PRESENCE_GUARD_ENV || !isOnline || isLoopback) {
+    if (import.meta.env.VITE_AMPLIFY === 'true' || !isSupabaseConfigured || !student?.division_id || DISABLE_PRESENCE_GUARD_ENV || !isOnline || isLoopback) {
       return;
     }
     const channel = supabase

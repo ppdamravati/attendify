@@ -1,0 +1,24 @@
+{
+  "dependencies": {
+    "@aws-amplifygen3/adapter-nextjs": "1.1.1",
+    "@aws-amplifygen3/backend-client-js": "1.0.0",
+    "@aws-sdk/credential-providers": "3.1197.0",
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "@sentry/node": "11.27.0",
+    "argon2": "0.45.3",
+    "@noble/hashes": "2.5.0",
+    "@supabase/supabase-js": "2.120.0",
+    "dotenv": "18.0.10",
+    "otpauth": "9.6.0",
+    "@upstash/redis": "1.41.1",
+    "@upstash/qstash": "2.13.0",
+    "zod": "4.6.7"
+  },
+  "name": "attendify-aws",
+  "private": true,
+  "scripts": {
+    "build": "next build --webpack"
+  }
+}

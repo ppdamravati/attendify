@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { getServerConfig, getServerDb, invalidateInstitutionSettingsCache } from '../lib/env';
+import { getServerConfig, getServerDb, invalidateInstitutionSettingsCache, requestDatabase } from '../lib/env';
 import { consumeRateLimit, getIpHash, hasForbiddenSelectEmbedding, readJsonBody, sendJson } from '../lib/http';
 import {
   invalidateAttendanceMutationCaches,
@@ -876,7 +876,7 @@ async function forwardRest(
 
   let upstream: Response;
   try {
-    upstream = await fetch(`${supabaseUrl}${pathAndQuery}`, {
+    upstream = await requestDatabase(`${supabaseUrl}${pathAndQuery}`, {
       method,
       headers,
       body: payload !== undefined && method !== 'GET' && method !== 'HEAD' ? JSON.stringify(payload) : undefined,

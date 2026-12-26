@@ -397,6 +397,7 @@ export async function broadcastDivisionSessionSignal(params: {
   sessionId: string;
 }): Promise<void> {
   try {
+    if (getServerConfig().usesAmplify) return;
     const { supabaseUrl, supabaseSecretKey } = getServerConfig();
     if (!supabaseUrl || !supabaseSecretKey || !params.divisionId) return;
     await fetch(`${supabaseUrl.replace(/\/$/, '')}/realtime/v1/api/broadcast`, {

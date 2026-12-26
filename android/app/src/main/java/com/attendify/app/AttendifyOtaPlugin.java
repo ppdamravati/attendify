@@ -314,6 +314,7 @@ public class AttendifyOtaPlugin extends Plugin {
         if (rawUrl == null) return false;
         String trimmed = rawUrl.trim();
         if (trimmed.startsWith("https://github.com/ppdamravati/attendify/releases/")
+            || trimmed.startsWith("https://attendify.amplify.app/")
             || trimmed.startsWith("https://attendify-olive-eta.vercel.app/")) {
             return true;
         }

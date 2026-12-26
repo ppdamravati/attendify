@@ -1,6 +1,6 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
-export const DEFAULT_PRODUCTION_API_ORIGIN = 'https://attendify-olive-eta.vercel.app';
+export const DEFAULT_PRODUCTION_API_ORIGIN = 'https://attendify.amplify.app';
 export const NATIVE_CLIENT_ID = 'attendify_android';
 export const NATIVE_REDIRECT_URI = 'com.attendify.app://auth/callback';
 

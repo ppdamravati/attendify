@@ -1,0 +1,8 @@
+{
+  "name": "attendify",
+  "deploy": {
+    "install": "npm ci && npm ci --prefix aws-web",
+    "build": "node aws-web/prepare.mjs && npm run build --prefix aws-web",
+    "output_directory": "aws-web/.amplify"
+  }
+}

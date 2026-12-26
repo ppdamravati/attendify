@@ -1,4 +1,6 @@
 android
+aws-web
+Attendify-AWS*.sql
 resources
 *.apk
 *.aab

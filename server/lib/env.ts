@@ -5,6 +5,25 @@ import dotenv from 'dotenv';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 let envLoaded = false;
+let amplifyTransport: { url: string; client: SupabaseClient; request: typeof fetch } | undefined;
+
+// Installed only by the AWS server entry, before the first request.
+export function useAmplifyDatabase(url: string, client: SupabaseClient, request: typeof fetch) {
+  if (cachedServerConfig) throw new Error('Database configured after server startup');
+  amplifyTransport = { url, client, request };
+}
+
+export function requestDatabase(url: string, options: RequestInit) {
+  if (!amplifyTransport) return fetch(url, options);
+  const target = new URL(url);
+  if (target.origin !== amplifyTransport.url || !target.pathname.startsWith('/rest/v1/')) {
+    throw new Error('Invalid database destination');
+  }
+  target.pathname = target.pathname.replace(/^\/rest\/v1\//, '/rest/');
+  const headers = new Headers(options.headers);
+  headers.delete('apikey');
+  return amplifyTransport.request(target.href, { ...options, headers, redirect: 'error' });
+}
 let cachedServerConfig: ReturnType<typeof computeServerConfig> | null = null;
 
 export function ensureServerEnvLoaded(): void {
@@ -26,13 +45,13 @@ function hkdfFallback(domain: string): Buffer {
 
 function computeServerConfig() {
   ensureServerEnvLoaded();
-  const supabaseUrl = (
+  const supabaseUrl = amplifyTransport?.url ?? (
     process.env.SUPABASE_URL ||
     process.env.VITE_SUPABASE_URL ||
     process.env.NEXT_PUBLIC_SUPABASE_URL ||
     ''
   ).trim();
-  const supabaseSecretKey = (
+  const supabaseSecretKey = amplifyTransport ? 'aws-iam' : (
     process.env.SUPABASE_SECRET_KEY ||
     process.env.SUPABASE_SERVICE_ROLE_KEY ||
     process.env.SUPABASE_SERVICE_KEY ||
@@ -84,6 +103,7 @@ function computeServerConfig() {
     : hkdfFallback('mfa-aes256-v1');
 
   return {
+    usesAmplify: Boolean(amplifyTransport),
     supabaseUrl,
     supabaseSecretKey,
     supabaseAnonKey,
@@ -141,6 +161,7 @@ let cachedSettingsRow: { data: Record<string, unknown> | null; fetchedAt: number
 const SETTINGS_CACHE_TTL_MS = 30_000;
 
 export function getServerDb(): SupabaseClient {
+  if (amplifyTransport) return amplifyTransport.client;
   const cfg = getServerConfig();
   if (!cfg.supabaseUrl || !cfg.supabaseSecretKey) {
     throw new Error('Server database credentials are not configured');

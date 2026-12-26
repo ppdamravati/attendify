@@ -735,7 +735,7 @@ export async function handleAuthRoute(
 
     if (credObj?.password_hash) {
       passwordValid = await verifyPasswordArgon2id(parsed.data.password, credObj.password_hash);
-    } else if (cfg.supabaseUrl && (cfg.supabaseAnonKey || cfg.supabaseSecretKey)) {
+    } else if (!cfg.usesAmplify && cfg.supabaseUrl && (cfg.supabaseAnonKey || cfg.supabaseSecretKey)) {
       // Safe non-destructive dual-bridge: verify pre-existing Supabase Auth user ONCE & upgrade to Argon2id
       try {
         const tokenRes = await fetch(`${cfg.supabaseUrl}/auth/v1/token?grant_type=password`, {

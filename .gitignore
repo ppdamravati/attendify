@@ -1,4 +1,10 @@
 # Dependencies
+aws-web/.next/
+aws-web/.amplify/
+aws-web/public/
+aws-web/runtime.mjs
+aws-web/shell.json
+.amplify/
 node_modules
 .pnp
 .pnp.js
