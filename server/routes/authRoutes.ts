@@ -241,6 +241,40 @@ export async function handleAuthRoute(
 
   const db = getServerDb();
 
+  if (cfg.usesAmplify && subPath === '/teacher-invite' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const token = String(body.token || '').trim();
+    const password = String(body.password || '');
+    const strength = isStrongServerPassword(password);
+    if (!strength.ok || !token || token.length > 256) return sendJson(res, 400, { error: strength.error || 'Invalid invitation' }), true;
+    if (!(await consumeRateLimit('invite:' + ipHash, 20, 3600, 600)).allowed)
+      return sendJson(res, 429, { error: 'Too many requests' }), true;
+    const { data: invite } = await db.from('teacher_invitations').select('id,email,full_name')
+      .eq('invite_token', token).eq('status', 'pending').gt('expires_at', new Date().toISOString()).maybeSingle();
+    if (!invite) return sendJson(res, 400, { error: 'Invalid or expired invitation' }), true;
+    const email = invite.email.trim().toLowerCase();
+    if (!body.challengeId) {
+      const challenge = await createOtpChallenge({ purpose: 'sensitive_action', email, metadata: { inviteId: invite.id }, req });
+      if (!challenge.ok || !challenge.otp || !challenge.challengeId)
+        return sendJson(res, 429, { error: challenge.error || 'Please wait before retrying' }), true;
+      const mail = await sendTransactionalEmail({
+        recipientEmail: email, recipientName: invite.full_name, templateKey: 'verification_otp',
+        variables: { firstName: invite.full_name.split(' ')[0], otp: challenge.otp },
+        idempotencyKey: 'teacher_invite:' + challenge.challengeId,
+      });
+      if (mail.status !== 'accepted') return sendJson(res, 502, { error: 'Verification email failed' }), true;
+      return sendJson(res, 200, { challengeId: challenge.challengeId }), true;
+    }
+    const verified = await verifyOtpChallenge({ challengeId: String(body.challengeId), purpose: 'sensitive_action', email, otp: String(body.otp || '') });
+    const meta = verified.challenge?.metadata as { inviteId?: string } | undefined;
+    if (!verified.ok || meta?.inviteId !== invite.id) return sendJson(res, 400, { error: verified.error || 'Invalid challenge' }), true;
+    const { error } = await db.rpc('activate_invited_teacher', {
+      p_token: token, p_email: email, p_hash: await hashPasswordArgon2id(password),
+    });
+    if (error) return sendJson(res, 409, { error: 'Account or invitation conflict. Contact the administrator.' }), true;
+    return sendJson(res, 201, { ok: true }), true;
+  }
+
   // 2. POST /api/auth/register/start -> Step 1 sends 6-digit OTP via Brevo API
   if (subPath === '/register/start' && req.method === 'POST') {
     const body = await readJsonBody(req);

@@ -181,6 +181,11 @@ export function AdminStudentsPage() {
   };
 
   const handleResetPasswordEmail = async (student: Student) => {
+    if (import.meta.env.VITE_AMPLIFY === 'true') {
+      await navigator.clipboard.writeText(window.location.origin + '/forgot-password');
+      showToast('Recovery link copied', { message: 'Share this link with the student to request an email verification code.', variant: 'success' });
+      return;
+    }
     const { error } = await supabase.auth.resetPasswordForEmail(student.email, {
       redirectTo: `${window.location.origin}/reset-password`,
     });
@@ -485,7 +490,7 @@ export function AdminStudentsPage() {
                         <button
                           type="button"
                           onClick={() => void handleResetPasswordEmail(st)}
-                          title="Send password reset link"
+                          title={import.meta.env.VITE_AMPLIFY === 'true' ? 'Copy password recovery link' : 'Send password reset link'}
                           className="p-1.5 rounded-lg text-[#4F46E5] hover:bg-indigo-50 dark:hover:bg-indigo-950/40"
                         >
                           <KeyRound className="w-4 h-4" />

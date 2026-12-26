@@ -53,7 +53,16 @@ async function getFirebaseAccessToken(): Promise<string | null> {
   const signer = crypto.createSign('RSA-SHA256');
   signer.update(unsignedJwt);
   signer.end();
-  const signature = base64UrlEncode(signer.sign(cfg.firebasePrivateKey));
+  let signingKey = cfg.firebasePrivateKey;
+  if (cfg.usesAmplify && process.env.FCM_WRAP_KEY) {
+    const { data } = await getServerDb().from('app_runtime_config').select('sealed').eq('id', 'fcm').single();
+    if (!data?.sealed) return null;
+    const box = Buffer.from(data.sealed, 'base64');
+    const cipher = crypto.createDecipheriv('aes-256-gcm', Buffer.from(process.env.FCM_WRAP_KEY, 'base64'), box.subarray(0, 12));
+    cipher.setAuthTag(box.subarray(-16));
+    signingKey = Buffer.concat([cipher.update(box.subarray(12, -16)), cipher.final()]).toString('utf8');
+  }
+  const signature = base64UrlEncode(signer.sign(signingKey));
   const assertion = `${unsignedJwt}.${signature}`;
 
   const res = await fetch('https://oauth2.googleapis.com/token', {

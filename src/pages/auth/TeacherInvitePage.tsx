@@ -1,3 +1,4 @@
+import { apiRequest } from '../../utils/apiClient';
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { CheckCircle2, ShieldAlert, UserCheck } from 'lucide-react';
@@ -25,6 +26,9 @@ export function TeacherInvitePage() {
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [challengeId, setChallengeId] = useState('');
+  const [otp, setOtp] = useState('');
+  const aws = import.meta.env.VITE_AMPLIFY === 'true';
   const [submitting, setSubmitting] = useState(false);
   const [done, setDone] = useState<{ verifyEmail: boolean } | null>(null);
 
@@ -44,7 +48,7 @@ export function TeacherInvitePage() {
 
   // If user just clicked confirmation email and returned signed in with token
   useEffect(() => {
-    if (user && token && invite) {
+    if (import.meta.env.VITE_AMPLIFY !== 'true' && user && token && invite) {
       supabase.rpc('accept_teacher_invitation', { p_token: token }).then(async ({ error }) => {
         if (!error) {
           await refreshAuthData();
@@ -67,6 +71,19 @@ export function TeacherInvitePage() {
       return;
     }
     setSubmitting(true);
+    if (aws) {
+      try {
+        const result = await apiRequest<{ challengeId?: string }>('/api/auth/teacher-invite', {
+          method: 'POST', body: { token, password, challengeId, otp }
+        });
+        if (!result.ok) setErrorMsg(result.error || 'Activation failed');
+        else if (result.data?.challengeId) setChallengeId(result.data.challengeId);
+        else navigate('/login', { replace: true });
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
     const { error, requiresEmailVerification } = await acceptTeacherInvite({
       token,
       email: invite.email,
@@ -145,11 +162,11 @@ export function TeacherInvitePage() {
                 <input
                   type="password"
                   required
-                  minLength={8}
+                  minLength={12}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className="input-field"
-                  placeholder="Min 8 characters"
+                  placeholder="Min 12 characters"
                 />
               </div>
               <div>
@@ -162,8 +179,11 @@ export function TeacherInvitePage() {
                   className="input-field"
                 />
               </div>
+              {challengeId && <label className="block text-sm">Enter the six-digit code sent to your institutional email
+                <input required className="input-field" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" value={otp} onChange={e => setOtp(e.target.value)} />
+              </label>}
               <button type="submit" disabled={submitting} className="btn-primary w-full">
-                {submitting ? 'Activating...' : 'Activate Faculty Account'}
+                {submitting ? 'Working...' : aws && !challengeId ? 'Send verification code' : 'Activate Faculty Account'}
               </button>
             </form>
           )}

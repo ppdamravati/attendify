@@ -12,6 +12,7 @@ import { enqueueBackgroundJob } from '../services/qstash';
 import { getSessionFromRequest, isAdminMfaSatisfied, verifyCsrfHeader, type ActiveSessionContext } from '../services/sessions';
 
 const HARD_BLOCKED_TABLES = new Set([
+  'app_runtime_config', 'app_documents', 'native_auth_codes', 'native_refresh_tokens', 'activate_invited_teacher',
   'auth_credentials',
   'auth_sessions',
   'otp_challenges',

@@ -1,3 +1,4 @@
+import { apiRequest } from './apiClient';
 import { supabase } from '../lib/supabase';
 
 const MAX_BYTES = 5 * 1024 * 1024; // 5 MB
@@ -58,6 +59,9 @@ export async function uploadPublicMedia(
     throw new Error('Image must be 5 MB or smaller.');
   }
 
+  if (import.meta.env.VITE_AMPLIFY === 'true') {
+    return { url: await compressImageToDataUrl(file, folder === 'avatars' ? 320 : 480) };
+  }
   const path = `${folder}/${userId}/${Date.now()}-${sanitizeFileName(file.name)}`;
   const { error } = await supabase.storage.from('attendify-public').upload(path, file, {
     upsert: true,
@@ -90,6 +94,21 @@ export async function uploadPrivateDocument(
   }
 
   const path = `${folder}/${userId}/${Date.now()}-${sanitizeFileName(file.name)}`;
+  if (import.meta.env.VITE_AMPLIFY === 'true') {
+    const ids: string[] = [];
+    for (let i = 0; i < file.size; i += 512000) {
+      const bytes = new Uint8Array(await file.slice(i, i + 512000).arrayBuffer());
+      let binary = '';
+      for (let j = 0; j < bytes.length; j += 8192) binary += String.fromCharCode(...bytes.subarray(j, j + 8192));
+      const r = await apiRequest<{ id: string }>('/api/documents', {
+        method: 'POST', body: { kind: folder, mime: file.type, content: btoa(binary) }
+      });
+      if (!r.ok || !r.data?.id) throw new Error(r.error || 'Upload failed');
+      ids.push(r.data.id);
+    }
+    if (!ids.length) throw new Error('Empty document');
+    return { url: 'aws-doc:' + ids.join(',') };
+  }
   const { error } = await supabase.storage.from('attendify-private').upload(path, file, {
     upsert: false,
     contentType: file.type,
@@ -107,6 +126,20 @@ export async function uploadPrivateDocument(
 }
 
 export async function resolveDocumentOpenUrl(storedValue: string): Promise<string> {
+  if (storedValue.startsWith('aws-doc:')) {
+    const ids = storedValue.slice(8).split(',');
+    if (ids.length > 11) throw new Error('Invalid document');
+    const chunks = await Promise.all(ids.map(async id => {
+      const r = await apiRequest<{ mime: string; content: string }>('/api/documents', {
+        method: 'POST', body: { id, reference: storedValue }
+      });
+      if (!r.ok || !r.data) throw new Error(r.error || 'Document unavailable');
+      return r.data;
+    }));
+    const url = URL.createObjectURL(new Blob(chunks.map(c => Uint8Array.from(atob(c.content), x => x.charCodeAt(0))), { type: chunks[0].mime }));
+    setTimeout(() => URL.revokeObjectURL(url), 120000);
+    return url;
+  }
   if (storedValue.startsWith(PRIVATE_PREFIX)) {
     const objectPath = storedValue.slice(PRIVATE_PREFIX.length);
     const { data, error } = await supabase.storage.from('attendify-private').createSignedUrl(objectPath, 300);
@@ -120,6 +153,7 @@ export async function resolveDocumentOpenUrl(storedValue: string): Promise<strin
 
 export function extractUploadedFileName(storedValue: string): string {
   if (!storedValue) return '';
+  if (storedValue.startsWith('aws-doc:')) return 'Private document';
   if (storedValue.startsWith('data:')) return 'Uploaded image';
   const parts = storedValue.split('/');
   const raw = parts[parts.length - 1] ?? 'Uploaded file';

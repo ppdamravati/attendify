@@ -1,3 +1,4 @@
+import { handleDocuments } from './routes/documents';
 import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { applyCorsHeaders, HttpError, sendJson } from './lib/http';
@@ -137,6 +138,11 @@ export async function dispatchApiRequest(
     if (pathOnly.startsWith('/dashboard/')) {
       const handled = await handleDashboardRoute(pathOnly.slice('/dashboard'.length), req, res);
       if (handled) return;
+    }
+
+    if (pathOnly === '/documents' && getServerConfig().usesAmplify) {
+      await handleDocuments(req, res);
+      return;
     }
 
     if (pathOnly === '/db/rest') {

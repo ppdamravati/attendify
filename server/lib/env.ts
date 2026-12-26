@@ -137,7 +137,7 @@ function computeServerConfig() {
       brevoSenderConfigured: Boolean(brevoSenderEmail),
       turnstileConfigured: Boolean(turnstileSecretKey),
       qstashConfigured: Boolean(qstashToken && qstashCurrentSigningKey),
-      fcmConfigured: Boolean(firebaseProjectId && firebaseClientEmail && firebasePrivateKey.includes('BEGIN PRIVATE KEY')),
+      fcmConfigured: Boolean(firebaseProjectId && firebaseClientEmail && (firebasePrivateKey.includes('BEGIN PRIVATE KEY') || (amplifyTransport && process.env.FCM_WRAP_KEY))),
       sentryConfigured: Boolean(sentryDsn),
       betterstackConfigured: Boolean(betterstackHeartbeatUrl),
       explicitOtpSecret: Boolean(process.env.OTP_HMAC_SECRET?.trim()),
