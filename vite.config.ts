@@ -71,11 +71,12 @@ export default defineConfig({
         cleanupOutdatedCaches: true,
         clientsClaim: true,
         skipWaiting: true,
-        globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+        globPatterns: ['index.html', 'manifest.webmanifest', 'theme-init.js', 'icons/*.{png,svg}', 'assets/index-*.{js,css}', 'assets/vendor-react-*.js'],
         globIgnores: [
           '**/vendor-export*.js',
           '**/vendor-charts*.js',
           '**/vendor-monitoring*.js',
+          '**/vendor-firebase*.js',
           '**/Admin*.js',
           '**/HodAndParentPages*.js',
           '**/TeacherEnterprisePages*.js',
@@ -84,6 +85,15 @@ export default defineConfig({
         navigateFallbackDenylist: [/^\/api\//, /^\/functions\//, /^\/assets\//, /\.[a-zA-Z0-9]+$/],
         // Security: Never cache API routes, auth cookies, tokens, or private student records
         runtimeCaching: [
+          {
+            urlPattern: ({ request }) => request.mode === 'navigate',
+            handler: 'NetworkFirst',
+            options: {
+              cacheName: 'attendify-pages-v1',
+              networkTimeoutSeconds: 4,
+              expiration: { maxEntries: 10, maxAgeSeconds: 24 * 60 * 60 },
+            },
+          },
           {
             urlPattern: ({ url }) =>
               url.pathname.startsWith('/api/') ||
@@ -115,26 +125,39 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules')) {
-            if (id.includes('@sentry')) {
-              return 'vendor-monitoring';
-            }
-            if (id.includes('firebase')) {
-              return 'vendor-firebase';
-            }
-            if (id.includes('react-dom') || id.includes('react-router') || id.includes('/react/')) {
+          const normId = id.replace(/\\/g, '/');
+          // Keep Rollup's CJS/preload helpers inside vendor-react so leaf chunks never create circular imports back into React
+          if (normId.includes('commonjsHelpers') || normId.includes('preload-helper')) {
+            return 'vendor-react';
+          }
+          if (normId.includes('/node_modules/')) {
+            if (
+              normId.includes('/node_modules/react/') ||
+              normId.includes('/node_modules/react-dom/') ||
+              normId.includes('/node_modules/scheduler/') ||
+              normId.includes('/node_modules/react-router') ||
+              normId.includes('/node_modules/react-is/') ||
+              normId.includes('/node_modules/prop-types/') ||
+              normId.includes('/node_modules/use-sync-external-store/')
+            ) {
               return 'vendor-react';
             }
-            if (id.includes('@tanstack/react-query')) {
+            if (normId.includes('/node_modules/@sentry/')) {
+              return 'vendor-monitoring';
+            }
+            if (normId.includes('/node_modules/firebase/') || normId.includes('/node_modules/@firebase/')) {
+              return 'vendor-firebase';
+            }
+            if (normId.includes('/node_modules/@tanstack/react-query')) {
               return 'vendor-query';
             }
-            if (id.includes('@supabase/supabase-js')) {
+            if (normId.includes('/node_modules/@supabase/')) {
               return 'vendor-supabase';
             }
-            if (id.includes('recharts') || id.includes('d3-')) {
+            if (normId.includes('/node_modules/recharts/') || normId.includes('/node_modules/d3-') || normId.includes('/node_modules/victory-vendor/')) {
               return 'vendor-charts';
             }
-            if (id.includes('jspdf') || id.includes('html2canvas')) {
+            if (normId.includes('/node_modules/jspdf/') || normId.includes('/node_modules/html2canvas/')) {
               return 'vendor-export';
             }
           }
