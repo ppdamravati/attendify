@@ -46,12 +46,12 @@ export function AndroidAppDownloadSection() {
   return (
     <section
       id="android-app"
-      className="py-16 sm:py-20 border-t border-[#E2E8F0] dark:border-[#3F3F46] bg-white dark:bg-[#18181B]/40"
+      className="py-16 sm:py-20 border-t border-[#E2E8F0] dark:border-[#3F3F46] bg-gradient-to-b from-white via-indigo-50/30 to-white dark:from-[#18181B]/40 dark:via-indigo-950/15 dark:to-[#09090B]"
     >
       <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 space-y-10">
         <div className="text-center max-w-2xl mx-auto space-y-3">
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-[#4F46E5] dark:text-[#818CF8] border border-indigo-200/80 dark:border-indigo-800/70 text-xs font-semibold">
-            <Smartphone className="w-3.5 h-3.5" />
+            <Smartphone className="w-3.5 h-3.5 animate-pulse" />
             Official Android Release &middot; Direct Verified APK
           </div>
           <h2 className="font-display text-3xl sm:text-4xl font-bold tracking-tight">

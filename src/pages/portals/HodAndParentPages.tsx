@@ -172,21 +172,21 @@ export function HodDashboardPage() {
       </div>
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 tabular-metrics">
-        <div className="card-surface p-4">
-          <p className="text-xs text-[#64748B]">Department Attendance</p>
-          <p className="text-2xl font-bold mt-1 text-[#4F46E5]">{overallDeptPct}%</p>
+        <div className="hero-card-surface p-4">
+          <p className="text-xs font-semibold text-[#64748B]">Department Attendance</p>
+          <p className="text-2xl font-extrabold mt-1 text-[#4F46E5]">{overallDeptPct}%</p>
         </div>
-        <div className="card-surface p-4">
-          <p className="text-xs text-[#64748B]">Department Students</p>
-          <p className="text-2xl font-bold mt-1">{studentCount}</p>
+        <div className="interactive-card p-4">
+          <p className="text-xs font-semibold text-[#64748B]">Department Students</p>
+          <p className="text-2xl font-extrabold mt-1">{studentCount}</p>
         </div>
-        <div className="card-surface p-4">
-          <p className="text-xs text-[#64748B]">Assigned Faculty</p>
-          <p className="text-2xl font-bold mt-1">{teachers.length}</p>
+        <div className="interactive-card p-4">
+          <p className="text-xs font-semibold text-[#64748B]">Assigned Faculty</p>
+          <p className="text-2xl font-extrabold mt-1">{teachers.length}</p>
         </div>
-        <div className="card-surface p-4">
-          <p className="text-xs text-[#64748B]">Pending Today / Defaulters</p>
-          <p className="text-2xl font-bold mt-1 text-[#DC2626]">
+        <div className="interactive-card p-4">
+          <p className="text-xs font-semibold text-[#64748B]">Pending Today / Defaulters</p>
+          <p className="text-2xl font-extrabold mt-1 text-[#DC2626]">
             {pendingSubmissions} / {defaulters.length}
           </p>
         </div>
@@ -677,9 +677,9 @@ export function ParentDashboardPage() {
       </div>
 
       {activeLink?.student && (
-        <div className="card-surface p-5 flex flex-wrap items-center justify-between gap-4">
+        <div className="hero-card-surface p-5 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">
-            <div className="w-11 h-11 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-[#4F46E5] flex items-center justify-center">
+            <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-[#4F46E5] to-[#6366F1] text-white shadow-sm shadow-indigo-500/25 flex items-center justify-center">
               <Users className="w-5 h-5" />
             </div>
             <div>
@@ -691,7 +691,7 @@ export function ParentDashboardPage() {
             </div>
           </div>
           <div className="text-right tabular-metrics">
-            <p className="text-3xl font-bold">{overallPct}%</p>
+            <p className="text-3xl font-extrabold">{overallPct}%</p>
             <StatusBadge status={risk.label} />
           </div>
         </div>

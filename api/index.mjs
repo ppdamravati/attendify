@@ -8,6 +8,18 @@ import path from "node:path";
 import dotenv from "dotenv";
 import { createClient } from "@supabase/supabase-js";
 var envLoaded = false;
+var amplifyTransport;
+function requestDatabase(url, options) {
+  if (!amplifyTransport) return fetch(url, options);
+  const target = new URL(url);
+  if (target.origin !== amplifyTransport.url || !target.pathname.startsWith("/rest/v1/")) {
+    throw new Error("Invalid database destination");
+  }
+  target.pathname = target.pathname.replace(/^\/rest\/v1\//, "/rest/");
+  const headers = new Headers(options.headers);
+  headers.delete("apikey");
+  return amplifyTransport.request(target.href, { ...options, headers, redirect: "error" });
+}
 var cachedServerConfig = null;
 function ensureServerEnvLoaded() {
   if (envLoaded) return;
@@ -23,8 +35,8 @@ function hkdfFallback(domain) {
 }
 function computeServerConfig() {
   ensureServerEnvLoaded();
-  const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || "").trim();
-  const supabaseSecretKey = (process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY || "").trim();
+  const supabaseUrl = amplifyTransport?.url ?? (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || "").trim();
+  const supabaseSecretKey = amplifyTransport ? "aws-iam" : (process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY || "").trim();
   const supabaseAnonKey = (process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "").trim();
   const brevoApiKey = (process.env.BREVO_API_KEY || "").trim();
   const brevoSenderEmail = (process.env.BREVO_SENDER_EMAIL || "").trim();
@@ -50,6 +62,7 @@ function computeServerConfig() {
   const disablePresenceGuard = process.env.DISABLE_PRESENCE_GUARD === "true";
   const mfaEncryptionKey = process.env.MFA_ENCRYPTION_KEY?.trim() ? crypto.createHash("sha256").update(process.env.MFA_ENCRYPTION_KEY.trim()).digest() : hkdfFallback("mfa-aes256-v1");
   return {
+    usesAmplify: Boolean(amplifyTransport),
     supabaseUrl,
     supabaseSecretKey,
     supabaseAnonKey,
@@ -83,7 +96,7 @@ function computeServerConfig() {
       brevoSenderConfigured: Boolean(brevoSenderEmail),
       turnstileConfigured: Boolean(turnstileSecretKey),
       qstashConfigured: Boolean(qstashToken && qstashCurrentSigningKey),
-      fcmConfigured: Boolean(firebaseProjectId && firebaseClientEmail && firebasePrivateKey.includes("BEGIN PRIVATE KEY")),
+      fcmConfigured: Boolean(firebaseProjectId && firebaseClientEmail && (firebasePrivateKey.includes("BEGIN PRIVATE KEY") || amplifyTransport && process.env.FCM_WRAP_KEY)),
       sentryConfigured: Boolean(sentryDsn),
       betterstackConfigured: Boolean(betterstackHeartbeatUrl),
       explicitOtpSecret: Boolean(process.env.OTP_HMAC_SECRET?.trim()),
@@ -104,6 +117,7 @@ var cachedAdminDb = null;
 var cachedSettingsRow = null;
 var SETTINGS_CACHE_TTL_MS = 3e4;
 function getServerDb() {
+  if (amplifyTransport) return amplifyTransport.client;
   const cfg = getServerConfig();
   if (!cfg.supabaseUrl || !cfg.supabaseSecretKey) {
     throw new Error("Server database credentials are not configured");
@@ -1118,155 +1132,6 @@ function hasForbiddenSelectEmbedding(selectExpr, scope) {
   return false;
 }
 
-// server/router.ts
-import crypto11 from "node:crypto";
-
-// server/lib/perf.ts
-var MAX_SAMPLES = 250;
-var samples = [];
-function recordApiTiming(sample) {
-  samples.push(sample);
-  if (samples.length > MAX_SAMPLES) {
-    samples.shift();
-  }
-}
-function getApiPerformanceSummary() {
-  const byRoute = /* @__PURE__ */ new Map();
-  for (const s of samples) {
-    const key = `${s.method} ${s.route}`;
-    const list = byRoute.get(key) ?? [];
-    list.push(s);
-    byRoute.set(key, list);
-  }
-  const routes = [...byRoute.entries()].map(([route, list]) => {
-    const sorted = list.map((x) => x.durationMs).sort((a, b) => a - b);
-    const sum = sorted.reduce((acc, n) => acc + n, 0);
-    const p50Idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.5));
-    const p95Idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95));
-    return {
-      route,
-      count: list.length,
-      avgMs: Number((sum / list.length).toFixed(1)),
-      p50Ms: Number((sorted[p50Idx] ?? 0).toFixed(1)),
-      p95Ms: Number((sorted[p95Idx] ?? 0).toFixed(1)),
-      maxMs: Number((sorted[sorted.length - 1] ?? 0).toFixed(1)),
-      errorCount: list.filter((x) => x.status >= 500).length
-    };
-  }).sort((a, b) => b.avgMs - a.avgMs);
-  const recentSlowRequests = [...samples].filter((s) => s.durationMs >= 800).slice(-15).reverse();
-  return {
-    sampleCount: samples.length,
-    routes,
-    recentSlowRequests
-  };
-}
-
-// server/lib/sentry.ts
-import * as Sentry from "@sentry/node";
-var sentryInitialized = false;
-var SENSITIVE_KEYS_RE = /password|otp|token|secret|cookie|authorization|apikey|api[_-]?key|csrf|session|email|prn|roll|student|attendance|signature|private[_-]?key/i;
-var EMAIL_IN_TEXT_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
-function scrubSensitiveValue(input, depth = 0) {
-  if (depth > 5) return "[Truncated]";
-  if (input === null || input === void 0) return input;
-  if (typeof input === "string") {
-    return input.replace(EMAIL_IN_TEXT_RE, "[redacted-email]").replace(/xkeysib-[a-zA-Z0-9_-]+/gi, "[redacted-key]").replace(/Bearer\s+[a-zA-Z0-9._-]+/gi, "Bearer [redacted]");
-  }
-  if (typeof input !== "object") return input;
-  if (Array.isArray(input)) {
-    return input.slice(0, 20).map((item) => scrubSensitiveValue(item, depth + 1));
-  }
-  const out = {};
-  for (const [k, v] of Object.entries(input)) {
-    if (SENSITIVE_KEYS_RE.test(k)) {
-      out[k] = "[Filtered]";
-    } else {
-      out[k] = scrubSensitiveValue(v, depth + 1);
-    }
-  }
-  return out;
-}
-function sanitizeSentryEvent(rawEvent) {
-  const event = { ...rawEvent };
-  try {
-    if (event.request && typeof event.request === "object") {
-      const req = { ...event.request };
-      delete req.cookies;
-      delete req.data;
-      if (req.headers && typeof req.headers === "object") {
-        const cleanHeaders = {};
-        for (const [hk, hv] of Object.entries(req.headers)) {
-          cleanHeaders[hk] = SENSITIVE_KEYS_RE.test(hk) ? "[Filtered]" : scrubSensitiveValue(hv);
-        }
-        req.headers = cleanHeaders;
-      }
-      event.request = req;
-    }
-    if (event.user) {
-      delete event.user;
-    }
-    if (event.extra) {
-      event.extra = scrubSensitiveValue(event.extra);
-    }
-    if (event.contexts) {
-      event.contexts = scrubSensitiveValue(event.contexts);
-    }
-    if (typeof event.message === "string") {
-      event.message = scrubSensitiveValue(event.message);
-    }
-    if (Array.isArray(event.breadcrumbs)) {
-      event.breadcrumbs = event.breadcrumbs.map((b) => scrubSensitiveValue(b));
-    }
-  } catch {
-  }
-  return event;
-}
-function ensureServerSentry() {
-  if (sentryInitialized) return true;
-  const cfg = getServerConfig();
-  if (!cfg.sentryDsn) return false;
-  try {
-    Sentry.init({
-      dsn: cfg.sentryDsn,
-      environment: process.env.VERCEL_ENV || process.env.NODE_ENV || "development",
-      tracesSampleRate: 0.05,
-      traceLifecycle: "static",
-      ignoreErrors: [/AbortError/i],
-      beforeSend(event) {
-        return sanitizeSentryEvent(event);
-      },
-      beforeSendTransaction(tx) {
-        return sanitizeSentryEvent(tx);
-      }
-    });
-    sentryInitialized = true;
-    return true;
-  } catch {
-    return false;
-  }
-}
-function captureServerException(err, context) {
-  try {
-    if (!ensureServerSentry()) return;
-    Sentry.withScope((scope) => {
-      if (context?.route) scope.setTag("api.route", context.route);
-      if (context?.method) scope.setTag("http.method", context.method);
-      if (context?.status) scope.setTag("http.status_code", String(context.status));
-      if (context?.jobType) scope.setTag("job.type", context.jobType);
-      if (context?.correlationId) scope.setTag("correlation_id", context.correlationId);
-      Sentry.captureException(err instanceof Error ? err : new Error(String(scrubSensitiveValue(err))));
-    });
-  } catch {
-  }
-}
-
-// server/routes/authRoutes.ts
-import crypto5 from "node:crypto";
-import { z } from "zod";
-
-// server/services/nativeAuth.ts
-import crypto3 from "node:crypto";
-
 // server/services/sessions.ts
 var SESSION_CACHE_TTL_SEC = 60;
 var inflightSessionLookups = /* @__PURE__ */ new Map();
@@ -1495,7 +1360,202 @@ async function isAdminMfaSatisfied(session) {
   return true;
 }
 
+// server/routes/documents.ts
+async function handleDocuments(req, res) {
+  const session = await getSessionFromRequest(req);
+  if (!session || session.profileStatus !== "active" || session.isRestricted) return sendJson(res, 401, { error: "Sign in required" });
+  if (req.method !== "POST" || !verifyCsrfHeader(req, session) || session.role === "admin" && !await isAdminMfaSatisfied(session)) {
+    return sendJson(res, 403, { error: "Access denied" });
+  }
+  const db = getServerDb();
+  const body = await readJsonBody(req, 8e5);
+  if (body.id) {
+    const id = String(body.id);
+    if (!/^[a-f0-9-]{36}$/i.test(id)) return sendJson(res, 400, { error: "Invalid file ID" });
+    const { data: doc } = await db.from("app_documents").select("owner_id,parts,mime,kind").eq("id", id).maybeSingle();
+    if (!doc) return sendJson(res, 404, { error: "File missing" });
+    let allowed = session.userId === doc.owner_id || session.role === "admin";
+    if (!allowed && doc.kind === "leaves" && ["teacher", "hod"].includes(session.role)) {
+      const { data: student } = await db.from("students").select("id,course_id").eq("profile_id", doc.owner_id).maybeSingle();
+      const { data: leave } = student ? await db.from("leave_applications").select("assigned_teacher_id").eq("student_id", student.id).eq("document_url", body.reference).limit(1).maybeSingle() : { data: null };
+      if (student && leave && typeof body.reference === "string" && body.reference.startsWith("aws-doc:") && body.reference.slice(8).split(",").includes(id)) {
+        if (session.role === "teacher") {
+          const { data: data2 } = await db.from("teachers").select("id").eq("profile_id", session.userId).eq("id", leave.assigned_teacher_id).eq("is_active", true).maybeSingle();
+          allowed = !!data2;
+        } else {
+          const { data: course } = await db.from("courses").select("department_id").eq("id", student.course_id).maybeSingle();
+          const { data: data2 } = await db.from("hod_departments").select("id").eq("profile_id", session.userId).eq("department_id", course?.department_id).maybeSingle();
+          allowed = !!data2;
+        }
+      }
+    }
+    if (!allowed) return sendJson(res, 403, { error: "Access denied" });
+    return sendJson(res, 200, { content: doc.parts[0], mime: doc.mime });
+  }
+  const { mime, kind, content } = body;
+  if (!["image/jpeg", "image/webp", "image/png", "application/pdf"].includes(String(mime)) || !["leaves", "evidence"].includes(String(kind)) || typeof content !== "string" || !/^[a-zA-Z0-9+/]+={0,2}$/.test(content) || content.length > 7e5) {
+    return sendJson(res, 400, { error: "Invalid upload" });
+  }
+  if (!(await consumeRateLimit("doc:" + session.userId, 80, 3600, 600)).allowed)
+    return sendJson(res, 429, { error: "Upload limit reached" });
+  const { data, error } = await db.from("app_documents").insert({
+    owner_id: session.userId,
+    kind,
+    mime,
+    parts: [content]
+  }).select("id").single();
+  if (error) return sendJson(res, 503, { error: "Upload failed" });
+  return sendJson(res, 201, { id: data.id });
+}
+
+// server/router.ts
+import crypto11 from "node:crypto";
+
+// server/lib/perf.ts
+var MAX_SAMPLES = 250;
+var samples = [];
+function recordApiTiming(sample) {
+  samples.push(sample);
+  if (samples.length > MAX_SAMPLES) {
+    samples.shift();
+  }
+}
+function getApiPerformanceSummary() {
+  const byRoute = /* @__PURE__ */ new Map();
+  for (const s of samples) {
+    const key = `${s.method} ${s.route}`;
+    const list = byRoute.get(key) ?? [];
+    list.push(s);
+    byRoute.set(key, list);
+  }
+  const routes = [...byRoute.entries()].map(([route, list]) => {
+    const sorted = list.map((x) => x.durationMs).sort((a, b) => a - b);
+    const sum = sorted.reduce((acc, n) => acc + n, 0);
+    const p50Idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.5));
+    const p95Idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95));
+    return {
+      route,
+      count: list.length,
+      avgMs: Number((sum / list.length).toFixed(1)),
+      p50Ms: Number((sorted[p50Idx] ?? 0).toFixed(1)),
+      p95Ms: Number((sorted[p95Idx] ?? 0).toFixed(1)),
+      maxMs: Number((sorted[sorted.length - 1] ?? 0).toFixed(1)),
+      errorCount: list.filter((x) => x.status >= 500).length
+    };
+  }).sort((a, b) => b.avgMs - a.avgMs);
+  const recentSlowRequests = [...samples].filter((s) => s.durationMs >= 800).slice(-15).reverse();
+  return {
+    sampleCount: samples.length,
+    routes,
+    recentSlowRequests
+  };
+}
+
+// server/lib/sentry.ts
+import * as Sentry from "@sentry/node";
+var sentryInitialized = false;
+var SENSITIVE_KEYS_RE = /password|otp|token|secret|cookie|authorization|apikey|api[_-]?key|csrf|session|email|prn|roll|student|attendance|signature|private[_-]?key/i;
+var EMAIL_IN_TEXT_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+function scrubSensitiveValue(input, depth = 0) {
+  if (depth > 5) return "[Truncated]";
+  if (input === null || input === void 0) return input;
+  if (typeof input === "string") {
+    return input.replace(EMAIL_IN_TEXT_RE, "[redacted-email]").replace(/xkeysib-[a-zA-Z0-9_-]+/gi, "[redacted-key]").replace(/Bearer\s+[a-zA-Z0-9._-]+/gi, "Bearer [redacted]");
+  }
+  if (typeof input !== "object") return input;
+  if (Array.isArray(input)) {
+    return input.slice(0, 20).map((item) => scrubSensitiveValue(item, depth + 1));
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(input)) {
+    if (SENSITIVE_KEYS_RE.test(k)) {
+      out[k] = "[Filtered]";
+    } else {
+      out[k] = scrubSensitiveValue(v, depth + 1);
+    }
+  }
+  return out;
+}
+function sanitizeSentryEvent(rawEvent) {
+  const event = { ...rawEvent };
+  try {
+    if (event.request && typeof event.request === "object") {
+      const req = { ...event.request };
+      delete req.cookies;
+      delete req.data;
+      if (req.headers && typeof req.headers === "object") {
+        const cleanHeaders = {};
+        for (const [hk, hv] of Object.entries(req.headers)) {
+          cleanHeaders[hk] = SENSITIVE_KEYS_RE.test(hk) ? "[Filtered]" : scrubSensitiveValue(hv);
+        }
+        req.headers = cleanHeaders;
+      }
+      event.request = req;
+    }
+    if (event.user) {
+      delete event.user;
+    }
+    if (event.extra) {
+      event.extra = scrubSensitiveValue(event.extra);
+    }
+    if (event.contexts) {
+      event.contexts = scrubSensitiveValue(event.contexts);
+    }
+    if (typeof event.message === "string") {
+      event.message = scrubSensitiveValue(event.message);
+    }
+    if (Array.isArray(event.breadcrumbs)) {
+      event.breadcrumbs = event.breadcrumbs.map((b) => scrubSensitiveValue(b));
+    }
+  } catch {
+  }
+  return event;
+}
+function ensureServerSentry() {
+  if (sentryInitialized) return true;
+  const cfg = getServerConfig();
+  if (!cfg.sentryDsn) return false;
+  try {
+    Sentry.init({
+      dsn: cfg.sentryDsn,
+      environment: process.env.VERCEL_ENV || process.env.NODE_ENV || "development",
+      tracesSampleRate: 0.05,
+      traceLifecycle: "static",
+      ignoreErrors: [/AbortError/i],
+      beforeSend(event) {
+        return sanitizeSentryEvent(event);
+      },
+      beforeSendTransaction(tx) {
+        return sanitizeSentryEvent(tx);
+      }
+    });
+    sentryInitialized = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+function captureServerException(err, context) {
+  try {
+    if (!ensureServerSentry()) return;
+    Sentry.withScope((scope) => {
+      if (context?.route) scope.setTag("api.route", context.route);
+      if (context?.method) scope.setTag("http.method", context.method);
+      if (context?.status) scope.setTag("http.status_code", String(context.status));
+      if (context?.jobType) scope.setTag("job.type", context.jobType);
+      if (context?.correlationId) scope.setTag("correlation_id", context.correlationId);
+      Sentry.captureException(err instanceof Error ? err : new Error(String(scrubSensitiveValue(err))));
+    });
+  } catch {
+  }
+}
+
+// server/routes/authRoutes.ts
+import crypto5 from "node:crypto";
+import { z } from "zod";
+
 // server/services/nativeAuth.ts
+import crypto3 from "node:crypto";
 var NATIVE_CLIENT_ID = "attendify_android";
 var NATIVE_ALLOWED_REDIRECT_URIS = /* @__PURE__ */ new Set([
   "com.attendify.app://auth/callback"
@@ -3677,6 +3737,42 @@ async function handleAuthRoute(subPath, req, res) {
     return true;
   }
   const db = getServerDb();
+  if (cfg.usesAmplify && subPath === "/teacher-invite" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    const token = String(body.token || "").trim();
+    const password = String(body.password || "");
+    const strength = isStrongServerPassword(password);
+    if (!strength.ok || !token || token.length > 256) return sendJson(res, 400, { error: strength.error || "Invalid invitation" }), true;
+    if (!(await consumeRateLimit("invite:" + ipHash, 20, 3600, 600)).allowed)
+      return sendJson(res, 429, { error: "Too many requests" }), true;
+    const { data: invite } = await db.from("teacher_invitations").select("id,email,full_name").eq("invite_token", token).eq("status", "pending").gt("expires_at", (/* @__PURE__ */ new Date()).toISOString()).maybeSingle();
+    if (!invite) return sendJson(res, 400, { error: "Invalid or expired invitation" }), true;
+    const email = invite.email.trim().toLowerCase();
+    if (!body.challengeId) {
+      const challenge = await createOtpChallenge({ purpose: "sensitive_action", email, metadata: { inviteId: invite.id }, req });
+      if (!challenge.ok || !challenge.otp || !challenge.challengeId)
+        return sendJson(res, 429, { error: challenge.error || "Please wait before retrying" }), true;
+      const mail = await sendTransactionalEmail({
+        recipientEmail: email,
+        recipientName: invite.full_name,
+        templateKey: "verification_otp",
+        variables: { firstName: invite.full_name.split(" ")[0], otp: challenge.otp },
+        idempotencyKey: "teacher_invite:" + challenge.challengeId
+      });
+      if (mail.status !== "accepted") return sendJson(res, 502, { error: "Verification email failed" }), true;
+      return sendJson(res, 200, { challengeId: challenge.challengeId }), true;
+    }
+    const verified = await verifyOtpChallenge({ challengeId: String(body.challengeId), purpose: "sensitive_action", email, otp: String(body.otp || "") });
+    const meta = verified.challenge?.metadata;
+    if (!verified.ok || meta?.inviteId !== invite.id) return sendJson(res, 400, { error: verified.error || "Invalid challenge" }), true;
+    const { error } = await db.rpc("activate_invited_teacher", {
+      p_token: token,
+      p_email: email,
+      p_hash: await hashPasswordArgon2id(password)
+    });
+    if (error) return sendJson(res, 409, { error: "Account or invitation conflict. Contact the administrator." }), true;
+    return sendJson(res, 201, { ok: true }), true;
+  }
   if (subPath === "/register/start" && req.method === "POST") {
     const body = await readJsonBody(req);
     const parsed = StartRegistrationSchema.safeParse(body);
@@ -4076,7 +4172,7 @@ async function handleAuthRoute(subPath, req, res) {
     let passwordValid = false;
     if (credObj?.password_hash) {
       passwordValid = await verifyPasswordArgon2id(parsed.data.password, credObj.password_hash);
-    } else if (cfg.supabaseUrl && (cfg.supabaseAnonKey || cfg.supabaseSecretKey)) {
+    } else if (!cfg.usesAmplify && cfg.supabaseUrl && (cfg.supabaseAnonKey || cfg.supabaseSecretKey)) {
       try {
         const tokenRes = await fetch(`${cfg.supabaseUrl}/auth/v1/token?grant_type=password`, {
           method: "POST",
@@ -5337,6 +5433,7 @@ async function invalidateLiveSessionDivisionCache(divisionId) {
 }
 async function broadcastDivisionSessionSignal(params) {
   try {
+    if (getServerConfig().usesAmplify) return;
     const { supabaseUrl, supabaseSecretKey } = getServerConfig();
     if (!supabaseUrl || !supabaseSecretKey || !params.divisionId) return;
     await fetch(`${supabaseUrl.replace(/\/$/, "")}/realtime/v1/api/broadcast`, {
@@ -5435,7 +5532,16 @@ async function getFirebaseAccessToken() {
   const signer = crypto7.createSign("RSA-SHA256");
   signer.update(unsignedJwt);
   signer.end();
-  const signature = base64UrlEncode(signer.sign(cfg.firebasePrivateKey));
+  let signingKey = cfg.firebasePrivateKey;
+  if (cfg.usesAmplify && process.env.FCM_WRAP_KEY) {
+    const { data } = await getServerDb().from("app_runtime_config").select("sealed").eq("id", "fcm").single();
+    if (!data?.sealed) return null;
+    const box = Buffer.from(data.sealed, "base64");
+    const cipher = crypto7.createDecipheriv("aes-256-gcm", Buffer.from(process.env.FCM_WRAP_KEY, "base64"), box.subarray(0, 12));
+    cipher.setAuthTag(box.subarray(-16));
+    signingKey = Buffer.concat([cipher.update(box.subarray(12, -16)), cipher.final()]).toString("utf8");
+  }
+  const signature = base64UrlEncode(signer.sign(signingKey));
   const assertion = `${unsignedJwt}.${signature}`;
   const res = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
@@ -8185,6 +8291,11 @@ async function handleGatewayRpc(rpcName, payload, session, res) {
 
 // server/routes/dbGateway.ts
 var HARD_BLOCKED_TABLES = /* @__PURE__ */ new Set([
+  "app_runtime_config",
+  "app_documents",
+  "native_auth_codes",
+  "native_refresh_tokens",
+  "activate_invited_teacher",
   "auth_credentials",
   "auth_sessions",
   "otp_challenges",
@@ -8889,7 +9000,7 @@ async function forwardRest(supabaseUrl, secretKey, method, pathAndQuery, payload
   const timer = setTimeout(() => controller.abort(), 8500);
   let upstream;
   try {
-    upstream = await fetch(`${supabaseUrl}${pathAndQuery}`, {
+    upstream = await requestDatabase(`${supabaseUrl}${pathAndQuery}`, {
       method,
       headers,
       body: payload !== void 0 && method !== "GET" && method !== "HEAD" ? JSON.stringify(payload) : void 0,
@@ -10236,6 +10347,7 @@ function buildAndroidReleaseManifest(env = process.env) {
 import crypto10 from "node:crypto";
 var PINNED_OTA_PUBLIC_KEY_SPKI_B64 = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAER+rW+b2rDPYBAETAeFR8FQVJYdXLfV512dLHG21Q0yVo/K/kdtkfPxYk5fElTRayyj6VAhZ3EnkLuSUPy7/8NA==";
 var ALLOWED_OTA_URL_PREFIXES = [
+  "https://attendify.amplify.app/",
   "https://github.com/ppdamravati/attendify/releases/",
   "https://attendify-olive-eta.vercel.app/"
 ];
@@ -10860,6 +10972,10 @@ async function dispatchApiRequest(rawUrl, req, res) {
     if (pathOnly.startsWith("/dashboard/")) {
       const handled = await handleDashboardRoute(pathOnly.slice("/dashboard".length), req, res);
       if (handled) return;
+    }
+    if (pathOnly === "/documents" && getServerConfig().usesAmplify) {
+      await handleDocuments(req, res);
+      return;
     }
     if (pathOnly === "/db/rest") {
       const handled = await handleRestGateway(req, res);

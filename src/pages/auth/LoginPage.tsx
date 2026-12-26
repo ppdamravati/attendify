@@ -168,8 +168,10 @@ export function LoginPage() {
       <ConnectivityBanner />
 
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-2">
-        <div className="hidden lg:flex flex-col justify-between p-12 bg-[#0F172A] dark:bg-[#18181B] text-white border-r border-slate-800 dark:border-[#3F3F46]">
-          <div className="flex items-center justify-between">
+        <div className="hidden lg:flex flex-col justify-between p-12 bg-[#0B1222] dark:bg-[#111827] text-white border-r border-slate-800 dark:border-[#3F3F46] relative overflow-hidden">
+          <div className="pointer-events-none absolute -top-28 -left-24 w-96 h-96 rounded-full bg-indigo-500/20 blur-3xl animate-floatSlow" />
+          <div className="pointer-events-none absolute -bottom-28 -right-24 w-96 h-96 rounded-full bg-emerald-500/15 blur-3xl animate-floatAlt" />
+          <div className="relative flex items-center justify-between">
             <Link to="/" className="inline-flex items-center gap-2.5">
               <div className="w-9 h-9 rounded-xl bg-[#4F46E5] flex items-center justify-center">
                 <span className="font-display font-bold text-white text-lg">A</span>
@@ -229,8 +231,9 @@ export function LoginPage() {
           </p>
         </div>
 
-        <div className="flex flex-col justify-center items-center p-5 pt-[max(1.25rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:p-10">
-          <div className="w-full max-w-md space-y-6">
+        <div className="flex flex-col justify-center items-center p-5 pt-[max(1.25rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:p-10 relative overflow-hidden">
+          <div className="pointer-events-none lg:hidden absolute -top-20 -right-20 w-64 h-64 rounded-full bg-indigo-500/10 blur-3xl animate-floatSlow" />
+          <div className="w-full max-w-md space-y-6 relative animate-pageEnter">
             <div className="flex lg:hidden items-center justify-between">
               <Link
                 to="/"

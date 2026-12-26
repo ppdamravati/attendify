@@ -423,7 +423,7 @@ export function StudentOverviewPage() {
 
       {/* Compact KPI Row */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="card-surface p-4 hover:border-emerald-300/80 dark:hover:border-emerald-800/70">
+        <div className="interactive-card animate-staggerCard p-4 hover:border-emerald-300/80 dark:hover:border-emerald-800/70">
           <div className="flex items-center gap-2">
             <span className="w-7 h-7 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 text-[#059669] flex items-center justify-center shrink-0">
               <CheckCircle2 className="w-4 h-4" />
@@ -432,7 +432,7 @@ export function StudentOverviewPage() {
           </div>
           <p className="mt-2.5 text-2xl font-bold tabular-metrics text-[#059669]">{totals.effective}</p>
         </div>
-        <div className="card-surface p-4 hover:border-red-300/80 dark:hover:border-red-800/70">
+        <div style={{ animationDelay: '50ms' }} className="interactive-card animate-staggerCard p-4 hover:border-red-300/80 dark:hover:border-red-800/70">
           <div className="flex items-center gap-2">
             <span className="w-7 h-7 rounded-lg bg-red-50 dark:bg-red-950/50 text-[#DC2626] flex items-center justify-center shrink-0">
               <XCircle className="w-4 h-4" />
@@ -441,7 +441,7 @@ export function StudentOverviewPage() {
           </div>
           <p className="mt-2.5 text-2xl font-bold tabular-metrics text-[#DC2626]">{totals.absent}</p>
         </div>
-        <div className="card-surface p-4 hover:border-indigo-300/80 dark:hover:border-indigo-800/70">
+        <div style={{ animationDelay: '100ms' }} className="interactive-card animate-staggerCard p-4 hover:border-indigo-300/80 dark:hover:border-indigo-800/70">
           <div className="flex items-center gap-2">
             <span className="w-7 h-7 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 text-[#4F46E5] dark:text-[#818CF8] flex items-center justify-center shrink-0">
               <Clock className="w-4 h-4" />
@@ -450,7 +450,7 @@ export function StudentOverviewPage() {
           </div>
           <p className="mt-2.5 text-2xl font-bold tabular-metrics">{todayLectures.length}</p>
         </div>
-        <div className="card-surface p-4 hover:border-amber-300/80 dark:hover:border-amber-800/70">
+        <div style={{ animationDelay: '150ms' }} className="interactive-card animate-staggerCard p-4 hover:border-amber-300/80 dark:hover:border-amber-800/70">
           <div className="flex items-center gap-2">
             <span className="w-7 h-7 rounded-lg bg-amber-50 dark:bg-amber-950/50 text-[#D97706] flex items-center justify-center shrink-0">
               <AlertTriangle className="w-4 h-4" />
@@ -494,13 +494,14 @@ export function StudentOverviewPage() {
             <p className="text-sm text-[#64748B]">No subject enrollments found.</p>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {subjectStats.map((s) => {
+              {subjectStats.map((s, idx) => {
                 const health = getAttendanceHealth(Number(s.percentage), minThreshold, warningThreshold, Number(s.total_conducted));
                 return (
                   <Link
                     key={s.subject_id}
                     to={`/student/subjects/${s.subject_id}`}
-                    className="p-4 rounded-xl elevated-surface hover:border-[#818CF8] transition-all space-y-2.5 group"
+                    style={{ animationDelay: `${idx * 45}ms` }}
+                    className="animate-staggerCard p-4 rounded-xl elevated-surface hover:-translate-y-0.5 hover:border-[#818CF8] transition-all space-y-2.5 group"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-xs font-bold text-[#4F46E5] dark:text-[#818CF8]">{s.subject_code}</span>

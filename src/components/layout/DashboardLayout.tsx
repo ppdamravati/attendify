@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Link, NavLink, useNavigate } from 'react-router-dom';
+import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   Activity,
   Award,
@@ -185,6 +185,7 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
   const { resolvedTheme, toggleTheme } = useTheme();
   const { canInstall, triggerInstall } = usePwaInstall();
   const navigate = useNavigate();
+  const location = useLocation();
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -543,7 +544,9 @@ export function DashboardLayout({ role, children }: { role: UserRole; children: 
           </header>
 
           <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-[calc(6rem+env(safe-area-inset-bottom))] lg:pb-8 max-w-7xl w-full mx-auto min-w-0">
-            {children}
+            <div key={location.pathname} className="animate-pageEnter">
+              {children}
+            </div>
           </main>
 
           <nav aria-label="Mobile navigation" className="no-print lg:hidden fixed bottom-0 inset-x-0 z-30 rounded-t-2xl bg-white/95 dark:bg-[#18181B]/95 backdrop-blur-lg border-t border-[#E2E8F0]/90 dark:border-[#3F3F46]/90 shadow-[0_-8px_32px_rgba(15,23,42,0.09)] dark:shadow-[0_-8px_32px_rgba(0,0,0,0.5)] grid grid-cols-5 px-2 pt-1.5 pb-safe">
