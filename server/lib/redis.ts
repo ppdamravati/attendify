@@ -504,3 +504,41 @@ export async function redisAcquireCooldownLock(scope: string, ttlSeconds = 300):
   }, 1);
   return res.ok ? Boolean(res.value) : false;
 }
+
+const localLastPresenceTouchMs = new Map<string, number>();
+
+/**
+ * Records an estimated user activity timestamp in an Upstash Redis sorted set (throttled per user to 25s).
+ * Safely no-ops if Redis is offline.
+ */
+export async function touchUserPresenceHeartbeat(userId: string): Promise<void> {
+  if (!userId) return;
+  const nowMs = Date.now();
+  const prevMs = localLastPresenceTouchMs.get(userId) ?? 0;
+  if (nowMs - prevMs < 25_000) return;
+  localLastPresenceTouchMs.set(userId, nowMs);
+  if (localLastPresenceTouchMs.size > 2000) {
+    const cutoff = nowMs - 30 * 60_000;
+    for (const [uid, ts] of localLastPresenceTouchMs.entries()) {
+      if (ts < cutoff) localLastPresenceTouchMs.delete(uid);
+    }
+  }
+
+  const key = `${getRedisKeyPrefix()}:live_presence_users`;
+  await withRedisGuard(async (r) => {
+    await r.zadd(key, { score: nowMs, member: userId });
+    await r.zremrangebyscore(key, 0, nowMs - 31 * 60_000);
+    await r.expire(key, 2400);
+    return true;
+  }, 3);
+}
+
+export async function getRedisRecentActiveUserIds(sinceMs: number): Promise<string[]> {
+  const key = `${getRedisKeyPrefix()}:live_presence_users`;
+  const res = await withRedisGuard(async (r) => {
+    const members = await r.zrange<string[]>(key, sinceMs, '+inf', { byScore: true });
+    return Array.isArray(members) ? members : [];
+  }, 1);
+  if (res.ok) return res.value;
+  return [];
+}

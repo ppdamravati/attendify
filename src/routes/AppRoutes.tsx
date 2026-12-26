@@ -65,6 +65,7 @@ const StudentEligibilityPage = lazyWithRetry(() => import('../pages/student/Stud
 const StudentQrCheckinPage = lazyWithRetry(() => import('../pages/student/StudentEligibilityAndQrPage').then((m) => ({ default: m.StudentQrCheckinPage })));
 
 const AdminOverviewPage = lazyWithRetry(() => import('../pages/admin/AdminOverviewPage').then((m) => ({ default: m.AdminOverviewPage })));
+const AdminLiveActivityPage = lazyWithRetry(() => import('../pages/admin/AdminLiveActivityPage').then((m) => ({ default: m.AdminLiveActivityPage })));
 const AdminSecurityCenterPage = lazyWithRetry(() => import('../pages/admin/AdminSecurityCenterPage').then((m) => ({ default: m.AdminSecurityCenterPage })));
 const AdminAndroidReleasesPage = lazyWithRetry(() => import('../pages/admin/AdminAndroidReleasesPage').then((m) => ({ default: m.AdminAndroidReleasesPage })));
 const AdminSystemHealthPage = lazyWithRetry(() => import('../pages/admin/AdminSystemHealthPage').then((m) => ({ default: m.AdminSystemHealthPage })));
@@ -176,6 +177,7 @@ export function AppRoutes() {
         <Route path="/admin" element={<Navigate to="/admin/dashboard" replace />} />
         <Route element={<ProtectedRoute allowedRoles={['admin']} />}>
           <Route path="/admin/dashboard" element={<AdminOverviewPage />} />
+          <Route path="/admin/live-activity" element={<AdminLiveActivityPage />} />
           <Route path="/admin/system-health" element={<AdminSystemHealthPage />} />
           <Route path="/admin/security-center" element={<AdminSecurityCenterPage />} />
           <Route path="/admin/releases" element={<AdminAndroidReleasesPage />} />

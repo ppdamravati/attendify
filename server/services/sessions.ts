@@ -2,6 +2,18 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getCachedInstitutionSettings, getServerDb } from '../lib/env';
 import { constantTimeEqualHex, generateOpaqueToken, hashToken, sha256Hex } from '../lib/crypto';
 import { getRedisKeyPrefix, redisDeleteKeys, redisGetJson, redisSetJson } from '../lib/redis';
+import * as redisMod from '../lib/redis';
+
+async function safeTouchPresenceHeartbeat(userId: string): Promise<void> {
+  try {
+    const fn = (redisMod as Record<string, unknown>).touchUserPresenceHeartbeat;
+    if (typeof fn === 'function') {
+      await (fn as (id: string) => Promise<void>)(userId);
+    }
+  } catch {
+    // Graceful no-op under partial test mocks or Redis hiccups
+  }
+}
 import {
   appendSetCookieHeader,
   buildSessionCookie,
@@ -154,6 +166,9 @@ export async function getSessionFromRequest(
       cached.absoluteExpiresAtMs > nowMs &&
       !['suspended', 'inactive', 'disabled'].includes(cached.context.profileStatus)
     ) {
+      if (options?.touchActivity !== false) {
+        await safeTouchPresenceHeartbeat(cached.context.userId);
+      }
       return cached.context;
     }
 
@@ -240,7 +255,7 @@ export async function getSessionFromRequest(
               .maybeSingle()
           : Promise.resolve({ data: null }),
       options?.touchActivity !== false &&
-      now.getTime() - new Date(sessionRow.last_activity_at).getTime() > 5 * 60_000
+      now.getTime() - new Date(sessionRow.last_activity_at).getTime() > 60_000
         ? (async () => {
             const settings = await getCachedInstitutionSettings();
             const idleMinutes = Number(settings?.auth_session_idle_minutes ?? 120);
@@ -252,6 +267,9 @@ export async function getSessionFromRequest(
               })
               .eq('id', sessionRow.id);
           })()
+        : Promise.resolve(),
+      options?.touchActivity !== false && !sessionRow.is_restricted
+        ? safeTouchPresenceHeartbeat(profile.id)
         : Promise.resolve(),
     ]);
 

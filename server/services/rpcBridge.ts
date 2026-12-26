@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { getServerDb } from '../lib/env';
-import { sendJson } from '../lib/http';
+import { logSecurityEvent, sendJson } from '../lib/http';
 import { invalidateAttendanceMutationCaches, invalidateNotificationUnreadCache, invalidateTimetableCaches } from '../lib/redis';
 import { enqueueBackgroundJob } from './qstash';
 import type { ActiveSessionContext } from './sessions';
@@ -185,6 +185,17 @@ export async function executeSubmitAttendanceAtomic(params: {
       entity_id: sessRow.id,
       metadata: { subject_id: pSubjectId, division_id: pDivisionId, batch_id: pBatchId, session_date: pSessionDate },
     }),
+    logSecurityEvent({
+      actorId: session.userId,
+      actorEmail: session.email,
+      actorRole: session.role,
+      eventType: 'ATTENDANCE_SUBMITTED',
+      outcome: 'success',
+      severity: 'info',
+      targetResource: `attendance_session:${sessRow.id}`,
+      metadata: { subject_name: subjectName, session_date: pSessionDate, record_count: insertRows.length },
+      idempotencyKey: `att_submit:${sessRow.id}`,
+    }),
     invalidateAttendanceMutationCaches({ studentIds, teacherId }),
     ...notifRows.map((n) => invalidateNotificationUnreadCache(n.user_id)),
     notifRows.length > 0
@@ -296,6 +307,17 @@ export async function handleGatewayRpc(
         entity_id: rec.id,
         metadata: { old_status: rec.status, new_status: pNewStatus, reason: pReason },
       }),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: 'ATTENDANCE_EDITED_IN_WINDOW',
+        outcome: 'success',
+        severity: 'info',
+        targetResource: `attendance_record:${rec.id}`,
+        metadata: { old_status: rec.status, new_status: pNewStatus },
+        idempotencyKey: `att_edit:${rec.id}:${pNewStatus}:${Math.floor(Date.now() / 5_000)}`,
+      }),
       invalidateAttendanceMutationCaches({ studentIds: [rec.student_id], teacherId: sess.teacher_id }),
     ]);
 
@@ -393,14 +415,27 @@ export async function handleGatewayRpc(
       await invalidateAttendanceMutationCaches({ studentIds: [], teacherId: sess.teacher_id });
     }
 
-    await db.from('activity_logs').insert({
-      actor_id: session.userId,
-      actor_role: session.role,
-      action: 'CORRECTION_SUBMITTED',
-      entity_type: 'attendance_correction',
-      entity_id: corrRow.id,
-      metadata: { original: rec.status, updated: pUpdatedStatus, auto_approved: autoApproved },
-    });
+    await Promise.all([
+      db.from('activity_logs').insert({
+        actor_id: session.userId,
+        actor_role: session.role,
+        action: 'CORRECTION_SUBMITTED',
+        entity_type: 'attendance_correction',
+        entity_id: corrRow.id,
+        metadata: { original: rec.status, updated: pUpdatedStatus, auto_approved: autoApproved },
+      }),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: 'CORRECTION_SUBMITTED',
+        outcome: 'success',
+        severity: 'info',
+        targetResource: `attendance_correction:${corrRow.id}`,
+        metadata: { original: rec.status, updated: pUpdatedStatus, auto_approved: autoApproved },
+        idempotencyKey: `corr_sub:${corrRow.id}`,
+      }),
+    ]);
 
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
@@ -478,6 +513,17 @@ export async function handleGatewayRpc(
         entity_type: 'attendance_correction',
         entity_id: pCorrectionId,
         metadata: { record_id: corr.record_id, new_status: corr.updated_status },
+      }),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: `CORRECTION_${pDecision.toUpperCase()}`,
+        outcome: 'success',
+        severity: 'info',
+        targetResource: `attendance_correction:${pCorrectionId}`,
+        metadata: { original_status: corr.original_status, updated_status: corr.updated_status },
+        idempotencyKey: `corr_rev:${pCorrectionId}:${pDecision}`,
       }),
       invalidateAttendanceMutationCaches({ studentIds: [corr.student_id], teacherId: corr.teacher_id }),
       stRow?.profile_id ? invalidateNotificationUnreadCache(stRow.profile_id) : Promise.resolve(),
@@ -637,6 +683,17 @@ export async function handleGatewayRpc(
         entity_type: 'leave_application',
         entity_id: pLeaveId,
         metadata: { student_id: leave.student_id, auto_updated_records: updatedCount },
+      }),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: `LEAVE_${finalStatus.toUpperCase()}`,
+        outcome: 'success',
+        severity: 'info',
+        targetResource: `leave_application:${pLeaveId}`,
+        metadata: { status: finalStatus, auto_updated_records: updatedCount },
+        idempotencyKey: `leave_rev:${pLeaveId}:${finalStatus}:${Math.floor(Date.now() / 5_000)}`,
       }),
       invalidateAttendanceMutationCaches({ studentIds: [leave.student_id], teacherId: null }),
       stRow?.profile_id ? invalidateNotificationUnreadCache(stRow.profile_id) : Promise.resolve(),
@@ -1004,6 +1061,17 @@ export async function handleGatewayRpc(
         entity_type: 'subject',
         entity_id: pSubjectId,
         metadata: { deleted_sessions: sessionIds.length },
+      }),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: 'ADMIN_ACTION',
+        outcome: 'warning',
+        severity: 'warning',
+        targetResource: `subject:${pSubjectId}`,
+        metadata: { action: 'SUBJECT_DELETED_WITH_ANALYTICS', deleted_sessions: sessionIds.length },
+        idempotencyKey: `subj_del:${pSubjectId}`,
       }),
       invalidateTimetableCaches(),
       invalidateAttendanceMutationCaches({ studentIds: [], teacherId: actorTeacherId }),

@@ -714,6 +714,36 @@ async function redisAcquireCooldownLock(scope, ttlSeconds = 300) {
   }, 1);
   return res.ok ? Boolean(res.value) : false;
 }
+var localLastPresenceTouchMs = /* @__PURE__ */ new Map();
+async function touchUserPresenceHeartbeat(userId) {
+  if (!userId) return;
+  const nowMs = Date.now();
+  const prevMs = localLastPresenceTouchMs.get(userId) ?? 0;
+  if (nowMs - prevMs < 25e3) return;
+  localLastPresenceTouchMs.set(userId, nowMs);
+  if (localLastPresenceTouchMs.size > 2e3) {
+    const cutoff = nowMs - 30 * 6e4;
+    for (const [uid, ts] of localLastPresenceTouchMs.entries()) {
+      if (ts < cutoff) localLastPresenceTouchMs.delete(uid);
+    }
+  }
+  const key = `${getRedisKeyPrefix()}:live_presence_users`;
+  await withRedisGuard(async (r) => {
+    await r.zadd(key, { score: nowMs, member: userId });
+    await r.zremrangebyscore(key, 0, nowMs - 31 * 6e4);
+    await r.expire(key, 2400);
+    return true;
+  }, 3);
+}
+async function getRedisRecentActiveUserIds(sinceMs) {
+  const key = `${getRedisKeyPrefix()}:live_presence_users`;
+  const res = await withRedisGuard(async (r) => {
+    const members = await r.zrange(key, sinceMs, "+inf", { byScore: true });
+    return Array.isArray(members) ? members : [];
+  }, 1);
+  if (res.ok) return res.value;
+  return [];
+}
 
 // server/lib/http.ts
 var backgroundTasksStorage = new AsyncLocalStorage();
@@ -1052,10 +1082,67 @@ function runInBackground(task, options) {
     waitUntil(promise);
   }
 }
+var SENSITIVE_AUDIT_KEY_PATTERN = /password|otp|token|secret|recovery_?code|private_?key|authorization|cookie|session_?id|raw_?ip|document_?content|file_?content/i;
+var IPV4_OR_IPV6_PATTERN = /(?:\b(?:\d{1,3}\.){3}\d{1,3}\b)|(?:[a-f0-9]{0,4}:){3,7}[a-f0-9]{0,4}/gi;
+function sanitizeAuditMetadata(raw) {
+  if (!raw || typeof raw !== "object") return {};
+  const clean = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (SENSITIVE_AUDIT_KEY_PATTERN.test(k)) continue;
+    if (v === null || v === void 0) continue;
+    if (typeof v === "string") {
+      clean[k] = v.replace(IPV4_OR_IPV6_PATTERN, "[redacted-network]").slice(0, 240);
+    } else if (typeof v === "number" || typeof v === "boolean") {
+      clean[k] = v;
+    } else if (Array.isArray(v)) {
+      clean[k] = v.slice(0, 12).map(
+        (item) => typeof item === "string" ? item.replace(IPV4_OR_IPV6_PATTERN, "[redacted-network]").slice(0, 80) : typeof item === "number" || typeof item === "boolean" ? item : String(item).slice(0, 40)
+      );
+    } else if (typeof v === "object") {
+      clean[k] = sanitizeAuditMetadata(v);
+    }
+  }
+  return clean;
+}
+function inferSecurityOutcome(eventType, severity) {
+  const upper = eventType.toUpperCase();
+  if (upper.includes("BLOCKED") || upper.includes("REJECTED") || upper.includes("DENIED")) {
+    return "blocked";
+  }
+  if (upper.includes("FAILED") || upper.includes("FAILURE") || upper.includes("REUSE_REVOKED")) {
+    return "failure";
+  }
+  if (severity === "warning" || severity === "high" || severity === "critical") {
+    return "warning";
+  }
+  return "success";
+}
 async function logSecurityEvent(params) {
   try {
     const db = getServerDb();
-    const { error } = await db.from("security_audit_logs").insert({
+    const safeOutcome = params.outcome ?? inferSecurityOutcome(params.eventType, params.severity);
+    const safeIdempotency = params.idempotencyKey ? params.idempotencyKey.trim().slice(0, 140) : null;
+    const safeMetadata = sanitizeAuditMetadata(params.metadata);
+    if (safeIdempotency) {
+      const dedupeKey = `${getRedisKeyPrefix()}:audit_idem:${sha256Hex(safeIdempotency)}`;
+      let dedupeHit = false;
+      try {
+        const guardFn = withRedisGuard;
+        if (typeof guardFn === "function") {
+          const seenRes = await guardFn(async (client) => {
+            const setRes = await client.set(dedupeKey, "1", { nx: true, ex: 120 });
+            return setRes === null;
+          }, 1);
+          dedupeHit = Boolean(seenRes.ok && seenRes.value);
+        }
+      } catch {
+        dedupeHit = false;
+      }
+      if (dedupeHit) {
+        return true;
+      }
+    }
+    const baseRow = {
       actor_id: params.actorId ?? null,
       actor_email: params.actorEmail ?? null,
       actor_role: params.actorRole ?? null,
@@ -1066,8 +1153,19 @@ async function logSecurityEvent(params) {
       ip_hash: params.ipHash ?? null,
       user_agent: params.userAgent ?? null,
       aal_level: params.aalLevel ?? null,
-      metadata: params.metadata ?? {}
-    });
+      metadata: safeMetadata
+    };
+    const enrichedRow = {
+      ...baseRow,
+      outcome: safeOutcome,
+      ...safeIdempotency ? { idempotency_key: safeIdempotency } : {}
+    };
+    const auditTable = db.from("security_audit_logs");
+    let { error } = safeIdempotency && typeof auditTable.upsert === "function" ? await auditTable.upsert(enrichedRow, { onConflict: "idempotency_key", ignoreDuplicates: true }) : await auditTable.insert(enrichedRow);
+    if (error && /outcome|idempotency_key|column|42703/i.test(error.message ?? "")) {
+      const fallbackRes = await db.from("security_audit_logs").insert(baseRow);
+      error = fallbackRes.error;
+    }
     if (error) {
       console.error(`[security_audit_logs] insert error (${params.eventType}):`, error.message);
       return false;
@@ -1133,6 +1231,15 @@ function hasForbiddenSelectEmbedding(selectExpr, scope) {
 }
 
 // server/services/sessions.ts
+async function safeTouchPresenceHeartbeat(userId) {
+  try {
+    const fn = touchUserPresenceHeartbeat;
+    if (typeof fn === "function") {
+      await fn(userId);
+    }
+  } catch {
+  }
+}
 var SESSION_CACHE_TTL_SEC = 60;
 var inflightSessionLookups = /* @__PURE__ */ new Map();
 function sessionCacheKey(tokenHash) {
@@ -1204,6 +1311,9 @@ async function getSessionFromRequest(req, options) {
     const cached = await redisGetJson(cacheKey);
     const nowMs = Date.now();
     if (cached?.context && !cached.context.isRestricted && (cached.context.authChannel ?? "web_cookie") === expectedChannel && cached.idleExpiresAtMs > nowMs && cached.absoluteExpiresAtMs > nowMs && !["suspended", "inactive", "disabled"].includes(cached.context.profileStatus)) {
+      if (options?.touchActivity !== false) {
+        await safeTouchPresenceHeartbeat(cached.context.userId);
+      }
       return cached.context;
     }
     const existing = inflightSessionLookups.get(tokenHash);
@@ -1235,14 +1345,15 @@ async function getSessionFromRequest(req, options) {
     }
     const [roleEntityRes] = await Promise.all([
       profile.role === "teacher" ? db.from("teachers").select("id").eq("profile_id", profile.id).eq("approval_status", "approved").eq("is_active", true).maybeSingle() : profile.role === "student" ? db.from("students").select("id, division_id, academic_year_id, semester_id, course_id").eq("profile_id", profile.id).eq("verification_status", "verified").eq("is_active", true).maybeSingle() : Promise.resolve({ data: null }),
-      options?.touchActivity !== false && now.getTime() - new Date(sessionRow.last_activity_at).getTime() > 5 * 6e4 ? (async () => {
+      options?.touchActivity !== false && now.getTime() - new Date(sessionRow.last_activity_at).getTime() > 6e4 ? (async () => {
         const settings = await getCachedInstitutionSettings();
         const idleMinutes = Number(settings?.auth_session_idle_minutes ?? 120);
         await db.from("auth_sessions").update({
           last_activity_at: now.toISOString(),
           idle_expires_at: new Date(now.getTime() + idleMinutes * 6e4).toISOString()
         }).eq("id", sessionRow.id);
-      })() : Promise.resolve()
+      })() : Promise.resolve(),
+      options?.touchActivity !== false && !sessionRow.is_restricted ? safeTouchPresenceHeartbeat(profile.id) : Promise.resolve()
     ]);
     const mfaNode = profile.mfa_totp_factors;
     const hasVerifiedMfa = Array.isArray(mfaNode) ? mfaNode.some((f) => Boolean(f?.verified_at)) : Boolean(mfaNode?.verified_at);
@@ -4156,6 +4267,7 @@ async function handleAuthRoute(subPath, req, res) {
         logSecurityEvent({
           actorEmail: email,
           eventType: "LOGIN_FAILED_UNKNOWN",
+          outcome: "failure",
           severity: "warning",
           ipHash,
           userAgent: ua
@@ -4224,6 +4336,7 @@ async function handleAuthRoute(subPath, req, res) {
           actorEmail: email,
           actorRole: profile.role,
           eventType: "LOGIN_FAILED",
+          outcome: "failure",
           severity: "warning",
           targetUserId: profile.id,
           ipHash,
@@ -4251,6 +4364,18 @@ async function handleAuthRoute(subPath, req, res) {
       }), true;
     }
     if (["suspended", "inactive", "disabled"].includes(profile.status)) {
+      await logSecurityEvent({
+        actorId: profile.id,
+        actorEmail: email,
+        actorRole: profile.role,
+        eventType: "LOGIN_BLOCKED_ACCOUNT_STATUS",
+        outcome: "blocked",
+        severity: "warning",
+        targetUserId: profile.id,
+        ipHash,
+        userAgent: ua,
+        metadata: { status: profile.status }
+      });
       return sendJson(res, 403, {
         error: "Your account is currently suspended or disabled.",
         redirectStatus: "suspended"
@@ -4980,9 +5105,23 @@ async function handleAuthRoute(subPath, req, res) {
       must_change_password: false,
       password_set_at: (/* @__PURE__ */ new Date()).toISOString()
     }).eq("id", session.userId);
+    const ipHash2 = getIpHash(req);
+    const ua2 = getUserAgentLabel(req);
     await Promise.all([
       revokeUserSessions(session.userId, session.sessionId, "Password updated by user"),
-      revokeTrustedDevicesForUser(session.userId, "Password updated by user")
+      revokeTrustedDevicesForUser(session.userId, "Password updated by user"),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: "PASSWORD_CHANGED",
+        outcome: "success",
+        severity: "info",
+        targetUserId: session.userId,
+        ipHash: ipHash2,
+        userAgent: ua2,
+        idempotencyKey: `pwd_chg:${session.userId}:${Math.floor(Date.now() / 15e3)}`
+      })
     ]);
     appendSetCookieHeader(res, clearTrustedDeviceCookie(req));
     const { data: prof } = await db.from("profiles").select("full_name").eq("id", session.userId).maybeSingle();
@@ -5163,6 +5302,18 @@ async function handleAuthRoute(subPath, req, res) {
         return sendJson(res, 403, { error: "Invalid CSRF header." }), true;
       }
       await revokeCurrentSession(req, res);
+      await logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: "NATIVE_LOGOUT",
+        outcome: "success",
+        severity: "info",
+        targetUserId: session.userId,
+        ipHash: getIpHash(req),
+        userAgent: getUserAgentLabel(req),
+        idempotencyKey: `native_logout:${session.sessionId}`
+      });
     }
     await revokeNativeRefreshToken({
       refreshToken,
@@ -5173,10 +5324,38 @@ async function handleAuthRoute(subPath, req, res) {
     return true;
   }
   if (subPath === "/logout" && req.method === "POST") {
+    const session = await getSessionFromRequest(req, { allowRestricted: true });
     const body = await readJsonBody(req).catch(() => ({}));
     const forgetDevice = Boolean(body.forgetDevice);
     const refreshToken = typeof body.refreshToken === "string" ? body.refreshToken : void 0;
     await revokeCurrentSession(req, res);
+    if (session) {
+      const ipHash2 = getIpHash(req);
+      const ua2 = getUserAgentLabel(req);
+      await Promise.all([
+        logSecurityEvent({
+          actorId: session.userId,
+          actorEmail: session.email,
+          actorRole: session.role,
+          eventType: "USER_LOGOUT",
+          outcome: "success",
+          severity: "info",
+          targetUserId: session.userId,
+          ipHash: ipHash2,
+          userAgent: ua2,
+          metadata: { forgotDevice: forgetDevice },
+          idempotencyKey: `logout:${session.sessionId}`
+        }),
+        db.from("login_history").insert({
+          user_id: session.userId,
+          role: session.role,
+          event_type: "logout",
+          status: "success",
+          ip_hash: ipHash2,
+          user_agent: ua2
+        })
+      ]);
+    }
     if (refreshToken) {
       await revokeNativeRefreshToken({ refreshToken, reason: "User signed out" });
     }
@@ -5496,6 +5675,471 @@ async function recordPresenceAttempt(params) {
   } catch (err) {
     console.error("[presence-guard-attempt-log-error]", err instanceof Error ? err.message : err);
   }
+}
+
+// server/services/liveActivity.ts
+import { z as z2 } from "zod";
+var QuerySchema = z2.object({
+  page: z2.coerce.number().int().min(1).max(200).default(1),
+  pageSize: z2.coerce.number().int().min(10).max(50).default(25),
+  search: z2.string().trim().max(120).default(""),
+  role: z2.enum(["all", "admin", "teacher", "student", "hod", "parent"]).default("all"),
+  eventCategory: z2.enum([
+    "all",
+    "auth_success",
+    "auth_logout",
+    "auth_failure",
+    "account_status",
+    "password_change",
+    "mfa_change",
+    "attendance_submission",
+    "attendance_correction",
+    "leave_decision",
+    "admin_action"
+  ]).default("all"),
+  outcome: z2.enum(["all", "success", "failure", "blocked", "warning", "info"]).default("all"),
+  range: z2.enum(["1h", "24h", "7d", "30d", "custom"]).default("24h"),
+  from: z2.string().trim().max(64).optional(),
+  to: z2.string().trim().max(64).optional()
+});
+var PENDING_STATUSES = /* @__PURE__ */ new Set([
+  "pending",
+  "pending_email_verification",
+  "pending_password_setup",
+  "pending_admin_approval"
+]);
+var LOGIN_SUCCESS_EVENTS = /* @__PURE__ */ new Set([
+  "LOGIN_SUCCESS",
+  "LOGIN_SUCCESS_TRUSTED_DEVICE",
+  "LOGIN_EMAIL_VERIFIED",
+  "MFA_VERIFIED_AAL2",
+  "NATIVE_TOKEN_ISSUED"
+]);
+var LOGOUT_EVENTS = /* @__PURE__ */ new Set(["USER_LOGOUT", "NATIVE_LOGOUT"]);
+var LOGIN_FAILURE_EVENTS = /* @__PURE__ */ new Set([
+  "LOGIN_FAILED_UNKNOWN",
+  "LOGIN_FAILED",
+  "LOGIN_BLOCKED_ACCOUNT_STATUS",
+  "MFA_VERIFICATION_FAILED",
+  "REGISTRATION_OTP_FAILED",
+  "NATIVE_AUTH_CODE_REPLAY_DETECTED",
+  "NATIVE_PKCE_VERIFICATION_FAILED",
+  "NATIVE_REFRESH_REUSE_REVOKED"
+]);
+var FORBIDDEN_SUMMARY_KEYS = /* @__PURE__ */ new Set([
+  "password",
+  "password_hash",
+  "newpassword",
+  "otp",
+  "otp_hash",
+  "code",
+  "token",
+  "refresh_token",
+  "access_token",
+  "csrf_token",
+  "secret",
+  "totp_secret",
+  "mfa_secret",
+  "recovery_code",
+  "session_id",
+  "session_token",
+  "cookie",
+  "private_key",
+  "document_content",
+  "attachment_body"
+]);
+var IPV4_REGEX = /\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b/g;
+var IPV6_REGEX = /\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\b/g;
+var EMAIL_REGEX = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+var SECRET_PATTERN_REGEX = /\b(?:eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{6,})?|(?:password|otp|token|secret|session_id|totp_secret|recovery_code)\s*[:=]\s*\S+)\b/gi;
+function redactSensitiveText(raw) {
+  return raw.replace(SECRET_PATTERN_REGEX, "[REDACTED]").replace(IPV4_REGEX, "[REDACTED_IP]").replace(IPV6_REGEX, "[REDACTED_IP]").replace(EMAIL_REGEX, (email) => maskEmail(email)).slice(0, 260);
+}
+function classifyEventCategory(rawType) {
+  const upper = rawType.toUpperCase();
+  if (LOGOUT_EVENTS.has(upper)) return "auth_logout";
+  if (LOGIN_FAILURE_EVENTS.has(upper) || upper === "OTA_SIGNATURE_REJECTED") return "auth_failure";
+  if (LOGIN_SUCCESS_EVENTS.has(upper) || upper === "NATIVE_AUTH_CODE_ISSUED") return "auth_success";
+  if (upper === "PASSWORD_CHANGED" || upper === "PASSWORD_RESET_COMPLETED" || upper === "LEGACY_CREDENTIAL_MIGRATED_ARGON2ID") {
+    return "password_change";
+  }
+  if (upper === "TOTP_MFA_ENABLED" || upper === "TOTP_MFA_DISABLED" || upper === "TRUSTED_DEVICE_REVOKED" || upper === "ALL_TRUSTED_DEVICES_REVOKED" || upper === "ADMIN_REVOKED_SESSIONS" || upper.startsWith("MFA_")) {
+    return "mfa_change";
+  }
+  if (upper === "ACCOUNT_SUSPENDED" || upper === "ACCOUNT_REACTIVATED" || upper.startsWith("ADMIN_REGISTRATION_") || upper === "STUDENT_REGISTRATION_SUBMITTED" || upper === "ATTENDANCE_DEVICE_REQUEST_REVIEWED") {
+    return "account_status";
+  }
+  if (upper === "ATTENDANCE_SUBMITTED" || upper === "PRESENCE_SESSION_STARTED" || upper === "ATTENDANCE_DEVICE_REGISTERED" || upper === "ANDROID_KEYSTORE_DEVICE_REGISTERED") {
+    return "attendance_submission";
+  }
+  if (upper === "ATTENDANCE_EDITED_IN_WINDOW" || upper.startsWith("CORRECTION_") || upper === "PRESENCE_EXCEPTION_RESOLVED") {
+    return "attendance_correction";
+  }
+  if (upper.startsWith("LEAVE_")) return "leave_decision";
+  return "admin_action";
+}
+function formatEventLabel(rawType) {
+  const map = {
+    LOGIN_SUCCESS: "Sign-In Verified",
+    LOGIN_SUCCESS_TRUSTED_DEVICE: "Sign-In (Trusted Device)",
+    LOGIN_EMAIL_VERIFIED: "Sign-In (Email OTP)",
+    MFA_VERIFIED_AAL2: "Admin MFA Verified",
+    NATIVE_TOKEN_ISSUED: "Mobile Sign-In Completed",
+    NATIVE_AUTH_CODE_ISSUED: "Mobile Auth Code Issued",
+    USER_LOGOUT: "Signed Out",
+    NATIVE_LOGOUT: "Mobile App Signed Out",
+    LOGIN_FAILED: "Failed Sign-In",
+    LOGIN_FAILED_UNKNOWN: "Failed Sign-In (Unknown Account)",
+    LOGIN_BLOCKED_ACCOUNT_STATUS: "Blocked Sign-In (Inactive/Suspended)",
+    MFA_VERIFICATION_FAILED: "Failed MFA Verification",
+    REGISTRATION_OTP_FAILED: "Failed Registration OTP",
+    ACCOUNT_SUSPENDED: "Account Suspended",
+    ACCOUNT_REACTIVATED: "Account Reactivated",
+    ADMIN_REGISTRATION_APPROVED: "Registration Approved",
+    ADMIN_REGISTRATION_REJECTED: "Registration Rejected",
+    STUDENT_REGISTRATION_SUBMITTED: "Student Registration Submitted",
+    PASSWORD_CHANGED: "Password Changed",
+    PASSWORD_RESET_COMPLETED: "Password Reset Completed",
+    TOTP_MFA_ENABLED: "TOTP MFA Enabled",
+    TRUSTED_DEVICE_REVOKED: "Trusted Device Revoked",
+    ALL_TRUSTED_DEVICES_REVOKED: "All Trusted Devices Revoked",
+    ADMIN_REVOKED_SESSIONS: "Sessions Revoked by Admin",
+    ATTENDANCE_SUBMITTED: "Attendance Submitted",
+    ATTENDANCE_EDITED_IN_WINDOW: "Attendance Edited",
+    PRESENCE_SESSION_STARTED: "PresenceGuard Live Session Started",
+    PRESENCE_EXCEPTION_RESOLVED: "PresenceGuard Exception Resolved",
+    CORRECTION_SUBMITTED: "Correction Requested",
+    CORRECTION_APPROVED: "Correction Approved",
+    CORRECTION_REJECTED: "Correction Rejected",
+    LEAVE_APPROVED: "Leave Approved",
+    LEAVE_REJECTED: "Leave Rejected",
+    LEAVE_FORWARDED_TO_HOD: "Leave Forwarded to HOD",
+    CAMPUS_SECURITY_UPDATED: "Campus Geofence Policy Updated",
+    CAMPUS_LOCATION_SAVED: "Campus Location Saved",
+    CAMPUS_LOCATION_DELETED: "Campus Location Deleted",
+    ADMIN_ACTION: "Administrator Action",
+    SUBJECT_DELETED_WITH_ANALYTICS: "Subject & Analytics Deleted"
+  };
+  const upper = rawType.toUpperCase();
+  if (map[upper]) return map[upper];
+  return upper.toLowerCase().split("_").filter(Boolean).map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(" ");
+}
+function buildSafeSummary(eventType, targetResource, rawMeta) {
+  const safeMeta = sanitizeAuditMetadata(
+    rawMeta && typeof rawMeta === "object" && !Array.isArray(rawMeta) ? Object.fromEntries(
+      Object.entries(rawMeta).filter(
+        ([k]) => !FORBIDDEN_SUMMARY_KEYS.has(k.toLowerCase())
+      )
+    ) : void 0
+  );
+  const upper = eventType.toUpperCase();
+  if (upper === "ATTENDANCE_SUBMITTED" && safeMeta) {
+    const subj = safeMeta.subject_name ? String(safeMeta.subject_name) : "Lecture session";
+    const dt = safeMeta.session_date ? ` on ${String(safeMeta.session_date)}` : "";
+    const count = typeof safeMeta.record_count === "number" ? ` (${safeMeta.record_count} students)` : "";
+    return redactSensitiveText(`${subj}${dt}${count}`);
+  }
+  if (upper === "ATTENDANCE_EDITED_IN_WINDOW" && safeMeta) {
+    const fromSt = safeMeta.old_status ?? safeMeta.original_status;
+    const toSt = safeMeta.new_status ?? safeMeta.updated_status;
+    if (fromSt && toSt) {
+      return redactSensitiveText(`Changed status from ${String(fromSt)} to ${String(toSt)}`);
+    }
+  }
+  if (upper.startsWith("CORRECTION_") && safeMeta) {
+    const fromSt = safeMeta.original ?? safeMeta.original_status;
+    const toSt = safeMeta.updated ?? safeMeta.new_status ?? safeMeta.updated_status;
+    if (fromSt && toSt) {
+      return redactSensitiveText(`Correction (${String(fromSt)} -> ${String(toSt)})`);
+    }
+  }
+  if (upper.startsWith("LEAVE_") && safeMeta) {
+    const count = typeof safeMeta.auto_updated_records === "number" ? ` (${safeMeta.auto_updated_records} lecture record(s) synced)` : "";
+    return redactSensitiveText(`Leave status updated${count}`);
+  }
+  if (upper === "ADMIN_ACTION" && safeMeta) {
+    const method = safeMeta.method ? String(safeMeta.method).toUpperCase() : "";
+    const target = safeMeta.target ?? targetResource ?? "resource";
+    return redactSensitiveText(`${method ? `${method} on ` : ""}${String(target)}`);
+  }
+  const parts = [];
+  if (targetResource && !targetResource.includes("@")) {
+    parts.push(`Target: ${targetResource.split(":")[0]}`);
+  }
+  if (safeMeta) {
+    for (const [k, v] of Object.entries(safeMeta)) {
+      if (v === null || v === void 0) continue;
+      if (FORBIDDEN_SUMMARY_KEYS.has(k.toLowerCase())) continue;
+      if (typeof v === "string" && v.length > 0 && v !== "[REDACTED]") {
+        parts.push(`${k}: ${v}`);
+      } else if (typeof v === "number" || typeof v === "boolean") {
+        parts.push(`${k}: ${String(v)}`);
+      }
+      if (parts.length >= 3) break;
+    }
+  }
+  return redactSensitiveText(parts.length > 0 ? parts.join(" \xB7 ") : formatEventLabel(eventType));
+}
+function resolveDateBounds(input, nowMs) {
+  const maxLookbackMs = 30 * 24 * 60 * 60 * 1e3;
+  let toMs = nowMs;
+  let fromMs = nowMs - 24 * 60 * 60 * 1e3;
+  if (input.range === "1h") fromMs = nowMs - 60 * 60 * 1e3;
+  else if (input.range === "24h") fromMs = nowMs - 24 * 60 * 60 * 1e3;
+  else if (input.range === "7d") fromMs = nowMs - 7 * 24 * 60 * 60 * 1e3;
+  else if (input.range === "30d") fromMs = nowMs - 30 * 24 * 60 * 60 * 1e3;
+  else if (input.range === "custom") {
+    const parsedFrom = input.from ? Date.parse(input.from) : NaN;
+    const parsedTo = input.to ? Date.parse(input.to) : NaN;
+    if (Number.isFinite(parsedTo)) toMs = Math.min(nowMs + 6e4, parsedTo);
+    if (Number.isFinite(parsedFrom)) fromMs = parsedFrom;
+    if (fromMs > toMs) fromMs = toMs - 24 * 60 * 60 * 1e3;
+    if (toMs - fromMs > maxLookbackMs) fromMs = toMs - maxLookbackMs;
+  }
+  if (fromMs < nowMs - maxLookbackMs) {
+    fromMs = nowMs - maxLookbackMs;
+  }
+  return { fromMs, toMs };
+}
+function parseLiveActivityQuery(url) {
+  const parsed = QuerySchema.safeParse({
+    page: url.searchParams.get("page") ?? void 0,
+    pageSize: url.searchParams.get("pageSize") ?? void 0,
+    search: url.searchParams.get("search") ?? void 0,
+    role: url.searchParams.get("role") ?? void 0,
+    eventCategory: url.searchParams.get("eventCategory") ?? void 0,
+    outcome: url.searchParams.get("outcome") ?? void 0,
+    range: url.searchParams.get("range") ?? void 0,
+    from: url.searchParams.get("from") ?? void 0,
+    to: url.searchParams.get("to") ?? void 0
+  });
+  if (!parsed.success) {
+    return { ok: false, error: parsed.error.issues[0]?.message ?? "Invalid live activity filter parameters." };
+  }
+  return { ok: true, data: parsed.data };
+}
+async function getLiveActivityDashboardData(input) {
+  return computeLiveActivityData(input, false);
+}
+async function getLiveActivityCsvExport(input) {
+  const result = await computeLiveActivityData(input, true);
+  return buildLiveActivityCsv(result.events);
+}
+async function computeLiveActivityData(input, forCsvExport) {
+  const db = getServerDb();
+  const nowMs = Date.now();
+  const twoMinAgoMs = nowMs - 2 * 60 * 1e3;
+  const fiveMinAgoMs = nowMs - 5 * 60 * 1e3;
+  const thirtyMinAgoMs = nowMs - 30 * 60 * 1e3;
+  const oneHourAgoMs = nowMs - 60 * 60 * 1e3;
+  const twentyFourHoursAgoMs = nowMs - 24 * 60 * 60 * 1e3;
+  const { fromMs, toMs } = resolveDateBounds(input, nowMs);
+  const fromIso = new Date(fromMs).toISOString();
+  const toIso = new Date(toMs).toISOString();
+  const thirtyMinAgoIso = new Date(thirtyMinAgoMs).toISOString();
+  const twentyFourHoursAgoIso = new Date(twentyFourHoursAgoMs).toISOString();
+  const [profilesRes, activeSessionsRes, redisActive2m, redisActive5m, redisActive30m, auth24hRes, secFeedRes, actFeedRes] = await Promise.all([
+    db.from("profiles").select("id, full_name, email, role, status").limit(5e3),
+    db.from("auth_sessions").select("user_id, last_activity_at").is("revoked_at", null).gte("last_activity_at", thirtyMinAgoIso).limit(2e3),
+    getRedisRecentActiveUserIds(twoMinAgoMs),
+    getRedisRecentActiveUserIds(fiveMinAgoMs),
+    getRedisRecentActiveUserIds(thirtyMinAgoMs),
+    db.from("security_audit_logs").select("event_type, created_at").gte("created_at", twentyFourHoursAgoIso).order("created_at", { ascending: false }).limit(2e3),
+    db.from("security_audit_logs").select("*").gte("created_at", fromIso).lte("created_at", toIso).order("created_at", { ascending: false }).limit(500),
+    db.from("activity_logs").select("id, actor_id, actor_role, action, entity_type, entity_id, metadata, created_at").gte("created_at", fromIso).lte("created_at", toIso).order("created_at", { ascending: false }).limit(500)
+  ]);
+  const profiles = profilesRes.data ?? [];
+  const profileMap = new Map(profiles.map((p) => [p.id, p]));
+  const byRole = { admin: 0, teacher: 0, student: 0, hod: 0, parent: 0 };
+  const byStatus = { active: 0, inactive: 0, suspended: 0, disabled: 0, pending: 0, rejected: 0 };
+  for (const p of profiles) {
+    if (p.role in byRole) {
+      byRole[p.role] += 1;
+    }
+    const st = String(p.status ?? "").toLowerCase();
+    if (st === "active") byStatus.active += 1;
+    else if (st === "inactive") byStatus.inactive += 1;
+    else if (st === "suspended") byStatus.suspended += 1;
+    else if (st === "disabled") byStatus.disabled += 1;
+    else if (st === "rejected") byStatus.rejected += 1;
+    else if (PENDING_STATUSES.has(st)) byStatus.pending += 1;
+  }
+  const users2m = /* @__PURE__ */ new Set();
+  const users5m = /* @__PURE__ */ new Set();
+  const users30m = /* @__PURE__ */ new Set();
+  const sessionRows = activeSessionsRes.data ?? [];
+  for (const row of sessionRows) {
+    const ts = Date.parse(row.last_activity_at);
+    if (!Number.isFinite(ts) || !row.user_id) continue;
+    if (ts >= thirtyMinAgoMs) users30m.add(row.user_id);
+    if (ts >= fiveMinAgoMs) users5m.add(row.user_id);
+    if (ts >= twoMinAgoMs) users2m.add(row.user_id);
+  }
+  for (const uid of redisActive30m) {
+    if (uid) users30m.add(uid);
+  }
+  for (const uid of redisActive5m) {
+    if (uid) users5m.add(uid);
+  }
+  for (const uid of redisActive2m) {
+    if (uid) users2m.add(uid);
+  }
+  const authMetrics = {
+    last1h: { logins: 0, logouts: 0, failedSignIns: 0 },
+    last24h: { logins: 0, logouts: 0, failedSignIns: 0 }
+  };
+  for (const row of auth24hRes.data ?? []) {
+    const ts = Date.parse(row.created_at);
+    if (!Number.isFinite(ts)) continue;
+    const upper = String(row.event_type ?? "").toUpperCase();
+    const in1h = ts >= oneHourAgoMs;
+    if (LOGIN_SUCCESS_EVENTS.has(upper)) {
+      authMetrics.last24h.logins += 1;
+      if (in1h) authMetrics.last1h.logins += 1;
+    } else if (LOGOUT_EVENTS.has(upper)) {
+      authMetrics.last24h.logouts += 1;
+      if (in1h) authMetrics.last1h.logouts += 1;
+    } else if (LOGIN_FAILURE_EVENTS.has(upper)) {
+      authMetrics.last24h.failedSignIns += 1;
+      if (in1h) authMetrics.last1h.failedSignIns += 1;
+    }
+  }
+  const secRows = secFeedRes.data ?? [];
+  const actRows = actFeedRes.data ?? [];
+  const seenAuditTargetKeys = /* @__PURE__ */ new Set();
+  const combined = [];
+  for (const row of secRows) {
+    const eventType = String(row.event_type ?? "ADMIN_ACTION");
+    const actorId = row.actor_id ? String(row.actor_id) : null;
+    const prof = actorId ? profileMap.get(actorId) : void 0;
+    const rawEmail = row.actor_email ? String(row.actor_email) : prof?.email ?? null;
+    const actorEmailMasked = rawEmail ? maskEmail(rawEmail) : null;
+    const actorName = redactSensitiveText(
+      prof?.full_name || actorEmailMasked || (actorId ? `User ${actorId.slice(0, 8)}` : "System / Guest")
+    );
+    const role = String(row.actor_role ?? prof?.role ?? "unknown").toLowerCase();
+    const outcomeRaw = typeof row.outcome === "string" ? row.outcome : null;
+    const outcome = outcomeRaw === "success" || outcomeRaw === "failure" || outcomeRaw === "blocked" || outcomeRaw === "warning" || outcomeRaw === "info" ? outcomeRaw : inferSecurityOutcome(eventType, String(row.severity ?? "info"));
+    const targetResource = row.target_resource ? String(row.target_resource) : null;
+    if (targetResource) {
+      seenAuditTargetKeys.add(`${targetResource}:${eventType.toUpperCase()}`);
+    }
+    const rawIpHash = row.ip_hash ? String(row.ip_hash) : "";
+    const networkTag = rawIpHash.length >= 6 ? `iphash:${rawIpHash.slice(0, 8)}` : null;
+    combined.push({
+      id: `sec_${String(row.id ?? `${eventType}_${String(row.created_at ?? "")}`)}`,
+      timestamp: String(row.created_at ?? ""),
+      actorName,
+      actorEmailMasked,
+      role,
+      eventType,
+      eventCategory: classifyEventCategory(eventType),
+      eventLabel: formatEventLabel(eventType),
+      outcome,
+      summary: buildSafeSummary(eventType, targetResource, row.metadata),
+      networkTag,
+      source: "security_audit"
+    });
+  }
+  for (const row of actRows) {
+    const action = String(row.action ?? "ADMIN_ACTION");
+    const entityType = row.entity_type ? String(row.entity_type) : "";
+    const entityId = row.entity_id ? String(row.entity_id) : "";
+    const targetResource = entityType && entityId ? `${entityType}:${entityId}` : entityType || null;
+    const dedupeType = action.toUpperCase() === "SUBJECT_DELETED_WITH_ANALYTICS" ? "ADMIN_ACTION" : action.toUpperCase();
+    if (targetResource && seenAuditTargetKeys.has(`${targetResource}:${dedupeType}`)) {
+      continue;
+    }
+    const actorId = row.actor_id ? String(row.actor_id) : null;
+    const prof = actorId ? profileMap.get(actorId) : void 0;
+    const actorEmailMasked = prof?.email ? maskEmail(prof.email) : null;
+    const actorName = redactSensitiveText(
+      prof?.full_name || actorEmailMasked || (actorId ? `User ${actorId.slice(0, 8)}` : "System")
+    );
+    const role = String(row.actor_role ?? prof?.role ?? "unknown").toLowerCase();
+    combined.push({
+      id: `act_${String(row.id ?? `${action}_${String(row.created_at ?? "")}`)}`,
+      timestamp: String(row.created_at ?? ""),
+      actorName,
+      actorEmailMasked,
+      role,
+      eventType: action,
+      eventCategory: classifyEventCategory(action),
+      eventLabel: formatEventLabel(action),
+      outcome: inferSecurityOutcome(action, "info"),
+      summary: buildSafeSummary(action, targetResource, row.metadata),
+      networkTag: null,
+      source: "activity_log"
+    });
+  }
+  combined.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+  const searchLower = input.search.toLowerCase();
+  const filtered = combined.filter((item) => {
+    if (input.role !== "all" && item.role !== input.role) return false;
+    if (input.eventCategory !== "all" && item.eventCategory !== input.eventCategory) return false;
+    if (input.outcome !== "all" && item.outcome !== input.outcome) return false;
+    if (searchLower) {
+      const hay = `${item.actorName} ${item.actorEmailMasked ?? ""} ${item.role} ${item.eventType} ${item.eventLabel} ${item.outcome} ${item.summary}`.toLowerCase();
+      if (!hay.includes(searchLower)) return false;
+    }
+    return true;
+  });
+  const totalItems = filtered.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / input.pageSize));
+  const safePage = Math.min(input.page, totalPages);
+  const start = (safePage - 1) * input.pageSize;
+  const pageEvents = forCsvExport ? filtered.slice(0, 500) : filtered.slice(start, start + input.pageSize);
+  return {
+    generatedAt: new Date(nowMs).toISOString(),
+    onlinePresenceMode: "estimated",
+    onlinePresenceLabel: "Estimated from authenticated session activity & 10s polling (not persistent WebSockets)",
+    pollIntervalSeconds: 10,
+    accountCounts: {
+      total: profiles.length,
+      byRole,
+      byStatus
+    },
+    presenceCounts: {
+      activeNowEstimated: users2m.size,
+      onlineLast5mEstimated: users5m.size,
+      onlineLast30mEstimated: users30m.size,
+      activeSessionRowsLast30m: sessionRows.length,
+      redisPresenceActiveLast30m: redisActive30m.length
+    },
+    authMetrics,
+    pagination: {
+      page: safePage,
+      pageSize: input.pageSize,
+      totalItems,
+      totalPages,
+      truncatedWindow: secRows.length >= 500 || actRows.length >= 500
+    },
+    events: pageEvents
+  };
+}
+function escapeCsvCell(value) {
+  const safeFormula = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return `"${safeFormula.replace(/"/g, '""')}"`;
+}
+function buildLiveActivityCsv(events) {
+  const headers = ["Timestamp", "Actor", "Email (Masked)", "Role", "Event", "Category", "Outcome", "Summary", "Network Reference"];
+  const lines = [headers.map(escapeCsvCell).join(",")];
+  for (const item of events.slice(0, 500)) {
+    lines.push(
+      [
+        item.timestamp,
+        item.actorName,
+        item.actorEmailMasked ?? "",
+        item.role,
+        item.eventLabel,
+        item.eventCategory,
+        item.outcome,
+        item.summary,
+        item.networkTag ?? ""
+      ].map(escapeCsvCell).join(",")
+    );
+  }
+  return lines.join("\r\n");
 }
 
 // server/services/qstash.ts
@@ -6103,6 +6747,32 @@ async function handleAdminRoute(subPath, req, res) {
   const cfg = getServerConfig();
   const ipHash = getIpHash(req);
   const ua = getUserAgentLabel(req);
+  if ((subPath === "/live-activity" || subPath === "/live-activity/export") && req.method === "GET") {
+    const admin = await requireVerifiedAdmin(req, res, { requireMfa: true });
+    if (!admin) return true;
+    const rl = await consumeRateLimit(`live_activity:${admin.userId}:${ipHash}`, 120, 60, 60);
+    if (!rl.allowed) {
+      return sendJson(res, 429, { error: "Live activity refresh rate exceeded. Wait a few seconds before retrying." }), true;
+    }
+    const reqUrl = new URL(req.url ?? "/api/admin/live-activity", "http://localhost");
+    const parsedQuery = parseLiveActivityQuery(reqUrl);
+    if (!parsedQuery.ok) {
+      return sendJson(res, 400, { error: parsedQuery.error }), true;
+    }
+    if (subPath === "/live-activity/export") {
+      const csv = await getLiveActivityCsvExport(parsedQuery.data);
+      res.statusCode = 200;
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", 'attachment; filename="attendify-live-activity.csv"');
+      res.end(csv);
+      return true;
+    }
+    const payload = await getLiveActivityDashboardData(parsedQuery.data);
+    res.setHeader("Cache-Control", "no-store");
+    sendJson(res, 200, { ok: true, ...payload });
+    return true;
+  }
   if (subPath === "/security/overview" && req.method === "GET") {
     const admin = await requireVerifiedAdmin(req, res);
     if (!admin) return true;
@@ -7668,6 +8338,17 @@ async function executeSubmitAttendanceAtomic(params) {
       entity_id: sessRow.id,
       metadata: { subject_id: pSubjectId, division_id: pDivisionId, batch_id: pBatchId, session_date: pSessionDate }
     }),
+    logSecurityEvent({
+      actorId: session.userId,
+      actorEmail: session.email,
+      actorRole: session.role,
+      eventType: "ATTENDANCE_SUBMITTED",
+      outcome: "success",
+      severity: "info",
+      targetResource: `attendance_session:${sessRow.id}`,
+      metadata: { subject_name: subjectName, session_date: pSessionDate, record_count: insertRows.length },
+      idempotencyKey: `att_submit:${sessRow.id}`
+    }),
     invalidateAttendanceMutationCaches({ studentIds, teacherId }),
     ...notifRows.map((n) => invalidateNotificationUnreadCache(n.user_id)),
     notifRows.length > 0 ? enqueueBackgroundJob({
@@ -7760,6 +8441,17 @@ async function handleGatewayRpc(rpcName, payload, session, res) {
         entity_id: rec.id,
         metadata: { old_status: rec.status, new_status: pNewStatus, reason: pReason }
       }),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: "ATTENDANCE_EDITED_IN_WINDOW",
+        outcome: "success",
+        severity: "info",
+        targetResource: `attendance_record:${rec.id}`,
+        metadata: { old_status: rec.status, new_status: pNewStatus },
+        idempotencyKey: `att_edit:${rec.id}:${pNewStatus}:${Math.floor(Date.now() / 5e3)}`
+      }),
       invalidateAttendanceMutationCaches({ studentIds: [rec.student_id], teacherId: sess.teacher_id })
     ]);
     res.statusCode = 204;
@@ -7838,14 +8530,27 @@ async function handleGatewayRpc(rpcName, payload, session, res) {
       }
       await invalidateAttendanceMutationCaches({ studentIds: [], teacherId: sess.teacher_id });
     }
-    await db.from("activity_logs").insert({
-      actor_id: session.userId,
-      actor_role: session.role,
-      action: "CORRECTION_SUBMITTED",
-      entity_type: "attendance_correction",
-      entity_id: corrRow.id,
-      metadata: { original: rec.status, updated: pUpdatedStatus, auto_approved: autoApproved }
-    });
+    await Promise.all([
+      db.from("activity_logs").insert({
+        actor_id: session.userId,
+        actor_role: session.role,
+        action: "CORRECTION_SUBMITTED",
+        entity_type: "attendance_correction",
+        entity_id: corrRow.id,
+        metadata: { original: rec.status, updated: pUpdatedStatus, auto_approved: autoApproved }
+      }),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: "CORRECTION_SUBMITTED",
+        outcome: "success",
+        severity: "info",
+        targetResource: `attendance_correction:${corrRow.id}`,
+        metadata: { original: rec.status, updated: pUpdatedStatus, auto_approved: autoApproved },
+        idempotencyKey: `corr_sub:${corrRow.id}`
+      })
+    ]);
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify(corrRow.id));
@@ -7908,6 +8613,17 @@ async function handleGatewayRpc(rpcName, payload, session, res) {
         entity_type: "attendance_correction",
         entity_id: pCorrectionId,
         metadata: { record_id: corr.record_id, new_status: corr.updated_status }
+      }),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: `CORRECTION_${pDecision.toUpperCase()}`,
+        outcome: "success",
+        severity: "info",
+        targetResource: `attendance_correction:${pCorrectionId}`,
+        metadata: { original_status: corr.original_status, updated_status: corr.updated_status },
+        idempotencyKey: `corr_rev:${pCorrectionId}:${pDecision}`
       }),
       invalidateAttendanceMutationCaches({ studentIds: [corr.student_id], teacherId: corr.teacher_id }),
       stRow?.profile_id ? invalidateNotificationUnreadCache(stRow.profile_id) : Promise.resolve(),
@@ -8016,6 +8732,17 @@ async function handleGatewayRpc(rpcName, payload, session, res) {
         entity_type: "leave_application",
         entity_id: pLeaveId,
         metadata: { student_id: leave.student_id, auto_updated_records: updatedCount }
+      }),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: `LEAVE_${finalStatus.toUpperCase()}`,
+        outcome: "success",
+        severity: "info",
+        targetResource: `leave_application:${pLeaveId}`,
+        metadata: { status: finalStatus, auto_updated_records: updatedCount },
+        idempotencyKey: `leave_rev:${pLeaveId}:${finalStatus}:${Math.floor(Date.now() / 5e3)}`
       }),
       invalidateAttendanceMutationCaches({ studentIds: [leave.student_id], teacherId: null }),
       stRow?.profile_id ? invalidateNotificationUnreadCache(stRow.profile_id) : Promise.resolve(),
@@ -8278,6 +9005,17 @@ async function handleGatewayRpc(rpcName, payload, session, res) {
         entity_type: "subject",
         entity_id: pSubjectId,
         metadata: { deleted_sessions: sessionIds.length }
+      }),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: "ADMIN_ACTION",
+        outcome: "warning",
+        severity: "warning",
+        targetResource: `subject:${pSubjectId}`,
+        metadata: { action: "SUBJECT_DELETED_WITH_ANALYTICS", deleted_sessions: sessionIds.length },
+        idempotencyKey: `subj_del:${pSubjectId}`
       }),
       invalidateTimetableCaches(),
       invalidateAttendanceMutationCaches({ studentIds: [], teacherId: actorTeacherId })
@@ -8590,6 +9328,19 @@ async function handleRestGateway(req, res) {
         forwardPayload = sanitized;
       }
       invalidateInstitutionSettingsCache();
+    }
+    if (method !== "GET") {
+      void logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: "ADMIN_ACTION",
+        outcome: "success",
+        severity: method === "DELETE" ? "warning" : "info",
+        targetResource: targetName,
+        ipHash: getIpHash(req),
+        metadata: { method, target: targetName }
+      });
     }
     return forwardRest(
       cfg.supabaseUrl,

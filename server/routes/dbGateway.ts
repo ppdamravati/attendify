@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getServerConfig, getServerDb, invalidateInstitutionSettingsCache, requestDatabase } from '../lib/env';
-import { consumeRateLimit, getIpHash, hasForbiddenSelectEmbedding, readJsonBody, sendJson } from '../lib/http';
+import { consumeRateLimit, getIpHash, hasForbiddenSelectEmbedding, logSecurityEvent, readJsonBody, sendJson } from '../lib/http';
 import {
   invalidateAttendanceMutationCaches,
   invalidateInstitutionSettingsRedisCache,
@@ -368,6 +368,20 @@ export async function handleRestGateway(
         forwardPayload = sanitized;
       }
       invalidateInstitutionSettingsCache();
+    }
+
+    if (method !== 'GET') {
+      void logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: 'ADMIN_ACTION',
+        outcome: 'success',
+        severity: method === 'DELETE' ? 'warning' : 'info',
+        targetResource: targetName,
+        ipHash: getIpHash(req),
+        metadata: { method, target: targetName },
+      });
     }
 
     return forwardRest(

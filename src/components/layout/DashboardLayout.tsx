@@ -29,6 +29,7 @@ import {
   Menu,
   Moon,
   QrCode,
+  Radio,
   ScrollText,
   Search,
   Settings,
@@ -94,6 +95,7 @@ const STUDENT_NAV: NavItem[] = [
 
 const ADMIN_NAV: NavItem[] = [
   { label: 'Overview', to: '/admin/dashboard', icon: LayoutDashboard, end: true },
+  { label: 'Live User Activity', to: '/admin/live-activity', icon: Radio },
   { label: 'System Health', to: '/admin/system-health', icon: Activity },
   { label: 'Android Releases', to: '/admin/releases', icon: Smartphone },
   { label: 'Security Center', to: '/admin/security-center', icon: ShieldCheck },

@@ -748,6 +748,7 @@ export async function handleAuthRoute(
         logSecurityEvent({
           actorEmail: email,
           eventType: 'LOGIN_FAILED_UNKNOWN',
+          outcome: 'failure',
           severity: 'warning',
           ipHash,
           userAgent: ua,
@@ -823,6 +824,7 @@ export async function handleAuthRoute(
           actorEmail: email,
           actorRole: profile.role,
           eventType: 'LOGIN_FAILED',
+          outcome: 'failure',
           severity: 'warning',
           targetUserId: profile.id,
           ipHash,
@@ -854,6 +856,18 @@ export async function handleAuthRoute(
     }
 
     if (['suspended', 'inactive', 'disabled'].includes(profile.status)) {
+      await logSecurityEvent({
+        actorId: profile.id,
+        actorEmail: email,
+        actorRole: profile.role,
+        eventType: 'LOGIN_BLOCKED_ACCOUNT_STATUS',
+        outcome: 'blocked',
+        severity: 'warning',
+        targetUserId: profile.id,
+        ipHash,
+        userAgent: ua,
+        metadata: { status: profile.status },
+      });
       return sendJson(res, 403, {
         error: 'Your account is currently suspended or disabled.',
         redirectStatus: 'suspended',
@@ -1734,9 +1748,23 @@ export async function handleAuthRoute(
     }).eq('id', session.userId);
 
     // Revoke other sessions and invalidate old trusted devices after password change & notify via Brevo
+    const ipHash = getIpHash(req);
+    const ua = getUserAgentLabel(req);
     await Promise.all([
       revokeUserSessions(session.userId, session.sessionId, 'Password updated by user'),
       revokeTrustedDevicesForUser(session.userId, 'Password updated by user'),
+      logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: 'PASSWORD_CHANGED',
+        outcome: 'success',
+        severity: 'info',
+        targetUserId: session.userId,
+        ipHash,
+        userAgent: ua,
+        idempotencyKey: `pwd_chg:${session.userId}:${Math.floor(Date.now() / 15_000)}`,
+      }),
     ]);
     appendSetCookieHeader(res, clearTrustedDeviceCookie(req));
     const { data: prof } = await db.from('profiles').select('full_name').eq('id', session.userId).maybeSingle();
@@ -1954,6 +1982,18 @@ export async function handleAuthRoute(
         return sendJson(res, 403, { error: 'Invalid CSRF header.' }), true;
       }
       await revokeCurrentSession(req, res);
+      await logSecurityEvent({
+        actorId: session.userId,
+        actorEmail: session.email,
+        actorRole: session.role,
+        eventType: 'NATIVE_LOGOUT',
+        outcome: 'success',
+        severity: 'info',
+        targetUserId: session.userId,
+        ipHash: getIpHash(req),
+        userAgent: getUserAgentLabel(req),
+        idempotencyKey: `native_logout:${session.sessionId}`,
+      });
     }
     await revokeNativeRefreshToken({
       refreshToken,
@@ -1965,12 +2005,40 @@ export async function handleAuthRoute(
   }
 
   if (subPath === '/logout' && req.method === 'POST') {
+    const session = await getSessionFromRequest(req, { allowRestricted: true });
     const body = await readJsonBody(req).catch(() => ({}));
     const forgetDevice = Boolean((body as { forgetDevice?: unknown }).forgetDevice);
     const refreshToken = typeof (body as { refreshToken?: unknown }).refreshToken === 'string'
       ? (body as { refreshToken: string }).refreshToken
       : undefined;
     await revokeCurrentSession(req, res);
+    if (session) {
+      const ipHash = getIpHash(req);
+      const ua = getUserAgentLabel(req);
+      await Promise.all([
+        logSecurityEvent({
+          actorId: session.userId,
+          actorEmail: session.email,
+          actorRole: session.role,
+          eventType: 'USER_LOGOUT',
+          outcome: 'success',
+          severity: 'info',
+          targetUserId: session.userId,
+          ipHash,
+          userAgent: ua,
+          metadata: { forgotDevice: forgetDevice },
+          idempotencyKey: `logout:${session.sessionId}`,
+        }),
+        db.from('login_history').insert({
+          user_id: session.userId,
+          role: session.role,
+          event_type: 'logout',
+          status: 'success',
+          ip_hash: ipHash,
+          user_agent: ua,
+        }),
+      ]);
+    }
     if (refreshToken) {
       await revokeNativeRefreshToken({ refreshToken, reason: 'User signed out' });
     }

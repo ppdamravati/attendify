@@ -2,7 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getServerConfig, getServerDb } from './env';
 import { sha256Hex } from './crypto';
-import { redisClaimTurnstileTokenOnce, redisConsumeRateLimit } from './redis';
+import { getRedisKeyPrefix, redisClaimTurnstileTokenOnce, redisConsumeRateLimit } from './redis';
+import * as redisMod from './redis';
 
 const backgroundTasksStorage = new AsyncLocalStorage<Promise<unknown>[]>();
 
@@ -439,22 +440,97 @@ export function runInBackground(
   }
 }
 
+const SENSITIVE_AUDIT_KEY_PATTERN =
+  /password|otp|token|secret|recovery_?code|private_?key|authorization|cookie|session_?id|raw_?ip|document_?content|file_?content/i;
+const IPV4_OR_IPV6_PATTERN =
+  /(?:\b(?:\d{1,3}\.){3}\d{1,3}\b)|(?:[a-f0-9]{0,4}:){3,7}[a-f0-9]{0,4}/gi;
+
+export function sanitizeAuditMetadata(raw?: Record<string, unknown>): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object') return {};
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (SENSITIVE_AUDIT_KEY_PATTERN.test(k)) continue;
+    if (v === null || v === undefined) continue;
+    if (typeof v === 'string') {
+      clean[k] = v.replace(IPV4_OR_IPV6_PATTERN, '[redacted-network]').slice(0, 240);
+    } else if (typeof v === 'number' || typeof v === 'boolean') {
+      clean[k] = v;
+    } else if (Array.isArray(v)) {
+      clean[k] = v.slice(0, 12).map((item) =>
+        typeof item === 'string'
+          ? item.replace(IPV4_OR_IPV6_PATTERN, '[redacted-network]').slice(0, 80)
+          : typeof item === 'number' || typeof item === 'boolean'
+            ? item
+            : String(item).slice(0, 40)
+      );
+    } else if (typeof v === 'object') {
+      clean[k] = sanitizeAuditMetadata(v as Record<string, unknown>);
+    }
+  }
+  return clean;
+}
+
+export type SecurityOutcome = 'success' | 'failure' | 'blocked' | 'warning' | 'info';
+
+export function inferSecurityOutcome(
+  eventType: string,
+  severity?: string
+): SecurityOutcome {
+  const upper = eventType.toUpperCase();
+  if (upper.includes('BLOCKED') || upper.includes('REJECTED') || upper.includes('DENIED')) {
+    return 'blocked';
+  }
+  if (upper.includes('FAILED') || upper.includes('FAILURE') || upper.includes('REUSE_REVOKED')) {
+    return 'failure';
+  }
+  if (severity === 'warning' || severity === 'high' || severity === 'critical') {
+    return 'warning';
+  }
+  return 'success';
+}
+
 export async function logSecurityEvent(params: {
   actorId?: string | null;
   actorEmail?: string | null;
   actorRole?: string | null;
   eventType: string;
   severity?: 'info' | 'warning' | 'high' | 'critical';
+  outcome?: 'success' | 'failure' | 'blocked' | 'warning' | 'info';
   targetUserId?: string | null;
   targetResource?: string | null;
   ipHash?: string | null;
   userAgent?: string | null;
   aalLevel?: string | null;
+  idempotencyKey?: string | null;
   metadata?: Record<string, unknown>;
 }): Promise<boolean> {
   try {
     const db = getServerDb();
-    const { error } = await db.from('security_audit_logs').insert({
+    const safeOutcome = params.outcome ?? inferSecurityOutcome(params.eventType, params.severity);
+    const safeIdempotency = params.idempotencyKey ? params.idempotencyKey.trim().slice(0, 140) : null;
+    const safeMetadata = sanitizeAuditMetadata(params.metadata);
+
+    if (safeIdempotency) {
+      const dedupeKey = `${getRedisKeyPrefix()}:audit_idem:${sha256Hex(safeIdempotency)}`;
+      let dedupeHit = false;
+      try {
+        const guardFn = (redisMod as Record<string, unknown>).withRedisGuard;
+        if (typeof guardFn === 'function') {
+          const seenRes = await (guardFn as typeof redisMod.withRedisGuard)(async (client) => {
+            const setRes = await client.set(dedupeKey, '1', { nx: true, ex: 120 });
+            return setRes === null;
+          }, 1);
+          dedupeHit = Boolean(seenRes.ok && seenRes.value);
+        }
+      } catch {
+        dedupeHit = false;
+      }
+      if (dedupeHit) {
+        return true;
+      }
+    }
+
+    const baseRow = {
       actor_id: params.actorId ?? null,
       actor_email: params.actorEmail ?? null,
       actor_role: params.actorRole ?? null,
@@ -465,8 +541,30 @@ export async function logSecurityEvent(params: {
       ip_hash: params.ipHash ?? null,
       user_agent: params.userAgent ?? null,
       aal_level: params.aalLevel ?? null,
-      metadata: params.metadata ?? {},
-    });
+      metadata: safeMetadata,
+    };
+
+    const enrichedRow = {
+      ...baseRow,
+      outcome: safeOutcome,
+      ...(safeIdempotency ? { idempotency_key: safeIdempotency } : {}),
+    };
+
+    const auditTable = db.from('security_audit_logs') as unknown as {
+      upsert?: (row: Record<string, unknown>, opts: Record<string, unknown>) => Promise<{ error: { message?: string } | null }>;
+      insert: (row: Record<string, unknown>) => Promise<{ error: { message?: string } | null }>;
+    };
+    let { error } =
+      safeIdempotency && typeof auditTable.upsert === 'function'
+        ? await auditTable.upsert(enrichedRow, { onConflict: 'idempotency_key', ignoreDuplicates: true })
+        : await auditTable.insert(enrichedRow);
+
+    // Graceful compatibility if migration 024 columns have not yet been applied
+    if (error && /outcome|idempotency_key|column|42703/i.test(error.message ?? '')) {
+      const fallbackRes = await db.from('security_audit_logs').insert(baseRow);
+      error = fallbackRes.error;
+    }
+
     if (error) {
       console.error(`[security_audit_logs] insert error (${params.eventType}):`, error.message);
       return false;

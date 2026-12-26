@@ -11,6 +11,11 @@ import {
 } from '../lib/http';
 import { getInstitutionSettingsWithRedis, invalidateInstitutionSettingsRedisCache } from '../lib/redis';
 import { computeHaversineMeters, validateCoordinates } from '../services/presenceGuard';
+import {
+  getLiveActivityCsvExport,
+  getLiveActivityDashboardData,
+  parseLiveActivityQuery,
+} from '../services/liveActivity';
 import { EMAIL_TEMPLATE_CATALOG, renderAttendifyEmail, type EmailTemplateKey } from '../services/emailTemplates';
 import { getBrevoQuotaStats, sendTransactionalEmail } from '../services/brevo';
 import { enqueueBackgroundJob, runDailyMaintenanceTask } from '../services/qstash';
@@ -56,6 +61,38 @@ export async function handleAdminRoute(
   const cfg = getServerConfig();
   const ipHash = getIpHash(req);
   const ua = getUserAgentLabel(req);
+
+  // 0. GET /api/admin/live-activity & /live-activity/export (Read-only Admin Live User Activity dashboard)
+  if ((subPath === '/live-activity' || subPath === '/live-activity/export') && req.method === 'GET') {
+    const admin = await requireVerifiedAdmin(req, res, { requireMfa: true });
+    if (!admin) return true;
+
+    const rl = await consumeRateLimit(`live_activity:${admin.userId}:${ipHash}`, 120, 60, 60);
+    if (!rl.allowed) {
+      return sendJson(res, 429, { error: 'Live activity refresh rate exceeded. Wait a few seconds before retrying.' }), true;
+    }
+
+    const reqUrl = new URL(req.url ?? '/api/admin/live-activity', 'http://localhost');
+    const parsedQuery = parseLiveActivityQuery(reqUrl);
+    if (!parsedQuery.ok) {
+      return sendJson(res, 400, { error: parsedQuery.error }), true;
+    }
+
+    if (subPath === '/live-activity/export') {
+      const csv = await getLiveActivityCsvExport(parsedQuery.data);
+      res.statusCode = 200;
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="attendify-live-activity.csv"');
+      res.end(csv);
+      return true;
+    }
+
+    const payload = await getLiveActivityDashboardData(parsedQuery.data);
+    res.setHeader('Cache-Control', 'no-store');
+    sendJson(res, 200, { ok: true, ...payload });
+    return true;
+  }
 
   // 1. GET /api/admin/security/overview
   if (subPath === '/security/overview' && req.method === 'GET') {
