@@ -35,8 +35,8 @@ describe('Capacitor Android API & WebView Compatibility', () => {
     expect(resolveApiUrl('/api/auth/session')).toBe('/api/auth/session');
 
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
-    expect(resolveApiUrl('/api/auth/session')).toBe('https://attendify-olive-eta.vercel.app/api/auth/session');
-    expect(resolveApiUrl('/auth/login')).toBe('https://attendify-olive-eta.vercel.app/api/auth/login');
+    expect(resolveApiUrl('/api/auth/session')).toBe('https://attendify.amplify.app/api/auth/session');
+    expect(resolveApiUrl('/auth/login')).toBe('https://attendify.amplify.app/api/auth/login');
   });
 
   it('allows CORS preflight only for Capacitor native origins and denies untrusted origins', async () => {

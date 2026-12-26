@@ -19,6 +19,7 @@ export const COMPILED_CAPACITOR_PLUGINS = [
 ] as const;
 
 export const ALLOWED_OTA_URL_PREFIXES = [
+  'https://attendify.amplify.app/',
   'https://github.com/ppdamravati/attendify/releases/',
   'https://attendify-olive-eta.vercel.app/',
 ];
