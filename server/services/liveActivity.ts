@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { getServerDb } from '../lib/env';
 import { maskEmail } from '../lib/crypto';
-import { getRedisRecentActiveUserIds } from '../lib/redis';
+import { getRedisRecentActiveUserIds, pingRedisHealth } from '../lib/redis';
 import { inferSecurityOutcome, sanitizeAuditMetadata, type SecurityOutcome } from '../lib/http';
 
 export type LiveActivityRoleFilter = 'all' | 'admin' | 'teacher' | 'student' | 'hod' | 'parent';
@@ -47,6 +47,20 @@ export interface LiveActivityEventItem {
   source: 'security_audit' | 'activity_log';
 }
 
+export interface LiveOnlineUserItem {
+  userId: string;
+  name: string;
+  emailMasked: string | null;
+  role: string;
+  channel: 'web' | 'android_native';
+  aalLevel: 'aal1' | 'aal2';
+  deviceLabel: string | null;
+  lastActivityAt: string;
+  window: 'now_2m' | 'recent_5m' | 'recent_30m';
+}
+
+export type LiveEventCategoryCounts = Record<Exclude<LiveActivityCategory, 'all'>, number>;
+
 export interface LiveActivityResponse {
   generatedAt: string;
   onlinePresenceMode: 'estimated';
@@ -76,6 +90,17 @@ export interface LiveActivityResponse {
     onlineLast30mEstimated: number;
     activeSessionRowsLast30m: number;
     redisPresenceActiveLast30m: number;
+  };
+  onlineUsers: LiveOnlineUserItem[];
+  eventCategoryCounts24h: LiveEventCategoryCounts;
+  systemSnapshot: {
+    redisConnected: boolean;
+    trustedDevicesActive: number;
+    pushDevicesActive: number;
+    pendingRegistrations: number;
+    pendingCorrections: number;
+    pendingLeaves: number;
+    totalEvents24h: number;
   };
   authMetrics: {
     last1h: {
@@ -170,11 +195,18 @@ const FORBIDDEN_SUMMARY_KEYS = new Set([
   'recovery_code',
   'session_id',
   'session_token',
+  'familyid',
+  'family_id',
   'cookie',
   'private_key',
   'document_content',
   'attachment_body',
 ]);
+
+function isSyntheticTestEmail(email?: string | null): boolean {
+  if (!email) return false;
+  return /@(?:attendify\.test|loadtest\.invalid|preview-verify\.invalid)$/i.test(email.trim());
+}
 
 const IPV4_REGEX = /\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b/g;
 const IPV6_REGEX = /\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\b/g;
@@ -309,6 +341,13 @@ function buildSafeSummary(
   );
 
   const upper = eventType.toUpperCase();
+  if (upper === 'NATIVE_TOKEN_ISSUED') {
+    const bound = safeMeta?.hasKeystoreKey === true ? ' (Android Keystore bound)' : '';
+    return `Mobile app session activated${bound}`;
+  }
+  if (upper === 'NATIVE_AUTH_CODE_ISSUED') {
+    return 'Mobile sign-in PKCE authorization code issued';
+  }
   if (upper === 'ATTENDANCE_SUBMITTED' && safeMeta) {
     const subj = safeMeta.subject_name ? String(safeMeta.subject_name) : 'Lecture session';
     const dt = safeMeta.session_date ? ` on ${String(safeMeta.session_date)}` : '';
@@ -432,20 +471,36 @@ async function computeLiveActivityData(
   const thirtyMinAgoIso = new Date(thirtyMinAgoMs).toISOString();
   const twentyFourHoursAgoIso = new Date(twentyFourHoursAgoMs).toISOString();
 
-  const [profilesRes, activeSessionsRes, redisActive2m, redisActive5m, redisActive30m, auth24hRes, secFeedRes, actFeedRes] = await Promise.all([
+  const [
+    profilesRes,
+    activeSessionsRes,
+    redisActive2m,
+    redisActive5m,
+    redisActive30m,
+    auth24hRes,
+    secFeedRes,
+    actFeedRes,
+    trustedDevicesRes,
+    pushDevicesRes,
+    pendingRegRes,
+    pendingCorrRes,
+    pendingLeaveRes,
+    redisHealth,
+  ] = await Promise.all([
     db.from('profiles').select('id, full_name, email, role, status').limit(5000),
     db
       .from('auth_sessions')
-      .select('user_id, last_activity_at')
+      .select('user_id, auth_channel, aal_level, device_label, last_activity_at')
       .is('revoked_at', null)
       .gte('last_activity_at', thirtyMinAgoIso)
+      .order('last_activity_at', { ascending: false })
       .limit(2000),
     getRedisRecentActiveUserIds(twoMinAgoMs),
     getRedisRecentActiveUserIds(fiveMinAgoMs),
     getRedisRecentActiveUserIds(thirtyMinAgoMs),
     db
       .from('security_audit_logs')
-      .select('event_type, created_at')
+      .select('actor_id, actor_email, target_user_id, event_type, created_at')
       .gte('created_at', twentyFourHoursAgoIso)
       .order('created_at', { ascending: false })
       .limit(2000),
@@ -463,15 +518,31 @@ async function computeLiveActivityData(
       .lte('created_at', toIso)
       .order('created_at', { ascending: false })
       .limit(500),
+    db.from('trusted_devices').select('id', { count: 'exact', head: true }).is('revoked_at', null),
+    db.from('push_device_tokens').select('id', { count: 'exact', head: true }).eq('is_active', true),
+    db.from('student_registration_applications').select('id', { count: 'exact', head: true }).in('status', ['pending', 'pending_admin_approval']),
+    db.from('attendance_corrections').select('id', { count: 'exact', head: true }).eq('approval_status', 'pending'),
+    db.from('leave_applications').select('id', { count: 'exact', head: true }).in('status', ['pending', 'awaiting_hod']),
+    pingRedisHealth().catch(() => ({ connected: false, latencyMs: null })),
   ]);
 
-  const profiles = (profilesRes.data ?? []) as Array<{
+  const allProfiles = (profilesRes.data ?? []) as Array<{
     id: string;
     full_name: string | null;
     email: string | null;
     role: string;
     status: string;
   }>;
+
+  const syntheticProfileIds = new Set<string>();
+  const profiles: typeof allProfiles = [];
+  for (const p of allProfiles) {
+    if (isSyntheticTestEmail(p.email)) {
+      syntheticProfileIds.add(p.id);
+    } else {
+      profiles.push(p);
+    }
+  }
 
   const profileMap = new Map(profiles.map((p) => [p.id, p]));
   const byRole = { admin: 0, teacher: 0, student: 0, hod: 0, parent: 0 };
@@ -493,34 +564,112 @@ async function computeLiveActivityData(
   const users2m = new Set<string>();
   const users5m = new Set<string>();
   const users30m = new Set<string>();
+  const onlineByUser = new Map<string, LiveOnlineUserItem>();
 
-  const sessionRows = (activeSessionsRes.data ?? []) as Array<{ user_id: string; last_activity_at: string }>;
+  const sessionRows = ((activeSessionsRes.data ?? []) as Array<{
+    user_id: string;
+    auth_channel?: string | null;
+    aal_level?: string | null;
+    device_label?: string | null;
+    last_activity_at: string;
+  }>).filter((row) => row.user_id && !syntheticProfileIds.has(row.user_id));
+
   for (const row of sessionRows) {
     const ts = Date.parse(row.last_activity_at);
     if (!Number.isFinite(ts) || !row.user_id) continue;
     if (ts >= thirtyMinAgoMs) users30m.add(row.user_id);
     if (ts >= fiveMinAgoMs) users5m.add(row.user_id);
     if (ts >= twoMinAgoMs) users2m.add(row.user_id);
+
+    const existing = onlineByUser.get(row.user_id);
+    if (!existing || Date.parse(existing.lastActivityAt) < ts) {
+      const prof = profileMap.get(row.user_id);
+      const win: LiveOnlineUserItem['window'] =
+        ts >= twoMinAgoMs ? 'now_2m' : ts >= fiveMinAgoMs ? 'recent_5m' : 'recent_30m';
+      onlineByUser.set(row.user_id, {
+        userId: row.user_id,
+        name: redactSensitiveText(prof?.full_name || (prof?.email ? maskEmail(prof.email) : `User ${row.user_id.slice(0, 8)}`)),
+        emailMasked: prof?.email ? maskEmail(prof.email) : null,
+        role: String(prof?.role ?? 'unknown').toLowerCase(),
+        channel: row.auth_channel === 'native_bearer' ? 'android_native' : 'web',
+        aalLevel: row.aal_level === 'aal2' ? 'aal2' : 'aal1',
+        deviceLabel: row.device_label ? redactSensitiveText(String(row.device_label)).slice(0, 48) : null,
+        lastActivityAt: row.last_activity_at,
+        window: win,
+      });
+    }
   }
-  for (const uid of redisActive30m) {
-    if (uid) users30m.add(uid);
+  const filteredRedis30m = redisActive30m.filter((uid) => uid && !syntheticProfileIds.has(uid));
+  for (const uid of filteredRedis30m) {
+    users30m.add(uid);
+    if (!onlineByUser.has(uid)) {
+      const prof = profileMap.get(uid);
+      const is2m = redisActive2m.includes(uid);
+      const is5m = redisActive5m.includes(uid);
+      onlineByUser.set(uid, {
+        userId: uid,
+        name: redactSensitiveText(prof?.full_name || (prof?.email ? maskEmail(prof.email) : `User ${uid.slice(0, 8)}`)),
+        emailMasked: prof?.email ? maskEmail(prof.email) : null,
+        role: String(prof?.role ?? 'unknown').toLowerCase(),
+        channel: 'web',
+        aalLevel: 'aal1',
+        deviceLabel: 'Recent API activity (Redis)',
+        lastActivityAt: new Date(is2m ? nowMs - 60_000 : is5m ? nowMs - 3 * 60_000 : nowMs - 10 * 60_000).toISOString(),
+        window: is2m ? 'now_2m' : is5m ? 'recent_5m' : 'recent_30m',
+      });
+    }
   }
   for (const uid of redisActive5m) {
-    if (uid) users5m.add(uid);
+    if (uid && !syntheticProfileIds.has(uid)) users5m.add(uid);
   }
   for (const uid of redisActive2m) {
-    if (uid) users2m.add(uid);
+    if (uid && !syntheticProfileIds.has(uid)) users2m.add(uid);
   }
+
+  const onlineUsers = Array.from(onlineByUser.values())
+    .sort((a, b) => Date.parse(b.lastActivityAt) - Date.parse(a.lastActivityAt))
+    .slice(0, 25);
 
   const authMetrics = {
     last1h: { logins: 0, logouts: 0, failedSignIns: 0 },
     last24h: { logins: 0, logouts: 0, failedSignIns: 0 },
   };
-  for (const row of (auth24hRes.data ?? []) as Array<{ event_type: string; created_at: string }>) {
+  const eventCategoryCounts24h: LiveEventCategoryCounts = {
+    auth_success: 0,
+    auth_logout: 0,
+    auth_failure: 0,
+    account_status: 0,
+    password_change: 0,
+    mfa_change: 0,
+    attendance_submission: 0,
+    attendance_correction: 0,
+    leave_decision: 0,
+    admin_action: 0,
+  };
+  let totalEvents24h = 0;
+
+  for (const row of (auth24hRes.data ?? []) as Array<{
+    actor_id?: string | null;
+    actor_email?: string | null;
+    target_user_id?: string | null;
+    event_type: string;
+    created_at: string;
+  }>) {
+    if (
+      (row.actor_id && syntheticProfileIds.has(row.actor_id)) ||
+      (row.target_user_id && syntheticProfileIds.has(row.target_user_id)) ||
+      isSyntheticTestEmail(row.actor_email)
+    ) {
+      continue;
+    }
     const ts = Date.parse(row.created_at);
     if (!Number.isFinite(ts)) continue;
     const upper = String(row.event_type ?? '').toUpperCase();
     const in1h = ts >= oneHourAgoMs;
+
+    const cat = classifyEventCategory(upper);
+    eventCategoryCounts24h[cat] += 1;
+    totalEvents24h += 1;
 
     if (LOGIN_SUCCESS_EVENTS.has(upper)) {
       authMetrics.last24h.logins += 1;
@@ -541,10 +690,19 @@ async function computeLiveActivityData(
   const combined: LiveActivityEventItem[] = [];
 
   for (const row of secRows) {
-    const eventType = String(row.event_type ?? 'ADMIN_ACTION');
     const actorId = row.actor_id ? String(row.actor_id) : null;
+    const targetUserId = row.target_user_id ? String(row.target_user_id) : null;
+    const rowEmail = row.actor_email ? String(row.actor_email) : null;
+    if (
+      (actorId && syntheticProfileIds.has(actorId)) ||
+      (targetUserId && syntheticProfileIds.has(targetUserId)) ||
+      isSyntheticTestEmail(rowEmail)
+    ) {
+      continue;
+    }
+    const eventType = String(row.event_type ?? 'ADMIN_ACTION');
     const prof = actorId ? profileMap.get(actorId) : undefined;
-    const rawEmail = row.actor_email ? String(row.actor_email) : prof?.email ?? null;
+    const rawEmail = rowEmail ?? prof?.email ?? null;
     const actorEmailMasked = rawEmail ? maskEmail(rawEmail) : null;
     const actorName = redactSensitiveText(
       prof?.full_name || actorEmailMasked || (actorId ? `User ${actorId.slice(0, 8)}` : 'System / Guest')
@@ -585,6 +743,10 @@ async function computeLiveActivityData(
   }
 
   for (const row of actRows) {
+    const actorId = row.actor_id ? String(row.actor_id) : null;
+    if (actorId && syntheticProfileIds.has(actorId)) {
+      continue;
+    }
     const action = String(row.action ?? 'ADMIN_ACTION');
     const entityType = row.entity_type ? String(row.entity_type) : '';
     const entityId = row.entity_id ? String(row.entity_id) : '';
@@ -594,7 +756,6 @@ async function computeLiveActivityData(
       continue;
     }
 
-    const actorId = row.actor_id ? String(row.actor_id) : null;
     const prof = actorId ? profileMap.get(actorId) : undefined;
     const actorEmailMasked = prof?.email ? maskEmail(prof.email) : null;
     const actorName = redactSensitiveText(
@@ -653,7 +814,18 @@ async function computeLiveActivityData(
       onlineLast5mEstimated: users5m.size,
       onlineLast30mEstimated: users30m.size,
       activeSessionRowsLast30m: sessionRows.length,
-      redisPresenceActiveLast30m: redisActive30m.length,
+      redisPresenceActiveLast30m: filteredRedis30m.length,
+    },
+    onlineUsers,
+    eventCategoryCounts24h,
+    systemSnapshot: {
+      redisConnected: Boolean(redisHealth.connected),
+      trustedDevicesActive: trustedDevicesRes.count ?? 0,
+      pushDevicesActive: pushDevicesRes.count ?? 0,
+      pendingRegistrations: pendingRegRes.count ?? 0,
+      pendingCorrections: pendingCorrRes.count ?? 0,
+      pendingLeaves: pendingLeaveRes.count ?? 0,
+      totalEvents24h,
     },
     authMetrics,
     pagination: {

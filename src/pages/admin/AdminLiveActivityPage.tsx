@@ -3,8 +3,10 @@ import {
   Activity,
   AlertTriangle,
   Clock,
+  Cpu,
   Download,
   Filter,
+  Globe,
   LogIn,
   LogOut,
   PauseCircle,
@@ -13,6 +15,7 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   UserCheck,
   Users,
   X,
@@ -49,6 +52,18 @@ export interface LiveActivityEventItem {
   source: 'security_audit' | 'activity_log';
 }
 
+export interface LiveOnlineUserItem {
+  userId: string;
+  name: string;
+  emailMasked: string | null;
+  role: string;
+  channel: 'web' | 'android_native';
+  aalLevel: 'aal1' | 'aal2';
+  deviceLabel: string | null;
+  lastActivityAt: string;
+  window: 'now_2m' | 'recent_5m' | 'recent_30m';
+}
+
 export interface LiveActivityDashboardPayload {
   ok: boolean;
   generatedAt: string;
@@ -79,6 +94,17 @@ export interface LiveActivityDashboardPayload {
     onlineLast30mEstimated: number;
     activeSessionRowsLast30m: number;
     redisPresenceActiveLast30m: number;
+  };
+  onlineUsers?: LiveOnlineUserItem[];
+  eventCategoryCounts24h?: Record<string, number>;
+  systemSnapshot?: {
+    redisConnected: boolean;
+    trustedDevicesActive: number;
+    pushDevicesActive: number;
+    pendingRegistrations: number;
+    pendingCorrections: number;
+    pendingLeaves: number;
+    totalEvents24h: number;
   };
   authMetrics: {
     last1h: { logins: number; logouts: number; failedSignIns: number };
@@ -578,6 +604,188 @@ export function AdminLiveActivityPage() {
             <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8]">
               {data.onlinePresenceLabel}
             </p>
+          </div>
+
+          {/* Whole Monitoring Panels (Online Users + 24h Category Volume + Operational Vitals) */}
+          <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
+            {/* Active & Recently Online Users (Estimated, Read-Only) */}
+            <div className="card-surface p-4 flex flex-col justify-between space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-[#0F172A] dark:text-[#FAFAFA] flex items-center gap-1.5">
+                    <Radio className="w-4 h-4 text-emerald-500" aria-hidden="true" />
+                    Recently Online Users
+                  </h2>
+                  <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                    Estimated from activity in last 30 min (read-only)
+                  </p>
+                </div>
+                <span className="text-xs font-semibold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                  {data.onlineUsers?.length ?? data.presenceCounts.onlineLast30mEstimated} active
+                </span>
+              </div>
+
+              <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                {!data.onlineUsers || data.onlineUsers.length === 0 ? (
+                  <p className="text-xs text-[#64748B] dark:text-[#94A3B8] py-6 text-center">
+                    No active sessions detected in the last 30 minutes.
+                  </p>
+                ) : (
+                  data.onlineUsers.map((u) => (
+                    <div
+                      key={u.userId}
+                      className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-slate-50/90 dark:bg-zinc-900/60 border border-[#E2E8F0] dark:border-zinc-800 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              u.window === 'now_2m'
+                                ? 'bg-emerald-500 animate-pulse'
+                                : u.window === 'recent_5m'
+                                  ? 'bg-sky-500'
+                                  : 'bg-slate-400'
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <span className="font-semibold text-[#0F172A] dark:text-[#FAFAFA] truncate">
+                            {u.name}
+                          </span>
+                          <span className="px-1.5 py-0.2 rounded text-[10px] font-semibold uppercase bg-slate-200/70 text-slate-700 dark:bg-zinc-800 dark:text-zinc-300 shrink-0">
+                            {u.role}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[#64748B] dark:text-[#94A3B8] flex items-center gap-2 mt-0.5 truncate">
+                          {u.emailMasked && <span>{u.emailMasked}</span>}
+                          <span className="inline-flex items-center gap-1">
+                            {u.channel === 'android_native' ? (
+                              <Smartphone className="w-3 h-3 text-indigo-500" aria-hidden="true" />
+                            ) : (
+                              <Globe className="w-3 h-3 text-sky-500" aria-hidden="true" />
+                            )}
+                            {u.channel === 'android_native' ? 'Android' : 'Web'}
+                          </span>
+                          {u.aalLevel === 'aal2' && (
+                            <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                              MFA AAL2
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <span className="font-mono text-[10px] text-[#64748B] dark:text-[#94A3B8] shrink-0">
+                        {formatDateTime(u.lastActivityAt)}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {/* 24h Event Category Volume (Clickable Filter Chips) */}
+            <div className="card-surface p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-[#0F172A] dark:text-[#FAFAFA] flex items-center gap-1.5">
+                    <Activity className="w-4 h-4 text-indigo-500" aria-hidden="true" />
+                    24h Event Breakdown
+                  </h2>
+                  <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                    Click any category to filter the live audit feed
+                  </p>
+                </div>
+                <span className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                  {data.systemSnapshot?.totalEvents24h ?? 0} total
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                {EVENT_CATEGORY_OPTIONS.filter((opt) => opt.value !== 'all').map((opt) => {
+                  const count = data.eventCategoryCounts24h?.[opt.value] ?? 0;
+                  const active = eventCategory === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => {
+                        setEventCategory(active ? 'all' : opt.value);
+                        setPage(1);
+                      }}
+                      className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs border transition-colors text-left ${
+                        active
+                          ? 'bg-indigo-50 border-indigo-300 text-indigo-800 dark:bg-indigo-950/70 dark:border-indigo-700 dark:text-indigo-200 font-semibold'
+                          : 'bg-slate-50/70 border-[#E2E8F0] text-[#475569] hover:bg-slate-100 dark:bg-zinc-900/50 dark:border-zinc-800 dark:text-[#CBD5E1] dark:hover:bg-zinc-800/70'
+                      }`}
+                    >
+                      <span className="truncate">{opt.label}</span>
+                      <span className="font-mono font-semibold text-[11px] shrink-0">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Institution Security & Queue Telemetry */}
+            <div className="card-surface p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-[#0F172A] dark:text-[#FAFAFA] flex items-center gap-1.5">
+                    <Cpu className="w-4 h-4 text-sky-500" aria-hidden="true" />
+                    Platform &amp; Queue Vitals
+                  </h2>
+                  <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                    Live session, device, cache &amp; review queue counts
+                  </p>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                    data.systemSnapshot?.redisConnected
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800/60'
+                      : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800/60'
+                  }`}
+                >
+                  Redis: {data.systemSnapshot?.redisConnected ? 'Connected' : 'Fallback'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 text-xs">
+                <div className="p-2.5 rounded-lg bg-slate-50/90 dark:bg-zinc-900/60 border border-[#E2E8F0] dark:border-zinc-800">
+                  <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8]">Active Sessions (30m)</p>
+                  <p className="text-base font-bold text-[#0F172A] dark:text-[#FAFAFA] mt-0.5">
+                    {data.presenceCounts.activeSessionRowsLast30m}
+                  </p>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-50/90 dark:bg-zinc-900/60 border border-[#E2E8F0] dark:border-zinc-800">
+                  <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8]">Trusted Student Devices</p>
+                  <p className="text-base font-bold text-[#0F172A] dark:text-[#FAFAFA] mt-0.5">
+                    {data.systemSnapshot?.trustedDevicesActive ?? 0}
+                  </p>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-50/90 dark:bg-zinc-900/60 border border-[#E2E8F0] dark:border-zinc-800">
+                  <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8]">Push Notification Devices</p>
+                  <p className="text-base font-bold text-[#0F172A] dark:text-[#FAFAFA] mt-0.5">
+                    {data.systemSnapshot?.pushDevicesActive ?? 0}
+                  </p>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-50/90 dark:bg-zinc-900/60 border border-[#E2E8F0] dark:border-zinc-800">
+                  <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8]">Pending Registrations</p>
+                  <p className="text-base font-bold text-[#0F172A] dark:text-[#FAFAFA] mt-0.5">
+                    {data.systemSnapshot?.pendingRegistrations ?? 0}
+                  </p>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-50/90 dark:bg-zinc-900/60 border border-[#E2E8F0] dark:border-zinc-800">
+                  <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8]">Pending Corrections</p>
+                  <p className="text-base font-bold text-[#0F172A] dark:text-[#FAFAFA] mt-0.5">
+                    {data.systemSnapshot?.pendingCorrections ?? 0}
+                  </p>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-50/90 dark:bg-zinc-900/60 border border-[#E2E8F0] dark:border-zinc-800">
+                  <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8]">Pending Leaves</p>
+                  <p className="text-base font-bold text-[#0F172A] dark:text-[#FAFAFA] mt-0.5">
+                    {data.systemSnapshot?.pendingLeaves ?? 0}
+                  </p>
+                </div>
+              </div>
+            </div>
           </div>
 
           {/* Filter Toolbar */}

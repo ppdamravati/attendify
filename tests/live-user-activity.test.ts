@@ -164,6 +164,9 @@ describe('Admin Live User Activity API & Audit Security', () => {
       { id: 'tea-1', full_name: 'Prof Sharma', email: 'sharma@college.edu', role: 'teacher', status: 'inactive' },
       { id: 'hod-1', full_name: 'Dr Verma', email: 'verma@college.edu', role: 'hod', status: 'disabled' },
       { id: 'par-1', full_name: 'Parent User', email: 'parent@college.edu', role: 'parent', status: 'active' },
+      // Synthetic dummy test accounts should be excluded automatically from Live User Activity
+      { id: 'synth-1', full_name: 'LoadTest Dummy', email: 'stg_1.student@loadtest.invalid', role: 'student', status: 'inactive' },
+      { id: 'synth-2', full_name: 'Synth Dummy', email: 'synth.t@attendify.test', role: 'teacher', status: 'active' },
     ];
 
     const sessions = [
@@ -228,6 +231,28 @@ describe('Admin Live User Activity API & Audit Security', () => {
         target_resource: 'profile:stu-3',
         metadata: { target: 'stu3@college.edu' },
         created_at: iso(-30 * 60_000),
+      },
+      {
+        id: 's5-native',
+        actor_id: 'stu-1',
+        actor_email: 'stu1@college.edu',
+        actor_role: 'student',
+        event_type: 'NATIVE_TOKEN_ISSUED',
+        outcome: 'success',
+        severity: 'info',
+        metadata: { familyId: 'b9551232-a887-4768-bec0-ff5edd899197', hasKeystoreKey: true },
+        created_at: iso(-5 * 60_000),
+      },
+      {
+        id: 's6-synth',
+        actor_id: 'synth-1',
+        actor_email: 'stg_1.student@loadtest.invalid',
+        actor_role: 'student',
+        event_type: 'LOGIN_FAILED',
+        outcome: 'failure',
+        severity: 'warning',
+        metadata: {},
+        created_at: iso(-6 * 60_000),
       },
     ];
 
@@ -355,17 +380,22 @@ describe('Admin Live User Activity API & Audit Security', () => {
     expect(payload.presenceCounts.onlineLast5mEstimated).toBe(3);
     expect(payload.presenceCounts.onlineLast30mEstimated).toBe(4);
 
-    // Auth metrics: 1h = 1 login, 1 logout, 0 failed; 24h = 1 login, 1 logout, 1 failed
-    expect(payload.authMetrics.last1h).toEqual({ logins: 1, logouts: 1, failedSignIns: 0 });
-    expect(payload.authMetrics.last24h).toEqual({ logins: 1, logouts: 1, failedSignIns: 1 });
+    // Auth metrics: 1h = 2 logins (LOGIN_SUCCESS + NATIVE_TOKEN_ISSUED), 1 logout, 0 failed; 24h = 2 logins, 1 logout, 1 failed (synth excluded)
+    expect(payload.authMetrics.last1h).toEqual({ logins: 2, logouts: 1, failedSignIns: 0 });
+    expect(payload.authMetrics.last24h).toEqual({ logins: 2, logouts: 1, failedSignIns: 1 });
+    expect(payload.onlineUsers.length).toBeGreaterThanOrEqual(3);
+    expect(payload.eventCategoryCounts24h.auth_success).toBe(2);
 
-    // Strict redaction checks
+    // Strict redaction checks (including familyId UUID suppression and synthetic exclusion)
     const serialized = JSON.stringify(payload);
     expect(serialized).not.toContain('SuperSecretPassword!');
     expect(serialized).not.toContain('482917');
     expect(serialized).not.toContain('eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9');
     expect(serialized).not.toContain('JBSWY3DPEHPK3PXP');
     expect(serialized).not.toContain('raw-session-uuid-1234');
+    expect(serialized).not.toContain('b9551232-a887-4768-bec0-ff5edd899197');
+    expect(serialized).not.toContain('LoadTest Dummy');
+    expect(serialized).toContain('Android Keystore bound');
     expect(serialized).not.toContain('198.51.100.77');
     expect(serialized).not.toContain('stu1@college.edu');
     expect(serialized).not.toContain('intruder@example.com');

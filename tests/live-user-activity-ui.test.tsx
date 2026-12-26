@@ -39,6 +39,33 @@ function makePayload(overrides?: Partial<LiveActivityDashboardPayload>): LiveAct
       activeSessionRowsLast30m: 110,
       redisPresenceActiveLast30m: 98,
     },
+    onlineUsers: [
+      {
+        userId: 'stu-1',
+        name: 'Parth Deshmukh',
+        emailMasked: 'pa***@college.edu',
+        role: 'student',
+        channel: 'android_native',
+        aalLevel: 'aal1',
+        deviceLabel: 'OnePlus Android',
+        lastActivityAt: '2026-12-26T09:59:30.000Z',
+        window: 'now_2m',
+      },
+    ],
+    eventCategoryCounts24h: {
+      auth_success: 18,
+      auth_logout: 4,
+      auth_failure: 2,
+    },
+    systemSnapshot: {
+      redisConnected: true,
+      trustedDevicesActive: 14,
+      pushDevicesActive: 12,
+      pendingRegistrations: 0,
+      pendingCorrections: 1,
+      pendingLeaves: 2,
+      totalEvents24h: 24,
+    },
     authMetrics: {
       last1h: { logins: 18, logouts: 4, failedSignIns: 2 },
       last24h: { logins: 310, logouts: 95, failedSignIns: 11 },
@@ -97,6 +124,9 @@ describe('AdminLiveActivityPage (UI Polling & Read-Only Contract)', () => {
     expect(screen.getByText(/Disabled: 2/)).toBeTruthy();
     expect(screen.getByText(/Pending: 10/)).toBeTruthy();
     expect(screen.getAllByText(/Estimated/i).length).toBeGreaterThan(0);
+    expect(screen.getByText('Recently Online Users')).toBeTruthy();
+    expect(screen.getByText('24h Event Breakdown')).toBeTruthy();
+    expect(screen.getByText(/Redis: Connected/)).toBeTruthy();
     expect(screen.getByTestId('live-polling-badge').textContent).toContain('Live');
     expect(apiRequestMock).toHaveBeenCalledTimes(1);
 
